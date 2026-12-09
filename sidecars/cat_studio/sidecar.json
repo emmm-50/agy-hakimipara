@@ -1,6 +1,8 @@
 {
-  "command": "node",
-  "args": ["main.mjs"],
+  "command": "/home/c/.local/node-v22/bin/node",
+  "args": [
+    "main.mjs"
+  ],
   "restart_policy": "always",
   "display_name": "AGY哈基米控制台",
   "description": "AGY哈基米控制台（作者：Bilibili 陆嘉静）—— 常驻桥接服务与客户端内嵌管理面板，支持接入任意标准 OneBot v11 机器人。",

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./hooks/client-guard.mjs",
+            "command": "/home/c/.local/node-v22/bin/node ./hooks/client-guard.mjs",
             "timeout": 10
           }
         ]

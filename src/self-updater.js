@@ -805,11 +805,16 @@ export async function performOnlineUpdate({
   };
   const dstDir = targetPluginDir ? path.resolve(targetPluginDir) : getInstalledPluginDir();
 
-  // 安全保护：若当前直接在带有 .git 的本地开发仓库运行且目标也是该开发仓库，检查是否有未提交改动
+  // 安全保护：若当前直接在带有 .git 的本地开发/Fork 仓库运行且目标也是该目录，阻止在线覆盖
   if (path.resolve(codeRoot) === dstDir && fs.existsSync(path.join(dstDir, '.git'))) {
+    const branchRes = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: dstDir, encoding: 'utf8', windowsHide: true });
+    const branchName = branchRes.status === 0 ? branchRes.stdout.trim() : '';
     const dirty = spawnSync('git', ['status', '--porcelain'], { cwd: dstDir, encoding: 'utf8', windowsHide: true });
     if (dirty.status === 0 && dirty.stdout.trim()) {
       throw new Error('当前处于 Git 开发仓库且存在未提交的本地修改，已拒绝覆盖以保护你的代码');
+    }
+    if (branchName && branchName !== 'main') {
+      throw new Error(`当前处于本地 Fork 分支（${branchName}），已拒绝控制台在线覆盖；请改用 git fetch upstream && git rebase upstream/main 更新`);
     }
   }
 
@@ -926,6 +931,15 @@ export async function performOnlineUpdate({
     fs.writeFileSync(path.join(dstDir, INSTALL_META_FILE), `${JSON.stringify(metaPayload, null, 2)}\n`, 'utf8');
 
     verifyStagingIntegrity(dstDir);
+    // [local-node22-pin]
+    try {
+      const configDir = path.resolve(process.env.ANTIGRAVITY_CONFIG_DIR || path.join(os.homedir(), '.gemini', 'config'));
+      const pinnedPlugin = path.join(configDir, 'plugins', 'agy-hakimipara');
+      const pinScript = path.join(os.homedir(), '.gemini', 'agy-hakimipara', 'pin-node22.mjs');
+      if (path.resolve(dstDir) === pinnedPlugin && fs.existsSync(pinScript)) {
+        spawnSync(process.execPath, [pinScript], { stdio: 'ignore', timeout: 10000, windowsHide: true });
+      }
+    } catch {}
 
     return {
       ok: true,
