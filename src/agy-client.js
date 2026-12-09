@@ -3,7 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn as nodeSpawn, execFile as nodeExecFile } from 'node:child_process';
+import { agyPromptTokens, normalizeAgyUsage } from './core/agy-usage.js';
 import {
+  agyToolWaitMs,
   archiveClientConversationQuietly,
   discoverClientLanguageServer,
   executeClientLsTurn,
@@ -334,40 +336,6 @@ function sanitizeForLive(value, depth = 0) {
   return String(value);
 }
 
-function normalizeAgyUsage(raw, model) {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const inputRaw = Number(raw.input_tokens ?? raw.inputTokens ?? 0) || 0;
-  const cacheRead = Number(raw.cache_read_tokens ?? raw.cacheReadTokens ?? 0) || 0;
-  const cacheWrite = Number(raw.cache_write_tokens ?? raw.cache_creation_tokens ?? raw.cacheWriteTokens ?? 0) || 0;
-  const output = Number(raw.output_tokens ?? raw.outputTokens ?? 0) || 0;
-  const thinking = Number(raw.thinking_tokens ?? raw.reasoning_tokens ?? raw.reasoningTokens ?? 0) || 0;
-  const total = Number(raw.total_tokens ?? raw.totalTokens ?? 0) || 0;
-
-  let uncachedInput = inputRaw;
-  if (cacheRead > 0 && inputRaw >= cacheRead && total > 0) {
-    const diffInclusive = Math.abs((inputRaw + output + thinking) - total);
-    const diffExclusive = Math.abs((inputRaw + cacheRead + output + thinking) - total);
-    if (diffInclusive <= diffExclusive) {
-      uncachedInput = Math.max(0, inputRaw - cacheRead);
-    }
-  }
-
-  return {
-    model: model || undefined,
-    inputTokens: Math.max(0, Math.round(uncachedInput)),
-    cacheReadTokens: Math.max(0, Math.round(cacheRead)),
-    cacheWriteTokens: Math.max(0, Math.round(cacheWrite)),
-    outputTokens: Math.max(0, Math.round(output)),
-    reasoningTokens: Math.max(0, Math.round(thinking)),
-    // Keep snake_case mirrors for live viewer convenience
-    input_tokens: Math.max(0, Math.round(inputRaw)),
-    cache_read_tokens: Math.max(0, Math.round(cacheRead)),
-    output_tokens: Math.max(0, Math.round(output)),
-    thinking_tokens: Math.max(0, Math.round(thinking)),
-    total_tokens: Math.max(0, Math.round(total || (uncachedInput + cacheRead + cacheWrite + output))),
-  };
-}
-
 function normalizeEffortValue(effort, fallback = '') {
   if (effort === undefined || effort === null) return fallback;
   const s = String(effort).trim().toLowerCase();
@@ -447,9 +415,11 @@ export class AgyApiClient {
     botAgyHome = '',
     workspaceDir = process.cwd(),
     stateFile = '',
-    defaultModel = DEFAULT_AGY_MODEL,
+    defaultModel,
+    defaultModelExplicit = Boolean(String(defaultModel ?? '').trim()),
     defaultEffort = 'low',
     turnTimeoutMs = 600000,
+    imageToolTimeoutMs = 180_000,
     maxThinkingMs = 75_000,
     maxThinkingChars = 5500,
     contextGuard = undefined,
@@ -479,10 +449,14 @@ export class AgyApiClient {
     this.binaryPath = resolveAgyBinary(binaryPath, { dataDir: this.dataDir });
     this.workspaceDir = path.resolve(String(workspaceDir || process.cwd()));
     this.defaultModel = String(defaultModel || DEFAULT_AGY_MODEL).trim();
+    this.defaultModelExplicit = Boolean(defaultModelExplicit);
     this.defaultEffort = normalizeEffortValue(defaultEffort, 'low');
     this.turnTimeoutMs = Number.isFinite(Number(turnTimeoutMs)) && Number(turnTimeoutMs) > 0
       ? Number(turnTimeoutMs)
       : 600000;
+    this.imageToolTimeoutMs = Number.isFinite(Number(imageToolTimeoutMs)) && Number(imageToolTimeoutMs) >= 0
+      ? Number(imageToolTimeoutMs)
+      : 180_000;
     this.maxThinkingMs = Number.isFinite(Number(maxThinkingMs)) && Number(maxThinkingMs) >= 0
       ? Math.round(Number(maxThinkingMs))
       : 75_000;
@@ -577,8 +551,10 @@ export class AgyApiClient {
         ? (typeof rec.conversationModel === 'string' && rec.conversationModel ? rec.conversationModel : recModel)
         : null;
       let restoredPromptTokens = Number.isFinite(Number(rec.lastPromptTokens)) ? Number(rec.lastPromptTokens) : 0;
-      if (convId && restoredPromptTokens <= 0 && !this._hasCustomSpawn) {
-        restoredPromptTokens = probeTranscriptLastPromptTokens(convId, this._homeDir);
+      if (convId && !this._hasCustomSpawn && (
+        restoredPromptTokens <= 0 || (data.version === 1 && rec.lastBackend !== 'agy-cli')
+      )) {
+        restoredPromptTokens = probeTranscriptLastPromptTokens(convId, this._homeDir) || restoredPromptTokens;
       }
       this._sessions.set(sessionId, {
         sessionId,
@@ -589,6 +565,7 @@ export class AgyApiClient {
         conversationModel: convModel,
         lastBackend: typeof rec.lastBackend === 'string' ? rec.lastBackend : '',
         model: recModel,
+        modelExplicit: rec.modelExplicit ?? (this.defaultModelExplicit || recModel !== this.defaultModel),
         effort: normalizeEffortValue(rec.effort, this.defaultEffort),
         queue: [],
         running: false,
@@ -616,6 +593,7 @@ export class AgyApiClient {
         conversationModel: s.conversationId ? (s.conversationModel || null) : null,
         lastBackend: s.lastBackend || '',
         model: s.model || this.defaultModel,
+        modelExplicit: s.modelExplicit === true,
         effort: s.effort ?? this.defaultEffort,
         workspaceId: s.workspaceId || 'ws-default',
         cwd: s.cwd || this.workspaceDir,
@@ -633,7 +611,7 @@ export class AgyApiClient {
     }
     try {
       atomicWriteJson(this.stateFile, {
-        version: 1,
+        version: 2,
         updatedAt: Date.now(),
         sessions,
       });
@@ -656,6 +634,7 @@ export class AgyApiClient {
         conversationId: null,
         conversationModel: null,
         model: String(overrides.model || this.defaultModel),
+        modelExplicit: Boolean(overrides.model) || this.defaultModelExplicit,
         effort: normalizeEffortValue(overrides.effort, this.defaultEffort),
         queue: [],
         running: false,
@@ -999,6 +978,7 @@ export class AgyApiClient {
     const modelChanged = typeof model === 'string' && model.trim().length > 0;
     if (modelChanged) {
       this.defaultModel = model.trim();
+      this.defaultModelExplicit = true;
     }
     if (effort !== undefined) {
       this.defaultEffort = normalizeEffortValue(effort, this.defaultEffort);
@@ -1012,14 +992,18 @@ export class AgyApiClient {
     let rotatedCount = 0;
     for (const session of this._sessions.values()) {
       const prevBoundModel = session.conversationModel || session.model || '';
-      session.model = this.defaultModel;
+      const wasExplicit = session.modelExplicit;
+      if (modelChanged) {
+        session.model = this.defaultModel;
+        session.modelExplicit = true;
+      }
       session.effort = this.defaultEffort;
       session.updatedAt = now;
       if (
         modelChanged
         && session.conversationId
         && prevBoundModel
-        && prevBoundModel !== this.defaultModel
+        && (prevBoundModel !== this.defaultModel || !wasExplicit)
         && (session.lastBackend === 'client-ls' || !this._hasCustomSpawn)
       ) {
         const rot = this.rotateSessionConversation(session.sessionId, `切换模型 ${prevBoundModel} -> ${this.defaultModel}`);
@@ -1339,7 +1323,7 @@ export class AgyApiClient {
       stderrRing: [],
       lineListener: null,
       closeListener: null,
-      prevCumUsage: { input: 0, output: 0, thinking: 0, cacheRead: 0, total: 0 },
+      prevCumUsage: normalizeAgyUsage({}),
       prevCumDuration: 0,
     };
 
@@ -1609,23 +1593,25 @@ export class AgyApiClient {
       if (!sessionId) return this._err('session/invalid', 'sessionId is required');
       const session = this._ensureSessionRecord(sessionId);
       const provider = String(payload?.provider || 'antigravity');
-      const hasExplicitModel = typeof payload?.model === 'string' && payload.model.trim().length > 0;
-      const nextModel = hasExplicitModel
+      const hasModel = typeof payload?.model === 'string' && payload.model.trim().length > 0;
+      const nextModel = hasModel
         ? payload.model.trim()
         : (session.model || this.defaultModel);
       const nextEffort = payload?.reasoningEffort !== undefined
         ? normalizeEffortValue(payload.reasoningEffort, 'none')
         : (session.effort ?? this.defaultEffort);
       const prevBoundModel = session.conversationModel || session.model || '';
+      const wasExplicit = session.modelExplicit;
 
       session.model = nextModel;
+      if (hasModel) session.modelExplicit = payload.modelExplicit !== false;
       session.effort = nextEffort;
       session.updatedAt = Date.now();
       if (
-        hasExplicitModel
+        hasModel
         && session.conversationId
         && prevBoundModel
-        && prevBoundModel !== nextModel
+        && (prevBoundModel !== nextModel || (session.modelExplicit && !wasExplicit))
         && (session.lastBackend === 'client-ls' || !this._hasCustomSpawn)
       ) {
         this.rotateSessionConversation(sessionId, `切换模型 ${prevBoundModel} -> ${nextModel}`);
@@ -1659,6 +1645,7 @@ export class AgyApiClient {
       session.queue.push({
         requestId,
         promptText,
+        contextGuardChecked: payload.contextGuardChecked === true && !session.running && session.queue.length === 0,
         enqueuedAt: Date.now(),
       });
       session.updatedAt = Date.now();
@@ -1776,6 +1763,12 @@ export class AgyApiClient {
     const session = this._sessions.get(sessionId);
     if (!session || session.running || session.queue.length === 0) return;
     const job = session.queue.shift();
+    if (!job.contextGuardChecked) {
+      const autoRot = this.checkAndRotateIfNeeded(sessionId);
+      if (autoRot.rotated) {
+        this.log(`[context-guard] 会话 ${this._resolveSessionKey(sessionId) || sessionId} 已轮换 (${autoRot.reason})`);
+      }
+    }
     session.running = true;
     session.currentTool = null;
     session.updatedAt = Date.now();
@@ -1849,12 +1842,6 @@ export class AgyApiClient {
   }
 
   async _runTurnWithSlot(session, job, isRetryWithoutConversation = false) {
-    if (!isRetryWithoutConversation) {
-      const autoRot = this.checkAndRotateIfNeeded(session.sessionId);
-      if (autoRot.rotated) {
-        this.log(`[context-guard] 🧹 会话 ${this._resolveSessionKey(session.sessionId) || session.sessionId} 自动换新归档旧上下文 (${autoRot.reason})`);
-      }
-    }
     const chosenBackend = await this._selectTurnBackend();
     if (session.lastBackend && session.lastBackend !== chosenBackend && session.conversationId) {
       this.log(`[agy-client] 会话 ${session.sessionId} 推理引擎从 ${session.lastBackend} 切换至 ${chosenBackend}，已重置会话绑定`);
@@ -1875,13 +1862,14 @@ export class AgyApiClient {
     let turnModel = session.model || this.defaultModel;
     if (
       !this._modelsCache
+      && !session.modelExplicit
       && !this._hasCustomSpawn
       && !this._hasCustomExecFile
       && (/^gemini-3\.8-flash/i.test(turnModel) || /^gemini-4-argon-(?:low|medium|high)$/i.test(turnModel))
     ) {
       try { await this.fetchAvailableModels({ force: false }); } catch {}
     }
-    if (Array.isArray(this._modelsCache) && this._modelsCache.length > 0 && this._modelsProbed) {
+    if (!session.modelExplicit && Array.isArray(this._modelsCache) && this._modelsCache.length > 0 && this._modelsProbed) {
       const compatModel = pickBestAvailableAgyModel(turnModel, this._modelsCache);
       if (compatModel && compatModel !== turnModel) {
         this.log(`[agy-client] 模型 "${turnModel}" 不在当前账号可用列表中，自动适配为 "${compatModel}"`);
@@ -1916,7 +1904,7 @@ export class AgyApiClient {
       '--disable-slash-commands',
     );
     if (Number.isFinite(this.turnTimeoutMs) && this.turnTimeoutMs > 0) {
-      const secs = Math.max(10, Math.ceil(this.turnTimeoutMs / 1000));
+      const secs = Math.ceil(Math.max(this.turnTimeoutMs, 45 * 60_000) / 1000);
       cliArgs.push('--print-timeout', `${secs}s`);
     }
     // agy.exe 的 --print/-p 必须显式绑定值且不消费 stdin，使用 --print=<text> 传递多行提示词
@@ -1965,6 +1953,13 @@ export class AgyApiClient {
     let cliThinkingStartAt = 0;
     let cliThinkingChars = 0;
     let cliThinkingTimer = null;
+    const activeToolDeadlines = new Map();
+    const cliWatchdogDelay = () => {
+      const now = Date.now();
+      const chatDeadline = now + this.turnTimeoutMs;
+      const deadline = Math.max(chatDeadline, ...activeToolDeadlines.values());
+      return deadline - now;
+    };
 
     const resetCliThinkingGuard = () => {
       cliThinkingStartAt = 0;
@@ -2114,10 +2109,15 @@ export class AgyApiClient {
           if (state === 'ACTIVE') {
             resetCliThinkingGuard();
             if (rawToolName && hasMcpParams) {
+              const wait = agyToolWaitMs(rawToolName, toolInfo.parameters, this.imageToolTimeoutMs);
+              if (wait > 0 && !activeToolDeadlines.has(stepIndex)) {
+                activeToolDeadlines.set(stepIndex, Date.now() + wait);
+              }
               emitToolCallForStep(stepIndex, rawToolName, toolInfo);
             }
           } else if (state === 'DONE' || state === 'ERROR') {
             resetCliThinkingGuard();
+            activeToolDeadlines.delete(stepIndex);
             const callRec = emitToolCallForStep(stepIndex, rawToolName, toolInfo);
             if (!emittedToolResults.has(stepIndex)) {
               emittedToolResults.add(stepIndex);
@@ -2171,7 +2171,7 @@ export class AgyApiClient {
           const text = stepTextByIndex.get(stepIndex) || '';
           const normUsage = normalizeAgyUsage(su.usage, turnModel);
           if (normUsage) {
-            const stepCtx = (Number(normUsage.inputTokens) || 0) + (Number(normUsage.cacheReadTokens) || 0);
+            const stepCtx = agyPromptTokens(normUsage);
             if (stepCtx > 0) lastCliPromptTokens = stepCtx;
           }
           if (text || normUsage) {
@@ -2218,8 +2218,7 @@ export class AgyApiClient {
         }
 
         return new Promise((resolve) => {
-          const idleTimeoutMs = (this.turnTimeoutMs >= 300_000 ? this.turnTimeoutMs + 45_000 : this.turnTimeoutMs) + 15_000;
-          const maxWallMs = Math.max(idleTimeoutMs, 45 * 60_000);
+          const maxWallMs = Math.max(this.turnTimeoutMs, 45 * 60_000);
           let settled = false;
           let idleTimer = null;
 
@@ -2250,7 +2249,7 @@ export class AgyApiClient {
             idleTimer = setTimeout(() => {
               timedOut = true;
               finishWarmTurn(-1, true);
-            }, idleTimeoutMs);
+            }, cliWatchdogDelay());
             idleTimer.unref?.();
           };
           resetIdleTimer();
@@ -2261,28 +2260,26 @@ export class AgyApiClient {
           absWallTimer.unref?.();
 
           entry.lineListener = (line) => {
-            resetIdleTimer();
             handleNdjsonLine(line);
+            if (!settled) resetIdleTimer();
             if (finalResult) {
               // 对常驻 stream-json 进程的累计 usage / duration_seconds 计算精确单轮差分（参考官方 headless.md 规范）
               if (finalResult.usage && typeof finalResult.usage === 'object') {
-                const u = finalResult.usage;
-                const curIn = Number(u.input_tokens ?? u.inputTokens ?? 0) || 0;
-                const curOut = Number(u.output_tokens ?? u.outputTokens ?? 0) || 0;
-                const curTh = Number(u.thinking_tokens ?? u.thinkingTokens ?? 0) || 0;
-                const curCr = Number(u.cache_read_tokens ?? u.cacheReadTokens ?? 0) || 0;
-                const curTot = Number(u.total_tokens ?? u.totalTokens ?? 0) || 0;
+                const usage = normalizeAgyUsage(finalResult.usage);
+                const delta = (field) => Math.max(0, usage[field] - entry.prevCumUsage[field]);
                 finalResult = {
                   ...finalResult,
                   usage: {
-                    input_tokens: Math.max(0, curIn - entry.prevCumUsage.input),
-                    output_tokens: Math.max(0, curOut - entry.prevCumUsage.output),
-                    thinking_tokens: Math.max(0, curTh - entry.prevCumUsage.thinking),
-                    cache_read_tokens: Math.max(0, curCr - entry.prevCumUsage.cacheRead),
-                    total_tokens: Math.max(0, curTot - entry.prevCumUsage.total),
+                    input_tokens: delta('input_tokens'),
+                    uncached_input_tokens: delta('inputTokens'),
+                    output_tokens: delta('outputTokens'),
+                    thinking_tokens: delta('reasoningTokens'),
+                    cache_read_tokens: delta('cacheReadTokens'),
+                    cache_write_tokens: delta('cacheWriteTokens'),
+                    total_tokens: delta('total_tokens'),
                   },
                 };
-                entry.prevCumUsage = { input: curIn, output: curOut, thinking: curTh, cacheRead: curCr, total: curTot };
+                entry.prevCumUsage = usage;
               }
               if (Number.isFinite(Number(finalResult.duration_seconds))) {
                 const curDur = Number(finalResult.duration_seconds);
@@ -2338,15 +2335,14 @@ export class AgyApiClient {
         };
         let stdoutBuf = '';
 
-        const idleTimeoutMs = (this.turnTimeoutMs >= 300_000 ? this.turnTimeoutMs + 45_000 : this.turnTimeoutMs) + 15_000;
-        const maxWallMs = Math.max(idleTimeoutMs, 45 * 60_000);
+        const maxWallMs = Math.max(this.turnTimeoutMs, 45 * 60_000);
         let idleTimer = null;
         const resetIdleTimer = () => {
           if (idleTimer) clearTimeout(idleTimer);
           idleTimer = setTimeout(() => {
             timedOut = true;
             this._killProcess(child);
-          }, idleTimeoutMs);
+          }, cliWatchdogDelay());
           idleTimer.unref?.();
         };
         resetIdleTimer();
@@ -2358,7 +2354,6 @@ export class AgyApiClient {
 
         child.stdout?.setEncoding('utf8');
         child.stdout?.on('data', (chunk) => {
-          resetIdleTimer();
           stdoutBuf += chunk;
           let idx;
           while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
@@ -2366,6 +2361,7 @@ export class AgyApiClient {
             stdoutBuf = stdoutBuf.slice(idx + 1);
             handleNdjsonLine(line);
           }
+          resetIdleTimer();
         });
 
         child.stderr?.setEncoding('utf8');
@@ -2417,6 +2413,7 @@ export class AgyApiClient {
     // If CLI rejected an unavailable/retired model (e.g., gemini-3.8-flash-* or tier-restricted model), probe real models & retry once.
     if (
       !isRetryWithoutConversation
+      && !session.modelExplicit
       && !turnState.aborted
       && !timedOut
       && emittedToolCalls.size === 0
@@ -2429,7 +2426,6 @@ export class AgyApiClient {
         const nextModel = pickBestAvailableAgyModel(turnModel, fetched?.models || []);
         if (nextModel && nextModel !== turnModel) {
           this.log(`[agy-client] CLI 报告模型 "${turnModel}" 不可用，已自动切换为当前账号可用模型 "${nextModel}" 重试`);
-          this.defaultModel = nextModel;
           session.model = nextModel;
           session.conversationId = null;
           this._closeWarmProcess(sessionId);
@@ -2500,8 +2496,7 @@ export class AgyApiClient {
     const succeeded = !spawnError && !timedOut && !thinkingGuardReason && exitCode === 0 && (!resultStatus || resultStatus === 'SUCCESS');
 
     if (succeeded) {
-      const finalCtx = lastCliPromptTokens
-        || ((Number(normFinalUsage?.inputTokens) || 0) + (Number(normFinalUsage?.cacheReadTokens) || 0));
+      const finalCtx = lastCliPromptTokens || agyPromptTokens(normFinalUsage);
       if (finalCtx > 0) session.lastPromptTokens = finalCtx;
       session.convTurns = (Number(session.convTurns) || 0) + 1;
       session.lastTurnEndedAt = Date.now();
@@ -2520,7 +2515,7 @@ export class AgyApiClient {
       });
       this._emitSessionEvent(sessionId, 'turn/end', {
         turn: turnNumber,
-        reason: { kind: 'completed' },
+        reason: { kind: resultResponse || emittedAssistantSteps.size > 0 ? 'completed' : 'empty' },
       });
     } else {
       const errMsg = thinkingGuardReason
@@ -2648,8 +2643,10 @@ export class AgyApiClient {
         conversationId: session.conversationId,
         sessionKey: this._resolveSessionKey(sessionId),
         model: turnModel,
+        modelExplicit: session.modelExplicit === true,
         promptText: promptForLs,
         timeoutMs: this.turnTimeoutMs,
+        imageToolTimeoutMs: this.imageToolTimeoutMs,
         maxThinkingMs: this.maxThinkingMs,
         maxThinkingChars: this.maxThinkingChars,
         turnState,
@@ -2784,10 +2781,10 @@ export class AgyApiClient {
 
       const normFinalUsage = normalizeAgyUsage(result?.usage, result?.model || turnModel);
       let stepCtx = Number(result?.lastStepPromptTokens) || 0;
-      if (stepCtx <= 0 && session.conversationId && !this._hasCustomSpawn) {
+      if (stepCtx <= 0 && result?.outcome !== 'completed' && session.conversationId && !this._hasCustomSpawn) {
         stepCtx = probeTranscriptLastPromptTokens(session.conversationId, this._homeDir);
       }
-      if (stepCtx > 0) session.lastPromptTokens = stepCtx;
+      if (stepCtx > 0 || result?.outcome === 'completed') session.lastPromptTokens = stepCtx;
       session.convTurns = (Number(session.convTurns) || 0) + 1;
       session.lastTurnEndedAt = Date.now();
       this._saveState();
@@ -2812,14 +2809,14 @@ export class AgyApiClient {
         model: result?.model || turnModel,
         effort: turnEffort,
         conversationId: session.conversationId,
-        status: 'SUCCESS',
+        status: result?.outcome === 'empty' ? 'EMPTY' : 'SUCCESS',
         durationSeconds,
         response: result?.response || '',
         usage: normFinalUsage || undefined,
       });
       this._emitSessionEvent(sessionId, 'turn/end', {
         turn: turnNumber,
-        reason: { kind: 'completed' },
+        reason: { kind: result?.outcome === 'empty' ? 'empty' : 'completed' },
       });
     } catch (error) {
       turnState.finished = true;
@@ -2827,6 +2824,7 @@ export class AgyApiClient {
       const errMsg = error?.message || String(error);
       const isThirdPartyQuotaOnGemini = hadExistingConv
         && Boolean(session.conversationId)
+        && !error?.toolFailed
         && /third[-_\s]?party\s+quota|please\s+switch\s+to\s+gemini/i.test(errMsg)
         && /gemini|flash/i.test(turnModel);
       if (isThirdPartyQuotaOnGemini) {
@@ -2846,7 +2844,7 @@ export class AgyApiClient {
         session.updatedAt = Date.now();
         this._saveState();
         this.log(`[agy-client] 会话 ${this._resolveSessionKey(sessionId) || sessionId} 续聊旧 conversationId (${staleConvId}) 命中第三方模型 429 配额上限，已自动归档并解绑旧会话，下一轮将使用当前模型 (${turnModel}) 重建且不触发全局熔断`);
-      } else {
+      } else if (!error?.toolFailed && !error?.submitUncertain) {
         this._tripCircuitIfMatched(errMsg);
       }
       this._emitLive({
@@ -2865,6 +2863,7 @@ export class AgyApiClient {
         reason: {
           kind: 'error',
           message: errMsg,
+          submitUncertain: Boolean(error?.submitUncertain),
           thinkingGuardTripped: Boolean(error?.thinkingGuardTripped),
           error: { message: errMsg, thinkingGuardTripped: Boolean(error?.thinkingGuardTripped) },
         },

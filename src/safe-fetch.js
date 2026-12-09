@@ -13,12 +13,18 @@ import { StringDecoder } from 'node:string_decoder';
 
 const dnsLookup = dns.promises.lookup;
 
-function withTimeout(promise, ms, label) {
+function withTimeout(promise, ms, label, signal) {
   let timer;
+  let onAbort;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(`操作超时(${ms}ms)：${label}`)), ms);
+    onAbort = () => reject(signal.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([promise, timeout]).finally(() => {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  });
 }
 
 function ipv4FromLast32(lower) {
@@ -139,17 +145,19 @@ const DOH_ENDPOINTS = ['https://223.5.5.5/resolve', 'https://223.6.6.6/resolve']
 const DOH_CACHE_TTL_MS = 60_000;
 const dohCache = new Map(); // hostname -> { expiresAt, addresses }
 
-async function resolveViaDoh(hostname) {
+async function resolveViaDoh(hostname, signal) {
   const now = Date.now();
   const cached = dohCache.get(hostname);
   if (cached && cached.expiresAt > now) {
     return cached.addresses;
   }
   for (const endpoint of DOH_ENDPOINTS) {
+    signal?.throwIfAborted();
     try {
+      const timeout = AbortSignal.timeout(3500);
       const res = await fetch(`${endpoint}?name=${encodeURIComponent(hostname)}&type=A`, {
         headers: { accept: 'application/dns-json' },
-        signal: AbortSignal.timeout(3500)
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout
       });
       if (!res.ok) continue;
       const data = await res.json();
@@ -169,11 +177,13 @@ async function resolveViaDoh(hostname) {
       // 尝试下一个 DoH 端点
     }
   }
+  signal?.throwIfAborted();
   return [];
 }
 
 /** 解析主机名并校验**全部**解析结果，返回可尝试的地址列表（IPv4 优先）。 */
-export async function resolveSafeAddresses(hostname) {
+export async function resolveSafeAddresses(hostname, signal) {
+  signal?.throwIfAborted();
   const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!h) throw new Error('主机名为空');
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) {
@@ -185,13 +195,14 @@ export async function resolveSafeAddresses(hostname) {
   }
   let addresses;
   try {
-    addresses = await withTimeout(dnsLookup(h, { all: true, verbatim: true }), 5000, `DNS 解析 ${h}`);
+    addresses = await withTimeout(dnsLookup(h, { all: true, verbatim: true }), 5000, `DNS 解析 ${h}`, signal);
   } catch (error) {
+    signal?.throwIfAborted();
     throw new Error(`域名解析失败：${error?.message ?? error}`);
   }
   if (!addresses.length) throw new Error('域名没有解析结果');
   if (addresses.some(({ address }) => /^198\.(?:18|19)\./.test(String(address || '')))) {
-    const dohAddresses = await resolveViaDoh(h);
+    const dohAddresses = await resolveViaDoh(h, signal);
     if (dohAddresses.length > 0) {
       addresses = dohAddresses;
     }
@@ -236,7 +247,7 @@ export async function validateFetchUrl(raw, opts = {}) {
       throw new Error(`端口 ${port} 不在允许列表（${opts.allowPorts.join('/')}）内，已阻止`);
     }
   }
-  const addresses = await resolveSafeAddresses(url.hostname);
+  const addresses = await resolveSafeAddresses(url.hostname, opts.signal);
   return { url, ip: addresses[0], addresses };
 }
 
@@ -256,7 +267,7 @@ function validateLimit(value, name) {
  * 返回 `{ok:true,result}` 或 `{ok:false,error,retryable}`；retryable 只标记网络层失败
  * （连接失败/超时/正文中断），大小与图片签名等策略性拒绝不重试。
  */
-function attemptOnce(url, address, limit, binary, budgetMs) {
+function attemptOnce(url, address, limit, binary, budgetMs, signal) {
   return new Promise((resolve) => {
     let settled = false;
     let req;
@@ -292,6 +303,7 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
         servername: url.protocol === 'https:' && !net.isIP(hostname) ? hostname : undefined,
         rejectUnauthorized: url.protocol === 'https:',
         timeout: budgetMs,
+        signal,
       }, (res) => {
         response = res;
         res.on('error', (error) => fail(error, true));
@@ -363,19 +375,21 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
  * 而「第一个地址是坏的 IPv6」不会再白等 20 秒。
  * 所有地址都失败时抛最后一个错误（保留原始错误文案，便于日志排查）。
  */
-async function requestOnce(url, addresses, limit, binary = false) {
+async function requestOnce(url, addresses, limit, binary = false, signal) {
   const list = (Array.isArray(addresses) ? addresses : [addresses]).filter(Boolean);
   if (!list.length) throw new Error(`没有可用地址：${url.hostname}`);
   const deadline = Date.now() + REQUEST_TIMEOUT_MS;
   let lastError = null;
   const attempts = Math.min(list.length, MAX_ADDRESS_ATTEMPTS);
   for (let i = 0; i < attempts; i += 1) {
+    signal?.throwIfAborted();
     const remaining = deadline - Date.now();
     if (remaining <= 250) break;
     const budget = list.length === 1
       ? REQUEST_TIMEOUT_MS
       : Math.min(ATTEMPT_TIMEOUT_MS, remaining);
-    const outcome = await attemptOnce(url, list[i], limit, binary, budget);
+    const outcome = await attemptOnce(url, list[i], limit, binary, budget, signal);
+    signal?.throwIfAborted();
     if (outcome.ok) return outcome.result;
     lastError = outcome.error;
     if (!outcome.retryable) throw outcome.error;
@@ -395,7 +409,7 @@ export async function safeFetch(urlString, maxChars = 50000, opts = {}) {
   const MAX_REDIRECTS = 5;
   let { url, addresses } = await validateFetchUrl(urlString, opts);
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
-    const result = await requestOnce(url, addresses, maxChars);
+    const result = await requestOnce(url, addresses, maxChars, false, opts.signal);
     if ([301, 302, 303, 307, 308].includes(result.statusCode)) {
       if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
       const next = new URL(result.redirect, url).toString();
@@ -429,7 +443,7 @@ export async function safeFetchBuffer(urlString, maxBytes = 8 * 1024 * 1024, opt
   const MAX_REDIRECTS = 5;
   let { url, addresses } = await validateFetchUrl(urlString, opts);
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
-    const result = await requestOnce(url, addresses, maxBytes, true);
+    const result = await requestOnce(url, addresses, maxBytes, true, opts.signal);
     if ([301, 302, 303, 307, 308].includes(result.statusCode)) {
       if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
       const next = new URL(result.redirect, url).toString();

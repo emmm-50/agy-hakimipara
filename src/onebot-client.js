@@ -1150,34 +1150,31 @@ export class OneBotClient extends EventEmitter {
   }
 
   async requestViaWs(conn, action, params = {}, options = {}) {
+    const { signal } = options;
+    signal?.throwIfAborted();
     const echo = options.echo ?? `ob-${process.pid}-${++this._echoSeq}-${Date.now().toString(36)}`;
     const key = String(echo);
     const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : this.requestTimeoutMs;
-
-    const promise = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this._pending.delete(key);
-        reject(new Error(`OneBot WS 请求 ${action} 超时 (${timeoutMs}ms)`));
-      }, timeoutMs);
-      timer.unref?.();
-      this._pending.set(key, { resolve, reject, timer });
-    });
+    let onAbort;
+    let pending;
 
     try {
-      conn.send(JSON.stringify({
-        action,
-        params: params ?? {},
-        echo,
-      }));
-    } catch (err) {
-      const p = this._pending.get(key);
-      if (p) {
-        clearTimeout(p.timer);
-        this._pending.delete(key);
-      }
-      throw err;
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`OneBot WS 请求 ${action} 超时 (${timeoutMs}ms)`));
+        }, timeoutMs);
+        timer.unref?.();
+        onAbort = () => reject(signal.reason);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        pending = { resolve, reject, timer };
+        this._pending.set(key, pending);
+        conn.send(JSON.stringify({ action, params: params ?? {}, echo }));
+      });
+    } finally {
+      if (pending) clearTimeout(pending.timer);
+      if (this._pending.get(key) === pending) this._pending.delete(key);
+      signal?.removeEventListener('abort', onAbort);
     }
-    return promise;
   }
 
   async requestViaHttp(action, params = {}, options = {}) {
@@ -1191,6 +1188,8 @@ export class OneBotClient extends EventEmitter {
     const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : this.requestTimeoutMs;
     const cleanAction = String(action).replace(/^\/+/, '');
 
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
     const res = await fetch(`${base}/${cleanAction}`, {
       method: 'POST',
       headers: {
@@ -1198,7 +1197,7 @@ export class OneBotClient extends EventEmitter {
         ...(token ? { authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify(params ?? {}),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
 
     if (!res.ok) {
@@ -1209,6 +1208,7 @@ export class OneBotClient extends EventEmitter {
     }
 
     const body = await res.json().catch(() => null);
+    signal.throwIfAborted();
     if (!body || typeof body !== 'object') {
       throw new Error(`OneBot HTTP ${cleanAction} 返回了非 JSON 内容`);
     }
@@ -1219,11 +1219,13 @@ export class OneBotClient extends EventEmitter {
    * 发送一个 OneBot v11 动作并返回原始信封 `{ status, retcode, data, wording, echo }`
    */
   async request(action, params = {}, options = {}) {
+    options.signal?.throwIfAborted();
     const sock = this._pickActionSocket();
     if (sock) {
       try {
         return await this.requestViaWs(sock, action, params, options);
       } catch (wsErr) {
+        options.signal?.throwIfAborted();
         if (this.httpUrl) {
           return await this.requestViaHttp(action, params, options);
         }
@@ -1234,7 +1236,23 @@ export class OneBotClient extends EventEmitter {
     // 若为正向模式且当前未连接，尝试快速重连一次，失败则走 HTTP 兜底
     if (this.mode !== 'ws-reverse' && !this._closedByUser) {
       try {
-        await this.connect();
+        if (options.signal) {
+          // The connection is shared with other callers. Stop waiting without closing it.
+          const { signal } = options;
+          let onAbort;
+          const aborted = new Promise((_, reject) => {
+            onAbort = () => reject(signal.reason);
+            signal.addEventListener('abort', onAbort, { once: true });
+          });
+          try {
+            await Promise.race([this.connect(), aborted]);
+          } finally {
+            signal.removeEventListener('abort', onAbort);
+          }
+        } else {
+          await this.connect();
+        }
+        options.signal?.throwIfAborted();
         const afterSock = this._pickActionSocket();
         if (afterSock) {
           return await this.requestViaWs(afterSock, action, params, options);
@@ -1244,6 +1262,7 @@ export class OneBotClient extends EventEmitter {
       }
     }
 
+    options.signal?.throwIfAborted();
     if (this.httpUrl) {
       return await this.requestViaHttp(action, params, options);
     }

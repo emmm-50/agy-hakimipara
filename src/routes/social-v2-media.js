@@ -35,6 +35,24 @@ import {
 } from '../send-voice-lib.js';
 import { looksLikeUnfinished } from '../v2-wait.js';
 
+// Leave time for bridge and MCP transport to deliver the result before the 180s client limit.
+const MEDIA_REQUEST_TIMEOUT_MS = 150_000;
+
+function mediaRequestBudget(res, timeoutMs = MEDIA_REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('媒体读取达到本次时间上限')), timeoutMs);
+  timer.unref?.();
+  const onClose = () => controller.abort(new Error('客户端已断开'));
+  res.once('close', onClose);
+  return {
+    signal: controller.signal,
+    close() {
+      clearTimeout(timer);
+      res.off('close', onClose);
+    },
+  };
+}
+
 /**
  * 创建二代贴图、语音、长等待、工具日志、记忆、转发与媒体发送路由处理器。
  * @param {object} ctx - 共享桥接上下文
@@ -284,7 +302,7 @@ export function createSocialV2MediaRoutes(ctx) {
       if (!key || !promptText) { sendJson({ ok: false, error: 'key 和 prompt 不能为空' }, 400); return true; }
       if (req.headers['x-agent-token'] && !ctx.agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return true; }
       if (req.headers['x-agent-token'] && !ctx.v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return true; }
-      if (req.headers['x-agent-token'] && !ctx.v2ToolEnabled('sendGeneratedImage')) { sendJson({ ok: false, error: '工具未启用：生图发送已关闭' }, 403); return true; }
+      if (req.headers['x-agent-token'] && !ctx.v2ToolEnabled('codexGenerateImage')) { sendJson({ ok: false, error: '工具未启用：qq_codex_generate_image' }, 403); return true; }
       if (ctx.currentMode !== 'reserved2') { sendJson({ ok: false, error: '该接口仅 reserved2 模式可用' }, 403); return true; }
       if (!req.headers['x-agent-token']) { sendJson({ ok: false, error: 'reserved2 模式发送必须携带 agent token' }, 403); return true; }
       const keyMatch = /^(group|private):(\d+)$/.exec(key);
@@ -1452,8 +1470,9 @@ export function createSocialV2MediaRoutes(ctx) {
         sendJson({ ok: false, error: '该转发消息 id 不在当前会话可见范围内，拒绝读取' }, 404);
         return true;
       }
+      const budget = mediaRequestBudget(res, 110_000);
       try {
-        const data = await ctx.bot.raw('get_forward_msg', { id });
+        const data = await ctx.bot.raw('get_forward_msg', { id }, { signal: budget.signal });
         const formatted = formatForwardResponse(data);
         const remember = (fid) => {
           if (!fid) return;
@@ -1487,8 +1506,9 @@ export function createSocialV2MediaRoutes(ctx) {
           }
         }
         for (const fid of nestedIds) {
+          if (budget.signal.aborted) break;
           try {
-            const ndata = await ctx.bot.raw('get_forward_msg', { id: fid });
+            const ndata = await ctx.bot.raw('get_forward_msg', { id: fid }, { signal: budget.signal });
             const nfmt = formatForwardResponse(ndata, { maxMessages: 3, maxCharsPerMessage: 120 });
             for (const nm of nfmt.messages || []) {
               for (const nfid of nm.nestedForwardIds || []) remember(nfid);
@@ -1499,13 +1519,17 @@ export function createSocialV2MediaRoutes(ctx) {
             nestedPreviews.push({ id: fid, error: '嵌套转发读取失败' });
           }
         }
-        // 把本层出现的媒体登记为「本会话确实见过」，供 qq_get_forward_media 取图。
-        // 与 seenForwardIds 是同一套思路：只允许取回本会话见过的转发内容。
-        ctx.rememberForwardMedia(key, formatted.messages || []);
-        sendJson({ ok: true, key, id, ...formatted, nestedPreviews });
+        // Register exactly the parent and preview nodes being returned.
+        ctx.rememberForwardMedia(key, [
+          ...(formatted.messages || []),
+          ...nestedPreviews.flatMap((preview) => preview.messages || []),
+        ]);
+        sendJson({ ok: true, key, id, ...formatted, nestedPreviews, maxMediaCount: ctx.MAX_MEDIA_COUNT });
       } catch (error) {
         ctx.log(`合并转发查询失败 ${key} ${id}: ${error?.message ?? error}`);
         sendJson({ ok: false, error: `合并转发查询失败：${error?.message ?? error}` }, 500);
+      } finally {
+        budget.close();
       }
       return true;
     }
@@ -1542,12 +1566,19 @@ export function createSocialV2MediaRoutes(ctx) {
         media.push({ ...record.media });
       }
       if (!media.length) { sendJson({ ok: true, key, media: [], images: [] }); return true; }
+      const requestedTimeoutMs = Number(body.timeoutMs);
+      const timeoutMs = Number.isSafeInteger(requestedTimeoutMs) && requestedTimeoutMs > 0
+        ? Math.min(MEDIA_REQUEST_TIMEOUT_MS, requestedTimeoutMs)
+        : MEDIA_REQUEST_TIMEOUT_MS;
+      const budget = mediaRequestBudget(res, timeoutMs);
       try {
-        const images = await ctx.fetchMediaData(media);
-        sendJson({ ok: true, key, media, images });
+        const images = await ctx.fetchMediaData(media, budget);
+        sendJson({ ok: true, key, media, images, mediaTimedOut: budget.signal.aborted });
       } catch (error) {
         ctx.log(`转发媒体读取失败 ${key}:`, error?.message ?? error);
         sendJson({ ok: false, error: `转发媒体读取失败：${error?.message ?? error}` }, 500);
+      } finally {
+        budget.close();
       }
       return true;
     }
@@ -1935,39 +1966,34 @@ export function createSocialV2MediaRoutes(ctx) {
         return true;
       }
       const media = ctx.findMessageMedia(key, messageId);
-      let unreadSummary = null;
-      const v2State = ctx.socialV2?.conversations?.get(key);
-      if (v2State && Array.isArray(v2State.unread) && v2State.unread.length > 0) {
-        const latestUnread = v2State.unread.slice(-5).map((m) => ({
-          seq: m?.seq,
-          sender: m?.sender || '',
-          text: String(m?.text || m?.plain || '').slice(0, 120),
-          time: m?.time || 0,
-        }));
-        const lastSeq = Number(v2State.unread[v2State.unread.length - 1]?.seq || v2State.lastUnreadSeq || 0);
-        unreadSummary = {
+      const budget = mediaRequestBudget(res);
+      try {
+        const images = media.length ? await ctx.fetchMediaData(media, budget) : [];
+        const v2State = agentToken && ctx.v2ToolEnabled('getUnread') && ctx.socialV2?.conversations?.get(key);
+        const unreadSummary = v2State?.unread?.length ? {
           unreadCount: v2State.unread.length,
-          readThroughSeq: lastSeq,
-          latestUnread,
-        };
-      }
-      if (!media.length) {
+          readThroughSeq: ctx.readThroughSeqV2(v2State),
+          latestUnread: v2State.unread.slice(-5).map((m) => ({
+            seq: m?.seq,
+            sender: m?.sender || '',
+            text: String(m?.text || m?.plain || '').slice(0, 120),
+            time: m?.time || 0,
+          })),
+        } : {};
         sendJson({
           ok: true,
           messageId,
-          media: [],
-          images: [],
-          ...(unreadSummary || {}),
-          note: '该消息没有可读取的图片/表情元数据',
+          media,
+          images,
+          mediaTimedOut: budget.signal.aborted,
+          ...unreadSummary,
+          ...(!media.length ? { note: '该消息没有可读取的图片/表情元数据' } : {}),
         });
-        return true;
-      }
-      try {
-        const images = await ctx.fetchMediaData(media);
-        sendJson({ ok: true, messageId, media, images, ...(unreadSummary || {}) });
       } catch (error) {
-        ctx.log(`图片查询失败 ${key} ${messageId}: ${error?.message ?? error}`);
+        ctx.log(`图片查询失败 ${key} ${messageId}:`, error?.message ?? error);
         sendJson({ ok: false, error: `图片查询失败：${error?.message ?? error}` }, 500);
+      } finally {
+        budget.close();
       }
       return true;
     }

@@ -45,7 +45,7 @@ export function shouldApplyMessageMerge(reason) {
 
 /**
  * 计算滑动防抖顺延后的等待毫秒数，保证总等待时间不会突破 maxWaitMs。
- * @param {{ nowMs?: number, firstMessageAt?: number, waitMs?: number, maxWaitMs?: number }} [params]
+ * @param {{ nowMs?: number, firstMessageAt?: number, waitMs?: number, maxWaitMs?: number, deadlineAt?: number }} [params]
  * @returns {{ delayMs: number, reset: boolean, capped: boolean }}
  */
 export function computeMessageMergeDelay({
@@ -53,15 +53,13 @@ export function computeMessageMergeDelay({
   firstMessageAt = 0,
   waitMs = DEFAULT_MESSAGE_MERGE_WAIT_MS,
   maxWaitMs = DEFAULT_MESSAGE_MERGE_MAX_WAIT_MS,
+  deadlineAt = Infinity,
 } = {}) {
   const cleanWait = Math.max(500, Math.round(Number(waitMs) || DEFAULT_MESSAGE_MERGE_WAIT_MS));
   const cleanMax = Math.max(cleanWait, Math.round(Number(maxWaitMs) || DEFAULT_MESSAGE_MERGE_MAX_WAIT_MS));
   const firstAt = Number(firstMessageAt) || 0;
-  if (firstAt <= 0) {
-    return { delayMs: cleanWait, reset: true, capped: false };
-  }
-  const elapsed = Math.max(0, Number(nowMs) - firstAt);
-  const remainingCap = Math.max(0, cleanMax - elapsed);
+  const elapsed = firstAt > 0 ? Math.max(0, Number(nowMs) - firstAt) : 0;
+  const remainingCap = Math.max(0, Math.min(cleanMax - elapsed, deadlineAt - nowMs));
   if (remainingCap <= 50) {
     return { delayMs: 0, reset: false, capped: true };
   }
@@ -70,4 +68,21 @@ export function computeMessageMergeDelay({
     reset: true,
     capped: remainingCap < cleanWait,
   };
+}
+
+/** One draw per conversation batch, including batches that miss and never schedule a wake. */
+export function takeSpeakerWakeChance(st, probability, { now, waitMs, maxWaitMs, random = Math.random }) {
+  if (!(probability > 0)) return false;
+  const batch = st.speakerWakeBatch;
+  if (batch && (st.pendingWakeTimer || now < batch.until)) {
+    batch.until = Math.min(batch.start + maxWaitMs, now + waitMs);
+    return false;
+  }
+  st.speakerWakeBatch = { start: now, until: now + waitMs };
+  return random() < Math.min(1, probability);
+}
+
+export function speakerWakeCoolingDown(st, speakerId, cooldownMs, now = Date.now()) {
+  const last = st.speakerWakeTimes?.get(speakerId);
+  return Number.isFinite(last) && now - last < cooldownMs;
 }

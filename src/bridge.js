@@ -56,6 +56,8 @@ import {
   computeMessageMergeDelay,
   normalizeMessageMergeConfig,
   shouldApplyMessageMerge,
+  speakerWakeCoolingDown,
+  takeSpeakerWakeChance,
 } from './message-merge.js';
 import { compactModelMessage, describeAge, sanitizeUntrustedText } from './qq-model-view.js';
 import { safeFetchBuffer } from './safe-fetch.js';
@@ -115,7 +117,6 @@ import {
   stickerForScope,
   formatStickerList,
   buildStickerContext,
-  buildStickerStrategyHint,
   evaluateStickerTurnGate,
   normalizeStickerSendProbability,
   applyStickerNote,
@@ -866,6 +867,7 @@ function loadConfig() {
       binaryPath: safeResolveAgyBinary(file.agy?.binaryPath),
       workspaceDir: file.agy?.workspaceDir ? path.resolve(ROOT, String(file.agy.workspaceDir)) : path.join(ROOT, 'cat-workspace'),
       model: String(file.agy?.model || AGY_DEFAULT_MODEL).trim() || AGY_DEFAULT_MODEL,
+      modelExplicit: Boolean(String(file.agy?.model ?? '').trim()),
       effort: String(file.agy?.effort || AGY_DEFAULT_EFFORT).trim() || AGY_DEFAULT_EFFORT,
       turnTimeoutMs: (() => {
         const n = Number(file.agy?.turnTimeoutMs);
@@ -1303,8 +1305,6 @@ function loadConfig() {
     // 每 N 次唤醒注入一次完整角色卡；其余唤醒只给一行提醒（省 token）。
     // 新会话/自动轮换瘦身/修改角色卡时都会强制全量注入，同一会话内无需每 4 轮重复塞几千字，默认 12。
     injectEveryNWakes: 12,
-    // 同一次唤醒内 buildWakePromptV2 会跑两次，这个窗口内的重复构建沿用上次判定（0 = 关闭去重）
-    injectDedupeWindowMs: 8000,
     ...(file.role ?? {})
   };
   // 平滑迁移旧版默认值为 4 的配置至 12（不改动用户显式自定义的其他数值）
@@ -3507,6 +3507,7 @@ async function main() {
     workspaceDir: cfg.agy.workspaceDir,
     stateFile: path.join(STATE_DIR, 'agy-sessions.json'),
     defaultModel: cfg.agy.model,
+    defaultModelExplicit: cfg.agy.modelExplicit,
     defaultEffort: cfg.agy.effort,
     turnTimeoutMs: cfg.agy.turnTimeoutMs,
     maxThinkingMs: cfg.agy.maxThinkingMs,
@@ -3939,6 +3940,7 @@ async function main() {
       const accepted = await api.sessions.prompt({
         sessionId,
         mode: 'queue',
+        ...(isAgyBackend ? { contextGuardChecked: true } : {}),
         content: [{ type: 'text', text: fullPrompt }],
       });
       if (!accepted?.result?.ok) {
@@ -4063,6 +4065,7 @@ async function main() {
             stateDir: STATE_DIR,
             sessionKey: 'semantic-aux',
             model: targetModel,
+            modelExplicit: Boolean(model || cfg.agy?.modelExplicit),
             promptText: prompt,
             timeoutMs: timeoutMs || 45_000,
             log: () => {},
@@ -4088,7 +4091,7 @@ async function main() {
       try {
         return await runClientLs();
       } catch (lsErr) {
-        if (cliBin) {
+        if (cliBin && !lsErr?.submitUncertain) {
           log(`[semantic-aux] 客户端 LS 不可用 (${lsErr?.message ?? lsErr})，自动回退 agy --print 单轮执行`);
           const cliRes = await runCliFallback();
           return cliRes?.response || '';
@@ -4558,6 +4561,7 @@ async function main() {
       await api.sessions.prompt({
         sessionId,
         mode: 'queue',
+        ...(isAgyBackend ? { contextGuardChecked: true } : {}),
         content: [{ type: 'text', text: fullPrompt }],
       });
     } catch (err) {
@@ -4931,7 +4935,7 @@ async function main() {
         items.shift();
         log(`队列满（${QUEUE_MAX}），丢弃最旧消息 (${key})`);
       }
-      items.push({ promptText, farewell: !!opts.farewell, silent: !!opts.silent, media: opts.media ?? [], wakeReason: opts.wakeReason });
+      items.push({ promptText, farewell: !!opts.farewell, silent: !!opts.silent, media: opts.media ?? [], wakeReason: opts.wakeReason, wakeSeq: opts.wakeSeq });
       queued.set(key, items);
     }
     queueRetries.delete(key); // 新消息入队视为新的机会，重置退避计数
@@ -5190,7 +5194,7 @@ async function main() {
               log(`补投跳过未授权会话 ${key}（当前模式 ${currentMode}）`);
               continue;
             }
-            const result = await deliverPrompt(key, item.promptText, { farewell: item.farewell, silent: item.silent, media: item.media ?? [], wakeReason: item.wakeReason });
+            const result = await deliverPrompt(key, item.promptText, { farewell: item.farewell, silent: item.silent, media: item.media ?? [], wakeReason: item.wakeReason, wakeSeq: item.wakeSeq });
             if (!result.ok) {
               log(`补投失败 ${key}: ${result.error || '未知错误'}`);
               failed += 1;
@@ -7515,6 +7519,7 @@ async function main() {
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         try {
           const payload = { sessionId, provider, model };
+          if (isAgyBackend) payload.modelExplicit = cfg.agy.modelExplicit;
           if (plan.effort) payload.reasoningEffort = plan.effort;
           const result = unwrap(await api.sessions.selectModel(payload), 'session.selectModel');
           // selectModel 等待期间控制台可能保存了新强度；旧请求不能替新配置标记成功。
@@ -8371,15 +8376,20 @@ async function main() {
     return defaultMs;
   }
 
-  function extractContextQueryV2(st) {
+  function extractContextQueryV2(st, triggerSeq = 0) {
     if (!st) return '';
-    const unreadTexts = (Array.isArray(st.unread) ? st.unread : [])
-      .slice(-8)
-      .map((m) => `${m?.sender || ''} ${m?.plain || m?.text || ''}`);
-    const recentTexts = (Array.isArray(st.recentMessages) ? st.recentMessages : [])
-      .slice(-4)
-      .map((m) => `${m?.sender || ''} ${m?.plain || m?.text || ''}`);
-    return [...unreadTexts, ...recentTexts].join(' ').slice(0, 600);
+    const trigger = findV2MessageBySeq(st, triggerSeq);
+    const byNewest = (Array.isArray(st.recentMessages) ? st.recentMessages : []).slice(-8).reverse();
+    const unread = (Array.isArray(st.unread) ? st.unread : []).slice(-8).reverse();
+    const seen = new Set();
+    return [trigger, ...byNewest, ...unread]
+      .filter((msg) => {
+        if (!msg || msg.isSelf || seen.has(msg.seq ?? msg)) return false;
+        seen.add(msg.seq ?? msg);
+        return true;
+      })
+      .map((msg) => `${String(msg.sender || '').slice(0, 40)} ${String(msg.plain || msg.text || '').slice(0, 160)}`)
+      .join(' ').slice(0, 600).trim();
   }
 
   function formatMemoryV2(st, contextQuery = '') {
@@ -8399,7 +8409,7 @@ async function main() {
       for (const t of pickedTopics) {
         const ago = t.lastMentionAt ? Math.round((Date.now() - t.lastMentionAt) / 60000) : 0;
         const stale = t.lastMentionAt && Date.now() - Number(t.lastMentionAt) > 2 * 60 * 60 * 1000 ? '（已搁置）' : '';
-        lines.push(`- ${sanitizeUntrustedText(t.text)}${stale}（${ago > 0 ? ago + '分钟前' : '刚刚'}）${t.pendingQuestion ? `；待追问：${sanitizeUntrustedText(t.pendingQuestion)}` : ''}`);
+        lines.push(`- ${sanitizeUntrustedText(t.text).slice(0, 120)}${stale}（${ago > 0 ? ago + '分钟前' : '刚刚'}）${t.pendingQuestion ? `；待追问：${sanitizeUntrustedText(t.pendingQuestion).slice(0, 80)}` : ''}`);
       }
     }
     const thoughts = Array.isArray(st.pendingThoughts) ? st.pendingThoughts.filter((t) => t && t.text && (!t.expiresAt || Date.now() < t.expiresAt)) : [];
@@ -8413,7 +8423,7 @@ async function main() {
       });
       lines.push('【你想说但还没说的】');
       for (const t of pickedThoughts) {
-        lines.push(`- ${sanitizeUntrustedText(t.text)}${t.motivation ? `（${sanitizeUntrustedText(t.motivation)}）` : ''}`);
+        lines.push(`- ${sanitizeUntrustedText(t.text).slice(0, 120)}${t.motivation ? `（${sanitizeUntrustedText(t.motivation).slice(0, 64)}）` : ''}`);
       }
     }
     const impressions = st.memberImpressions && typeof st.memberImpressions === 'object' ? st.memberImpressions : {};
@@ -8444,10 +8454,10 @@ async function main() {
       });
       lines.push('【对群友的印象】');
       for (const it of pickedImps) {
-        lines.push(`- ${sanitizeUntrustedText(it.name)}：${it.traits.length ? sanitizeUntrustedText(it.traits.join('、')) : '暂无记录'}（互动 ${Number(it.im.interactionCount) || 0} 次）`);
+        lines.push(`- ${sanitizeUntrustedText(it.name).slice(0, 40)}：${it.traits.length ? sanitizeUntrustedText(it.traits.join('、')).slice(0, 100) : '暂无记录'}（互动 ${Number(it.im.interactionCount) || 0} 次）`);
       }
     }
-    return lines.join('\n');
+    return lines.join('\n').slice(0, 1500);
   }
 
   function appendMemoryV2(st, category, content, extra = {}) {
@@ -8741,7 +8751,10 @@ async function main() {
     if (!isSessionAllowedInCurrentMode(key)) throw new Error(`当前模式不允许会话 ${key}`);
     // Recheck queued wakes at dispatch time: no model call while paused/disabled
     // and no reserved2 prompt leaking into an ordinary chat after a mode switch.
-    const wakeBlocked = () => opts.wakeReason && (currentMode !== 'reserved2' || socialV2.paused || cfg.socialV2?.enabled === false);
+    const wakeBlocked = () => opts.wakeReason && (
+      currentMode !== 'reserved2' || socialV2.paused || cfg.socialV2?.enabled === false || isGroupMutedNow(key)
+      || !wakeCandidateRelevantV2(getSocialV2State(key), opts.wakeReason, opts.wakeSeq)
+    );
     const skipWake = () => {
       pendingWakeKeys.delete(key);
       disarmPendingWakeLease(key);
@@ -8754,7 +8767,7 @@ async function main() {
         items.shift();
         log(`队列满（${QUEUE_MAX}），丢弃最旧消息 (${key})`);
       }
-      items.push({ promptText, farewell: !!opts.farewell, silent: !!opts.silent, media: opts.media ?? [], wakeReason: opts.wakeReason });
+      items.push({ promptText, farewell: !!opts.farewell, silent: !!opts.silent, media: opts.media ?? [], wakeReason: opts.wakeReason, wakeSeq: opts.wakeSeq });
       queued.set(key, items);
       return { ok: true, queued: true };
     }
@@ -8771,8 +8784,8 @@ async function main() {
     let wakeState;
     let wakeToken;
     let wakeSnapshot;
+    let rolePick;
     let rotatedReason = pendingCarryoverReasons.get(key) || '';
-    if (rotatedReason) pendingCarryoverReasons.delete(key);
     if (isAgyBackend && typeof api.checkAndRotateIfNeeded === 'function') {
       const autoRot = api.checkAndRotateIfNeeded(sessionId);
       if (autoRot.rotated) {
@@ -8800,9 +8813,10 @@ async function main() {
       let precomputedFacts = null;
       if (cfg.semanticAux?.enabled && cfg.semanticAux?.embeddingEnabled && cfg.socialV2?.memoryV2?.enabled !== false) {
         try {
-          const contextQuery = extractContextQueryV2(wakeState);
+          const contextQuery = extractContextQueryV2(wakeState, opts.wakeSeq);
           const isPriv = key.startsWith('private:');
-          const lastIn = [...(Array.isArray(wakeState.recentMessages) ? wakeState.recentMessages : [])].reverse().find((m) => m && !m.isSelf);
+          const lastIn = findV2MessageBySeq(wakeState, opts.wakeSeq)
+            || wakeState.recentMessages.findLast((m) => m && !m.isSelf);
           const cleanSpeaker = lastIn ? String(lastIn.userId ?? lastIn.senderId ?? '').replace(/\D/g, '') : '';
           precomputedFacts = await sqliteMemory.recallAsync({
             scope: key,
@@ -8814,17 +8828,15 @@ async function main() {
           });
         } catch {}
       }
-      promptText = buildWakePromptV2(key, opts.wakeReason, { rotatedReason, auditSections, precomputedFacts });
-      wakeSnapshot = buildWakeSnapshotV2(key);
+      if (wakeBlocked()) return skipWake();
+      if (rotatedReason) wakeState.modelSeenSeqs = new Set();
+      rolePick = roleForWake(key, { forceFull: Boolean(rotatedReason) });
+      wakeSnapshot = buildWakeSnapshotV2(key, opts.wakeSeq);
+      promptText = buildWakePromptV2(key, opts.wakeReason, {
+        rotatedReason, auditSections, precomputedFacts, rolePick, snapshot: wakeSnapshot, triggerSeq: opts.wakeSeq,
+      });
       if (wakeSnapshot) {
-        const preCachedImages = await preCacheWakeSnapshotImages(key, wakeSnapshot).catch(() => []);
-        if (preCachedImages.length) {
-          wakeSnapshot.preCachedImages = preCachedImages;
-        }
-        const imgHint = preCachedImages.length
-          ? ' 若快照含 preCachedImages，可直接 read_file(Path=filePath) 看图后一步回复，无需再调 qq_get_message_images。'
-          : '';
-        const snapBlock = `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n以上消息已提供，无需重复查询；partial=true 时用 qq_get_unread_messages(afterSeq=readThroughSeq) 继续读取。先处理当前消息；回复前如需确认后续补充，用 qq_wait_for_messages(purpose="reply") 补足短静默，已安静够久会立即返回，不要先长等。${imgHint}收尾只确认你已处理的 readThroughSeq（本地 seq，非 QQ messageId），传给 qq_mark_read 或 qq_set_wake_config 的 throughSeq；新到消息留待处理。`;
+        const snapBlock = `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}`;
         auditSections.snapshot = snapBlock;
         promptText += snapBlock;
       }
@@ -8856,7 +8868,9 @@ async function main() {
         promptText = `${sharedMemBlock}${closedAgentTokLine}${promptText}`;
       }
     }
-    const finalPromptWithSlang = withSlangContext(promptText, key);
+    const finalPromptWithSlang = !opts.wakeReason || rotatedReason || opts.wakeReason === 'bootstrap'
+      ? withSlangContext(promptText, key)
+      : promptText;
     if (auditSections) {
       const prefixLen = Math.max(0, finalPromptWithSlang.length - promptText.length);
       auditSections.slang = finalPromptWithSlang.slice(0, prefixLen);
@@ -8869,10 +8883,17 @@ async function main() {
     }
     // 媒体解析成功后再标记退场，避免解析异常时残留退场标记。
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
+    if (wakeBlocked()) return skipWake();
+    const wakingSpeaker = opts.wakeReason?.startsWith('speakerProb:')
+      ? findV2MessageBySeq(wakeState, opts.wakeSeq)?.userId
+      : null;
     if (opts.farewell) social.exitingSessions.add(sessionId);
     let accepted;
     try {
-      accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content });
+      accepted = await api.sessions.prompt({
+        sessionId, mode: 'queue', content,
+        ...(isAgyBackend ? { contextGuardChecked: true } : {}),
+      });
     } catch (error) {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
       throw error;
@@ -8884,12 +8905,20 @@ async function main() {
       await reportTurnFailure(key, 'error', { message: errText }, !opts.silent);
       return { ok: false, error: safeErrText };
     }
-    if (wakeSnapshot && isCurrentSession(key, sessionId)
-        && socialV2.conversations.get(canonicalV2Key(key)) === wakeState
-        && wakeState.agentToken === wakeToken) {
-      // Acceptance grants visibility, never acknowledgement. New arrivals and
-      // rejected/stale deliveries must not be cleared by an old cursor.
-      noteModelMessagesV2(wakeState, [...wakeSnapshot.messages, ...wakeSnapshot.recent]);
+    if (isCurrentSession(key, sessionId)) {
+      pendingCarryoverReasons.delete(key);
+      if (wakeState && socialV2.conversations.get(canonicalV2Key(key)) === wakeState && wakeState.agentToken === wakeToken) {
+        rolePick?.noteDelivered?.();
+        if (!wakeState.bootstrapSent) {
+          wakeState.bootstrapSent = true;
+          saveSocialV2State();
+        }
+        if (wakingSpeaker) {
+          wakeState.speakerWakeTimes ??= new Map();
+          wakeState.speakerWakeTimes.set(wakingSpeaker, Date.now());
+        }
+        if (wakeSnapshot) noteModelMessagesV2(wakeState, snapshotVisibleMessagesV2(wakeSnapshot));
+      }
     }
     if (accepted.result.value.command?.text && !opts.silent && currentMode !== 'reserved2') {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
@@ -9320,47 +9349,24 @@ async function main() {
     const rotTag = cs ? `:r${Number(cs.rotationCount) || 0}` : '';
     const curConvId = String(cs?.conversationId || '').trim();
     const sig = `${roleCardSignature(activeRole)}@${sessionTag}${rotTag}`;
-    const fullText = () => currentRoleHintV2(key);
-    let full = true;
-    if (key && allowStub) {
-      const store = roleInjectStore();
-      const rec = store[key] && typeof store[key] === 'object' ? store[key] : { sig: '', n: 0 };
-      const n = Math.max(0, Number(rec.n) || 0);
-      const now = Date.now();
-      // 同一次唤醒里 buildWakePromptV2 可能被调用两次（投递 + 复核），
-      // 8 秒内重复构建沿用上次判定，避免「每 4 轮」被消耗成「每 2 轮」。
-      const dedupeMs = Number.isFinite(Number(cfg.role?.injectDedupeWindowMs)) ? Number(cfg.role.injectDedupeWindowMs) : 8000;
-      const sameWake = dedupeMs > 0 && rec.lastAt && now - Number(rec.lastAt) < dedupeMs && rec.sig === sig;
-      const freshUnderlying = Boolean(cs && !curConvId);
-      const convSwitched = Boolean(rec.convId && curConvId && rec.convId !== curConvId);
-      if (forceFull || freshUnderlying || convSwitched || rec.sig !== sig) {
-        // 换卡、瘦身归档、底层新建或切换会话必须绝对优先于 8 秒去重窗口，防止吞掉全量注入
-        rec.sig = sig;
-        rec.convId = curConvId;
-        rec.n = 1;
-        rec.lastFull = true;
-        rec.lastAt = now;
-        full = true;
-      } else if (sameWake) {
-        if (curConvId && !rec.convId) rec.convId = curConvId;
-        full = rec.lastFull === true;
-      } else {
-        if (curConvId && !rec.convId) rec.convId = curConvId;
-        full = every <= 1 || n % every === 0;
-        rec.n = n + 1;
-        rec.lastFull = full;
-        rec.lastAt = now;
-      }
-      store[key] = rec;
-      saveRoleInjectStore();
-    }
-    if (!full) {
-      return {
-        text: `【当前角色】${activeRole}（角色卡已在本会话前面完整给过，继续按它说话；需要回顾请调用 qq_get_prompt(section="role")）`,
-        full: false
-      };
-    }
-    return { text: fullText(), full: true };
+    if (!key || !allowStub) return { text: currentRoleHintV2(key), full: true };
+    const store = roleInjectStore();
+    const previous = store[key] ?? {};
+    const changedConversation = previous.convId && curConvId && previous.convId !== curConvId;
+    const first = forceFull || previous.sig !== sig || changedConversation || Boolean(cs && !curConvId);
+    const n = first ? 0 : Math.max(0, Number(previous.n) || 0);
+    const full = n % every === 0;
+    let recorded = false;
+    return {
+      text: full ? currentRoleHintV2(key) : `【当前角色】${activeRole}`,
+      full,
+      noteDelivered() {
+        if (recorded) return;
+        recorded = true;
+        store[key] = { sig, convId: curConvId, n: n + 1 };
+        saveRoleInjectStore();
+      },
+    };
   }
 
   function currentRoleHintV2(key = null) {
@@ -9626,9 +9632,10 @@ async function main() {
     // 它们本来就可能连续多条内容相同，不能按内容去重）。
     // 用有界 LRU（保留最近 500 个 id）而不是无限 Set，避免长期运行无界增长。
     const msgId = messageId != null && String(messageId) !== '' ? String(messageId) : null;
-    if (msgId && seenMessageIds.has(msgId)) return;
+    const dedupeId = msgId && `${key}:${msgId}`;
+    if (dedupeId && (seenMessageIds.has(dedupeId) || st.recentMessages.some((m) => String(m.messageId) === msgId))) return null;
     if (msgId) {
-      seenMessageIds.add(msgId);
+      seenMessageIds.add(dedupeId);
       if (seenMessageIds.size > MAX_SEEN_MESSAGE_IDS) {
         // Set 迭代顺序即插入顺序：删掉最老的若干个。
         for (const old of seenMessageIds) {
@@ -9709,6 +9716,7 @@ async function main() {
         ts: msg.time,
       });
     }
+    return msg;
   }
 
   // 二代拍一拍事件写入最近/未读消息流，让 AI 能看到“谁拍了拍谁/拍了拍我”。
@@ -10122,7 +10130,32 @@ async function main() {
     }
   }
 
-  function evaluateWakeTriggerV2(key, st, event, kind, textContent, plainContent, quoteTargetIsSelf) {
+  function configuredSpeakerProbability(speakerId) {
+    const probabilities = cfg.socialV2?.wake?.speakerProbabilities;
+    if (!speakerId || !probabilities || !Object.hasOwn(probabilities, speakerId)) return null;
+    const value = Number(probabilities[speakerId]);
+    return Number.isFinite(value) ? value : null;
+  }
+
+  function speakerCooldownMs() {
+    const value = Number(cfg.socialV2?.wake?.speakerCooldownMs ?? 90000);
+    return Number.isFinite(value) ? Math.max(0, value) : 90000;
+  }
+
+  function normalWakeBatchMs(st) {
+    return boundedTimerDelay(Number(st.wakeConfig?.batchWindowMs) || 2800, 2800, 1000, 3600000);
+  }
+
+  function wakeCandidateRelevantV2(st, reason, seq) {
+    if (isTimerWakeReason(reason)) return true;
+    const source = seq ? st.unread.find((m) => m.seq === seq) : st.unread.at(-1);
+    if (!source) return reason === 'poke' && !seq;
+    if (!reason.startsWith('speakerProb:')) return true;
+    return configuredSpeakerProbability(source.userId) > 0
+      && !speakerWakeCoolingDown(st, source.userId, speakerCooldownMs());
+  }
+
+  function evaluateWakeTriggerV2(key, st, event, kind, plainContent, quoteTargetIsSelf) {
     if (kind === 'private') return 'private';
     if (isGroupMutedNow(key)) return null;
     const effectiveSelfId = String(event?.self_id ?? selfUserId ?? '');
@@ -10143,7 +10176,6 @@ async function main() {
       return null;
     }
     const tr = st.wakeConfig?.triggers ?? {};
-    if (tr.anyMessage) return 'anyMessage';
     if (tr.atMention) {
       if (explicitAtSelf || quoteTargetIsSelf) return 'atMention';
     }
@@ -10166,13 +10198,23 @@ async function main() {
         }
       }
     }
+    // [local-speaker-prob]
+    const speakerId = String(event?.user_id ?? event?.sender?.user_id ?? '');
+    const probability = configuredSpeakerProbability(speakerId);
+    if (probability != null) {
+      if (probability <= 0 || speakerWakeCoolingDown(st, speakerId, speakerCooldownMs())) return null;
+      const merge = normalizeMessageMergeConfig(cfg.socialV2?.wake);
+      const waitMs = merge.enabled ? merge.waitMs : normalWakeBatchMs(st);
+      return takeSpeakerWakeChance(st, probability, {
+        now: Date.now(),
+        waitMs,
+        maxWaitMs: merge.enabled ? merge.maxWaitMs : waitMs,
+      }) ? `speakerProb:${sanitizeDisplayName(event?.sender?.card || event?.sender?.nickname) || speakerId}` : null;
+    }
+    if (tr.anyMessage) return 'anyMessage';
     if (tr.question && isDirectedAtAi(plainContent)) return 'question';
-    if (Array.isArray(tr.speakerIds) && tr.speakerIds.length) {
-      const speakerId = String(event?.user_id ?? event?.sender?.user_id ?? '');
-      if (speakerId && tr.speakerIds.some((id) => String(id) === speakerId)) {
-        const senderLabel = sanitizeDisplayName(event?.sender?.card || event?.sender?.nickname) || speakerId;
-        return `speaker:${senderLabel}`;
-      }
+    if (Array.isArray(tr.speakerIds) && speakerId && tr.speakerIds.some((id) => String(id) === speakerId)) {
+      return `speaker:${sanitizeDisplayName(event?.sender?.card || event?.sender?.nickname) || speakerId}`;
     }
     if (Number(tr.probability) > 0 && Math.random() < Number(tr.probability)) return 'probability';
     return null;
@@ -10262,14 +10304,6 @@ async function main() {
     return { chatMin, silentMin };
   }
 
-  /** 唤醒原因里带的本地 seq（形如 `atMention@seq194`），没有就 null。 */
-  function wakeReasonSeq(reason) {
-    const match = /@seq(\d+)$/.exec(String(reason ?? '').trim());
-    if (!match) return null;
-    const seq = Number(match[1]);
-    return Number.isSafeInteger(seq) && seq > 0 ? seq : null;
-  }
-
   function findV2MessageBySeq(st, seq) {
     if (!st || !Number.isSafeInteger(seq)) return null;
     for (const list of [st.unread, st.recentMessages]) {
@@ -10279,114 +10313,29 @@ async function main() {
     return null;
   }
 
-  /**
-   * 【时间感】规则块。没有可判断的消息时返回空串（引导/定时唤醒不必背这段）。
-   *
-   * 注意阈值必须和 §timeSenseCfg 一致，否则模型会看到自相矛盾的两档。
-   */
-  function buildTimeSenseLine(st) {
+  function buildTimeSenseLine(st, trigger) {
     const now = Date.now();
-    const newest = [...(Array.isArray(st.unread) ? st.unread : [])].reverse().find((m) => m && !m.isSelf)
-      || [...(Array.isArray(st.recentMessages) ? st.recentMessages : [])].reverse().find((m) => m && !m.isSelf)
-      || null;
+    const newest = trigger || st.unread.findLast((m) => m && !m.isSelf)
+      || st.recentMessages.findLast((m) => m && !m.isSelf);
     if (!newest) return '';
-    const ageText = describeAge(newest.time, now);
-    if (!ageText) return '';
     const { chatMin, silentMin } = timeSenseCfg();
-    const sender = String(newest.sender || '未知');
-    const ageMin = Math.max(0, Math.floor((now - Number(newest.time)) / 60000));
-    const staleNow = ageMin >= chatMin;
-    const tooOld = ageMin >= silentMin;
-    const lines = [
-      `【时间感：先看消息多旧，再决定怎么开口】现在 ${localClockText(now)}；最新一条来自「${sender}」，是 ${ageText} 之前发的（${localClockText(newest.time)}）。`,
-      '- 消息里的 at 是本地时间、ago 是距现在多久；开口前先确认最新那条的 ago，不要凭感觉当成"刚刚"。',
-      `- ${chatMin} 分钟以内：正常接，当实时对话。`
-    ];
-    // 中间档只在两档阈值真的分开时才写：silentMin === chatMin 时写「60～60 分钟」是自相矛盾的废话。
-    if (silentMin > chatMin) {
-      lines.push(`- ${chatMin}～${silentMin} 分钟：可以接，但别用"刚""哈哈哈刚看到"这类实时语气；先确认这个话题还在不在、对方还在不在。`);
-    }
-    lines.push(`- 超过 ${silentMin} 分钟：默认不回，直接 qq_mark_read 收尾；只有当那条明确是找你/提问你、而且回答现在仍然有用时才回，并且开头要带时间感（"这条我才看到""过了挺久才看到"）。`);
-    if (staleNow) {
-      lines.push(`⚠️ 本次属于「旧账」：最新消息已经是 ${ageText} 前，${tooOld ? `超过 ${silentMin} 分钟` : `超过 ${chatMin} 分钟`}。不要用秒回语气，也不要把别人的旧话题当现在的事接。`);
-    }
-    return `${lines.join('\n')}\n\n`;
+    const ageMin = (now - Number(newest.time)) / 60000;
+    if (!(ageMin >= chatMin)) return '';
+    const age = describeAge(newest.time, now);
+    return ageMin >= silentMin
+      ? `【旧消息】消息发于 ${age} 前，仅在明确找你且现在回答仍有用时回应。\n\n`
+      : `【旧消息】消息发于 ${age} 前，先确认话题是否仍在继续。\n\n`;
   }
 
-  async function preCacheWakeSnapshotImages(key, wakeSnapshot, { maxImages = 2, timeoutMs = 2200 } = {}) {
-    try {
-      const msgs = Array.isArray(wakeSnapshot?.messages) ? wakeSnapshot.messages : [];
-      if (!msgs.length || typeof findMessageMedia !== 'function' || typeof fetchMediaData !== 'function') return [];
-      const candidates = [];
-      for (let i = msgs.length - 1; i >= 0 && candidates.length < maxImages; i -= 1) {
-        const m = msgs[i];
-        if (!m) continue;
-        const msgRef = m.messageId ?? m.seq;
-        if (msgRef === undefined || msgRef === null || msgRef === '') continue;
-        const media = findMessageMedia(key, String(msgRef));
-        if (!Array.isArray(media) || !media.length) continue;
-        const imgItems = media.filter((it) => it && it.kind !== 'video' && it.kind !== 'record' && it.kind !== 'audio');
-        if (!imgItems.length) continue;
-        candidates.push({ messageId: m.messageId ?? m.seq, items: imgItems.slice(0, maxImages - candidates.length) });
-      }
-      if (!candidates.length) return [];
-
-      const cacheDir = path.join(STATE_DIR, 'media-cache');
-      fs.mkdirSync(cacheDir, { recursive: true });
-      const MIME_EXT = {
-        'image/png': 'png',
-        'image/jpeg': 'jpg',
-        'image/jpg': 'jpg',
-        'image/webp': 'webp',
-        'image/gif': 'gif',
-      };
-
-      const job = Promise.all(candidates.map(async (cand) => {
-        const fetched = await fetchMediaData(cand.items).catch(() => []);
-        const saved = [];
-        for (const item of (Array.isArray(fetched) ? fetched : [])) {
-          if (!item?.data || !item?.mimeType) continue;
-          const ext = MIME_EXT[String(item.mimeType).toLowerCase()];
-          if (!ext) continue;
-          const buf = Buffer.from(item.data, 'base64');
-          if (!buf.length || buf.length > 4 * 1024 * 1024) continue;
-          const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
-          const fileName = `img_${hash}.${ext}`;
-          const filePath = path.join(cacheDir, fileName);
-          if (!fs.existsSync(filePath)) {
-            fs.writeFileSync(filePath, buf);
-          }
-          saved.push({ messageId: cand.messageId, filePath });
-        }
-        return saved;
-      })).then((groups) => groups.flat().slice(0, maxImages));
-
-      const timerPromise = new Promise((resolve) => setTimeout(() => resolve([]), Math.max(300, timeoutMs)));
-      const results = await Promise.race([job, timerPromise]);
-
-      // 仅保留最近 40 个 img_* 缓存文件，防止状态目录堆积
-      try {
-        const imgEntries = fs.readdirSync(cacheDir)
-          .filter((n) => /^img_[0-9a-f]{12,40}\.(?:png|jpe?g|webp|gif)$/i.test(n))
-          .map((n) => {
-            const p = path.join(cacheDir, n);
-            return { p, mtimeMs: fs.statSync(p).mtimeMs || 0 };
-          })
-          .sort((a, b) => b.mtimeMs - a.mtimeMs);
-        for (const stale of imgEntries.slice(40)) {
-          try { fs.unlinkSync(stale.p); } catch {}
-        }
-      } catch {}
-
-      return Array.isArray(results) ? results : [];
-    } catch {
-      return [];
-    }
+  function snapshotVisibleMessagesV2(packet) {
+    return [...packet.messages, ...packet.recent, ...(packet.trigger && !packet.trigger.preview ? [packet.trigger] : [])];
   }
 
-  function buildWakeSnapshotV2(key) {
+  function buildWakeSnapshotV2(key, triggerSeq = 0) {
     const context = cfg.socialV2?.context ?? {};
-    if (context.inlineWakeMessages === false || (!v2ToolEnabled('getUnread') && !v2ToolEnabled('getRecent'))) return null;
+    const canReadUnread = v2ToolEnabled('getUnread');
+    const canReadRecent = v2ToolEnabled('getRecent');
+    if (context.inlineWakeMessages === false || (!canReadUnread && !canReadRecent)) return null;
     const st = getSocialV2State(key);
     const bounded = (name, fallback, min, max) => {
       const value = Number(context[name] ?? fallback);
@@ -10415,7 +10364,7 @@ async function main() {
       const previousThrough = packet.readThroughSeq;
       packet[field].push(compactModelMessage(msg, { now }));
       packet.includedUnreadCount = packet.messages.length;
-      packet.readThroughSeq = readThroughSeqV2(st, [...packet.messages, ...packet.recent]);
+      packet.readThroughSeq = readThroughSeqV2(st, snapshotVisibleMessagesV2(packet));
       packet.partial = packet.messages.length < st.unread.length;
       if (JSON.stringify(packet).length <= maxChars) return true;
       packet[field].pop();
@@ -10424,13 +10373,43 @@ async function main() {
       packet.partial = packet.messages.length < st.unread.length;
       return false;
     };
-    if (v2ToolEnabled('getUnread')) {
+    if (canReadUnread) {
       // Oldest unread first: a budget cutoff must not silently acknowledge unseen messages.
       for (const msg of st.unread.slice(0, maxUnread)) if (!tryAdd('messages', msg)) break;
     }
-    if (v2ToolEnabled('getRecent') && maxRecent > 0) {
+    const trigger = findV2MessageBySeq(st, triggerSeq) || newestIncoming;
+    if (canReadUnread && trigger && !packet.messages.some((m) => m.seq === trigger.seq)) {
+      const full = compactModelMessage(trigger, { now });
+      packet.trigger = full;
+      if (JSON.stringify(packet).length > maxChars) {
+        packet.trigger = {
+          seq: full.seq, messageId: full.messageId, hasMedia: full.hasMedia,
+          sender: String(full.sender || '').slice(0, 24), ago: full.ago,
+          text: String(full.plain || full.text || '').slice(0, 80),
+          forwardIds: full.forwardIds?.slice(0, 1), preview: true,
+        };
+        while (packet.messages.length > 1 && JSON.stringify(packet).length > maxChars) packet.messages.pop();
+        if (JSON.stringify(packet).length > maxChars) {
+          delete packet.trigger.sender;
+          packet.trigger.text = packet.trigger.text.slice(0, 32);
+          if (packet.messages.length && JSON.stringify(packet).length > maxChars) {
+            const oldest = packet.messages[0];
+            packet.messages[0] = {
+              seq: oldest.seq, messageId: oldest.messageId, hasMedia: oldest.hasMedia,
+              text: String(oldest.plain || oldest.text || '').slice(0, 48),
+            };
+          }
+        }
+      }
+      packet.includedUnreadCount = packet.messages.length;
+      packet.partial = packet.messages.length < st.unread.length;
+      packet.readThroughSeq = readThroughSeqV2(st, snapshotVisibleMessagesV2(packet));
+    }
+    if (canReadRecent && maxRecent > 0) {
       const unread = new Set(st.unread.map((m) => m.seq));
-      const recent = st.recentMessages.filter((m) => !Number.isSafeInteger(m.seq) || !unread.has(m.seq)).slice(-maxRecent);
+      const recent = st.recentMessages
+        .filter((m) => (!packet.trigger || m.seq !== packet.trigger.seq) && (!Number.isSafeInteger(m.seq) || !unread.has(m.seq)))
+        .slice(-maxRecent);
       for (const msg of recent.reverse()) if (!tryAdd('recent', msg)) break;
       packet.recent.reverse();
     }
@@ -10475,12 +10454,19 @@ async function main() {
    * 当底层旧超长会话被定量归档换新时，从本地 recentMessages 中提取最近 N 条已读对话（自动剔除未读快照避免重复），
    * 让新会话首轮零成本承接刚刚聊过的语境，实现「砍掉 85%+ 历史包袱且完全不失忆」。
    */
-  function buildCarryoverDigestV2(st, maxMessages = 14) {
+  function buildCarryoverDigestV2(st, maxMessages = 14, snapshot = null) {
     const count = Math.min(40, Math.max(0, Number(maxMessages) || 0));
     if (count <= 0 || !st || !Array.isArray(st.recentMessages) || !st.recentMessages.length) return '';
-    const unreadSeqs = new Set((Array.isArray(st.unread) ? st.unread : []).map((u) => u?.seq).filter(Boolean));
-    const readHistory = st.recentMessages.filter((m) => m && !unreadSeqs.has(m.seq));
-    const slice = readHistory.slice(-count);
+    const excluded = new Set([
+      ...(st.unread ?? []), ...(snapshot?.messages ?? []), ...(snapshot?.recent ?? []), snapshot?.trigger,
+    ].map((m) => m?.seq).filter(Number.isSafeInteger));
+    const slice = [];
+    for (let i = st.recentMessages.length - 1; i >= 0 && slice.length < count; i--) {
+      const msg = st.recentMessages[i];
+      if (!msg || excluded.has(msg.seq)) continue;
+      if (Number.isSafeInteger(msg.seq)) excluded.add(msg.seq);
+      slice.unshift(msg);
+    }
     if (!slice.length) return '';
     const lines = [];
     for (const m of slice) {
@@ -10492,28 +10478,112 @@ async function main() {
     return `【前情对话接力（上一段超长上下文已自动归档瘦身，以下是最近 ${lines.length} 条已读对话供承接语境）】\n${lines.join('\n').slice(0, 2200)}\n\n`;
   }
 
-  function buildWakePromptV2(key, reason, { rotatedReason = '', auditSections = null, precomputedFacts = null } = {}) {
-    const activeRole = resolveSessionRole(key);
-    const isFreshRotation = Boolean(rotatedReason);
-    // 角色卡按 injectEveryNWakes 的节奏注入：首次/换卡/定量换新瘦身后强制全量，其余只给一行提醒。
-    const rolePick = roleForWake(key, { forceFull: isFreshRotation });
-    if (activeRole) {
-      log(`[role] 唤醒提示词：${rolePick.full ? `全量角色卡（${rolePick.text.length} 字符）` : '一行提醒'}「${activeRole}」（${key}）`);
-    }
-    const roleLine = activeRole
-      ? (rolePick.full
-        ? `【当前角色】${activeRole}\n【角色卡 —— 以下是你的设定，必须按它说话，不要复述这份卡】\n${rolePick.text || '（角色卡为空，按仿真提示词行动）'}\n【角色卡结束】\n\n`
-        : `${rolePick.text}\n\n`)
-      : '';
-    const identityLine = selfIdentityTextV2();
+  function buildWakePromptV2(key, reason, {
+    rotatedReason = '', auditSections = null, precomputedFacts = null, rolePick = null,
+    snapshot = null, triggerSeq = 0,
+  } = {}) {
     const st = getSocialV2State(key);
-    const tokenLine = `【会话令牌】${st.agentToken}（调用二代状态工具时请在参数中带上此令牌）\n\n`;
-    const contextQuery = extractContextQueryV2(st);
-    const memoryText = formatMemoryV2(st, contextQuery);
-    const memoryLine = memoryText ? `${memoryText}\n\n` : '';
+    const first = Boolean(rotatedReason || reason === 'bootstrap' || !st.bootstrapSent);
+    const activeRole = resolveSessionRole(key);
+    const pick = rolePick ?? roleForWake(key, { forceFull: first });
+    const roleLine = activeRole && pick.full
+      ? `【当前角色】${activeRole}\n【角色卡】\n${pick.text}\n【角色卡结束】`
+      : '';
+    const privateChat = key.startsWith('private:');
+    const trigger = findV2MessageBySeq(st, triggerSeq);
+    const lastIncoming = st.recentMessages.findLast((m) => m && !m.isSelf);
+    const triggerLabel = trigger ? `（seq=${trigger.seq}）` : '';
+    const identity = [selfDisplayName, selfUserId && `QQ ${selfUserId}`].filter(Boolean).join(' / ');
+    const guide = [
+      identity && `【你的身份】${identity}`,
+      `【唤醒】${key}，原因：${reason}${triggerLabel}`,
+      `【会话令牌】${st.agentToken}`,
+      buildTimeSenseLine(st, trigger).trim(),
+    ];
+    if (!snapshot && v2ToolEnabled('getUnread')) {
+      guide.push('请用 qq_get_unread_messages 获取本次未读。');
+    } else if (!snapshot && v2ToolEnabled('getRecent')) {
+      guide.push('请用 qq_get_recent_messages 查看消息。');
+    } else if (snapshot?.partial && v2ToolEnabled('getUnread')) {
+      guide.push('需要补看未读时，从快照 readThroughSeq 继续取。');
+    }
+    if ((privateChat || isDirectedWakeReason(reason)) && snapshot
+      && [...snapshot.messages, snapshot.trigger].some((msg) => msg?.hasMedia && msg.messageId)) {
+      guide.push('需要理解消息中的图片时，按 messageId 调 qq_get_message_images。');
+    }
+    if (lastIncoming && looksLikeUnfinished(String(lastIncoming.tail || lastIncoming.plain || lastIncoming.text || ''))) {
+      const timing = replyTimingV2(st);
+      if (timing.remainingQuietMs > 2000) {
+        guide.push(`对方可能还没说完，可用 qq_wait_for_messages(purpose="reply", quietMs=${timing.quietMs}) 等短暂停顿。`);
+      }
+    }
+    const preSleepEnabled = cfg.socialV2?.wake?.preSleepWaitEnabled === true && !privateChat;
+    if (first && preSleepEnabled) {
+      const preSleepMs = Number(cfg.socialV2?.wake?.preSleepWaitMs) || 300000;
+      guide.push(`已开启沉睡前观察。决定潜水时先调 qq_wait_for_messages(purpose="messages", timeoutMs=${preSleepMs})，首回复无需等候。`);
+    }
+    switch (reason) {
+      case 'replyCheck': guide.push('检查上次发送后有没有新回复。'); break;
+      case 'proactiveCheck': guide.push(privateChat ? '已有一段时间没私聊，可以自然搭话。' : '群内已有一段时间没人发言，可以自然开个话题。'); break;
+      case 'group_increase': guide.push('有新成员入群，可简短欢迎。'); break;
+      case 'fact_check':
+      case 'fact_check_auto': {
+        const recent = st.unread.slice(-5);
+        guide.push(pendingFactCheckByKey.get(key)?.directive || buildFactCheckDirective({
+          mode: reason === 'fact_check_auto' ? 'auto' : 'manual',
+          sender: trigger?.sender || '群友',
+          hasForward: recent.some((msg) => msg.hasForward),
+          forwardIds: [...new Set(recent.flatMap((msg) => msg.forwardIds ?? []))],
+          hasMedia: recent.some((msg) => msg.hasMedia),
+        }));
+        break;
+      }
+    }
+    const contextQuery = extractContextQueryV2(st, triggerSeq);
+    const speaker = trigger || lastIncoming;
+    const sqliteMem = cfg.socialV2?.memoryV2?.enabled !== false ? sqliteMemory.buildPromptInjection({
+      scope: key,
+      query: contextQuery,
+      speakerId: String(speaker?.userId ?? speaker?.senderId ?? ''),
+      maxChars: Number(cfg.socialV2?.memoryV2?.injectMaxChars) || 420,
+      recordTrace: true,
+      precomputedFacts,
+    }) : '';
+    const sharedMem = sharedMemory.buildPromptInjection({
+      isOwnerSession: isOwnerQqSessionKey(key),
+      isGroupSession: !privateChat,
+      contextQuery,
+    }).trim();
+    const stickerCfg = cfg.socialV2?.sticker ?? {};
+    const stickerGate = stickerCfg.enabled !== false
+      ? evaluateStickerTurnGate(st, stickerCfg.sendProbability, { forceNew: true })
+      : null;
+    const stickerLine = stickerGate && !stickerGate.allowed
+      ? '【表情包】本轮只发文字。'
+      : first && stickerGate && stickerCfg.includeInPrompt !== false
+        ? buildStickerContext(getVisibleStickerEntries(), stickerCfg.promptMaxStickers ?? 8, key, {
+          contextQuery, includeBuiltin: stickerCfg.includeBuiltinStickers !== false,
+        })
+        : '';
+    if (first && v2ToolEnabled('codexGenerateImage') && resolveCodexBinary()) {
+      guide.push('需要用 Codex 生图或改图时，可用 qq_codex_generate_image。');
+    }
+    const promptHints = resolveSessionPromptHintsV2(key);
+    const participation = promptHints.participationHintEnabled ? formatParticipationV2(st, key) : '';
+    const proactiveLine = promptHints.proactiveHintEnabled ? '有能接的话题就自然接一句。' : '';
+    if (proactiveLine) guide.push(proactiveLine);
+    if (first && cfg.socialV2?.memoryV2?.enabled !== false && cfg.socialV2?.affection?.enabled !== false
+        && cfg.socialV2?.affection?.llmEvalEnabled !== false) {
+      guide.push('【六级好感度(-20~100)】按画像亲疏说话。关系明显变化时可在 qq_send_message 带 affectionDelta 和 affectionReason。');
+    }
+    const initial = first ? formatInitialPromptV2(key) : '';
+    const memory = first ? formatMemoryV2(st, contextQuery) : '';
+    const carryover = rotatedReason
+      ? buildCarryoverDigestV2(st, cfg.agy?.contextGuard?.carryoverMessages ?? 14, snapshot).trim()
+      : '';
     const ctxCfg = cfg.socialV2?.context ?? {};
     let crossGroupLine = '';
-    if (key.startsWith('private:') && ctxCfg.privateReadGroupMemory !== false) {
+    if (first && privateChat && ctxCfg.privateReadGroupMemory !== false) {
       const groupEntries = [];
       for (const [gKey, gState] of socialV2.conversations.entries()) {
         if (!gKey.startsWith('group:') || !gState) continue;
@@ -10533,170 +10603,18 @@ async function main() {
       });
       if (crossText) crossGroupLine = `${crossText}\n\n`;
     }
-    const sharedMemLine = sharedMemory.buildPromptInjection({
-      isOwnerSession: isOwnerQqSessionKey(key),
-      isGroupSession: key.startsWith('group:'),
-      contextQuery,
-    });
-    const lastIncomingMsg = [...(Array.isArray(st.recentMessages) ? st.recentMessages : [])].reverse().find((m) => m && !m.isSelf);
-    const sqliteMemText = (cfg.socialV2?.memoryV2?.enabled !== false)
-      ? sqliteMemory.buildPromptInjection({
-        scope: key,
-        query: contextQuery,
-        speakerId: lastIncomingMsg ? String(lastIncomingMsg.userId ?? lastIncomingMsg.senderId ?? '') : '',
-        maxChars: Number(cfg.socialV2?.memoryV2?.injectMaxChars) || 420,
-        recordTrace: true,
-        precomputedFacts,
-      })
-      : '';
-    const sqliteMemLine = sqliteMemText ? `${sqliteMemText}\n\n` : '';
-    const affectionGuideLine = (
-      cfg.socialV2?.memoryV2?.enabled !== false
-      && cfg.socialV2?.affection?.enabled !== false
-      && cfg.socialV2?.affection?.llmEvalEnabled !== false
-    )
-      ? '【六级好感度(-20~100)】关系分 不喜/正常/熟悉/亲近/亲密/思慕 六级，请按画像中当前关系等级展现对应亲疏态度；若本轮对方明显暖心投缘(+1~+5)、熟人善意玩梗斗嘴(0~-1且设 affectionFriendlyBanter=true)或无礼冒犯惹厌(-2~-8)，可在 qq_send_message 顺带传 affectionDelta 与 affectionReason（不回文字直接潜水扣分可调 qq_adjust_affection；普通平淡日常无需传）。\n\n'
-      : '';
-    // 注意：黑话表不在这里注入，deliverPromptNow 的 withSlangContext 会统一注入，
-    // 避免唤醒 prompt 出现两份黑话表。
-    const promptHints = resolveSessionPromptHintsV2(key);
-    const participationText = promptHints.participationHintEnabled ? formatParticipationV2(st, key) : '';
-    const participationLine = participationText ? `${participationText}\n\n` : '';
-    const antiAiLine = '【反AI味】你不是客服：不用有求必应，可以装傻、已读乱回、拒绝推荐；少用“一绝/真管用/保证/绝对”这类词。\n\n';
-    const stickerCfg = cfg.socialV2?.sticker ?? {};
-    const stickerGate = stickerCfg.enabled !== false
-      ? evaluateStickerTurnGate(st, stickerCfg.sendProbability, { forceNew: true })
-      : { allowed: false, probability: 0 };
-    const stickerLine = stickerCfg.enabled === false
-      ? ''
-      : (!stickerGate.allowed
-        ? `【表情包频控】本轮已按控制台表情包概率设置（${Math.round(stickerGate.probability * 100)}%）设为纯文字回合，请勿调用 qq_send_sticker 或在 qq_send_message 中传 stickerId。\n\n`
-        : (stickerCfg.includeInPrompt !== false
-          ? `${buildStickerStrategyHint(stickerGate.probability)}\n${buildStickerContext(getVisibleStickerEntries(), stickerCfg.promptMaxStickers ?? 8, key, { contextQuery, includeBuiltin: stickerCfg.includeBuiltinStickers !== false })}\n\n`
-          : ''));
-    const imageGenLine = (v2ToolEnabled('codexGenerateImage') && resolveCodexBinary())
-      ? '【AI 画图与改图】当有人让你用 Codex / GPT 画图、生图，或参考群内某张图改图/二创时，直接调用 qq_codex_generate_image(key, prompt, token, referenceMessageIds?, shape?, replyToMessageId?) 即可一步生成并发出（无需再调 qq_send_generated_image）；普通生图也可用 image-generator 子代理配合 qq_send_generated_image。\n\n'
-      : '';
-    const ttsLine = (cfg.socialV2?.voice?.tts?.enabled === true && v2ToolEnabled('sendVoice'))
-      ? '【语音条回复】你可以调用 qq_speak(key, token, text, throughSeq) 把口语短句直接念成 QQ 语音条发出去并同步收尾（适合撒娇、晚安、玩梗或对方要求发语音时偶尔使用，每次 10~45 字口语，勿写括号动作与表情符号，不要每轮刷屏）。\n\n'
-      : '';
-    const reminderLine = v2ToolEnabled('reminders')
-      ? '【持久化闹钟/定时提醒】当对方让你「每天/工作日/某天几点叫起床或提醒某事」时，调用 `qq_reminder_add(key, token, scheduleType="daily|weekdays|once", time="HH:MM", message)`（配套 `qq_reminder_list` / `qq_reminder_remove`），写入跨会话持久化闹钟（重启、换窗均不丢失）。\n\n'
-      : '';
-    const preSleepEnabled = cfg.socialV2?.wake?.preSleepWaitEnabled === true && !key.startsWith('private:');
-    const preSleepMs = Math.max(0, Number(cfg.socialV2?.wake?.preSleepWaitMs) || 300000);
-    const proactiveLine = promptHints.proactiveHintEnabled
-      ? '【积极性】群里有你能接的话题就自然接一句；群友互聊、没你插嘴余地或没话可说时直接标已读潜水。\n\n'
-      : '';
-    const lastMsg = [...(Array.isArray(st.recentMessages) ? st.recentMessages : [])].reverse().find((m) => m && !m.isSelf);
-    const lastMsgUnfinished = Boolean(lastMsg && looksLikeUnfinished(String(lastMsg.tail || lastMsg.plain || lastMsg.text || '')));
-    const replyTiming = replyTimingV2(st);
-    const replyLine = (replyTiming.remainingQuietMs > 2000 && (preSleepEnabled || lastMsgUnfinished))
-      ? `【首回复节奏】对方话似乎没说完，如需等对方补完可调 qq_wait_for_messages(purpose="reply", quietMs=${replyTiming.quietMs})；若意思已清楚请直接处理。\n\n`
-      : '【首回复节奏】无需调用 qq_wait_for_messages 等待，请直接处理消息并一步收尾！\n\n';
-    const stickerStepDesc = stickerGate.allowed
-      ? '与可选 `stickerId`，1 次调用同步完成「发文字 + 配表情 + 标已读收尾」'
-      : '，1 次调用同步完成「发文字 + 标已读收尾」（本轮不附带表情包）';
-    const preSleepLine = preSleepEnabled
-      ? `【沉睡前强制等待】这是决定潜水收尾时的步骤，不是首回复的前置条件。除非对方明确说“不聊了/晚安/下了/拜拜”等结束语，否则每次设置潜水/下一次唤醒前，必须先调用 qq_wait_for_messages(timeoutMs=${preSleepMs}) 完成一次沉睡前观察；回复前 purpose="reply" 的短静默不能代替这次完整观察。若 ${Math.round(preSleepMs / 60000)} 分钟内没人说话，返回 preSleepWaitSatisfied=true，可以设置下一次唤醒并沉睡；若期间有人发新消息，先查看返回的 newMessages——判断不需要你参与就可以直接沉睡，若你选择参与回复，则下次想睡时需要重新等待观察窗口。\n\n`
-      : `【一步极速省流协议】① 发言时必须在 \`qq_send_message\` 中直接传入 \`throughSeq\`（取下方快照的 \`readThroughSeq\`）${stickerStepDesc}，严禁发完后再单独调 \`qq_mark_read\`！② 决定不发言潜水时，直接调 1 次 \`qq_mark_read(throughSeq)\` 即可结束回合，**严禁调用 \`qq_wait_for_messages\` 长等待蹲守**！③ 工具收尾完成后立即停止输出，**严禁在普通文本中输出任何行动总结或状态汇报**！\n\n`;
-    const lastAiMin = st.lastAiReplyAt ? Math.max(0, Math.round((Date.now() - Number(st.lastAiReplyAt)) / 60000)) : null;
-    const statusBits = [`未读 ${(st.unread || []).length} 条`];
-    if (lastMsg) {
-      const lastAgo = describeAge(lastMsg.time, Date.now());
-      statusBits.push(`最近一条来自 ${sanitizeUntrustedText(lastMsg.sender || '未知')}${lastAgo ? `（${lastAgo} 前）` : ''}：${sanitizeUntrustedText(String(lastMsg.text || lastMsg.plain || '')).slice(0, 30)}`);
-    }
-    if (lastMsgUnfinished) statusBits.push('对方可能没说完');
-    if (lastAiMin != null) statusBits.push(`你上次发言 ${lastAiMin} 分钟前`);
-    const statusLine = `【此刻状态】${statusBits.join('；')}\n\n`;
-    const companionText = companionState.buildPromptLine();
-    const companionLine = companionText ? `${companionText}\n\n` : '';
-    const groupStyleText = key.startsWith('group:') ? groupStyleManager.buildPromptInjection(key) : '';
-    const groupStyleLine = groupStyleText ? `${groupStyleText}\n\n` : '';
-    const wc = st.wakeConfig || {};
-    const wcTr = wc.triggers || {};
-    const wcMode = wc.mode === 'active' ? '活跃' : '潜水';
-    const wcTime = wc.infinite ? '无限' : (wc.sleepUntil && Number.isFinite(Date.parse(wc.sleepUntil)) ? `有限至 ${new Date(wc.sleepUntil).toLocaleString()}` : '未设时间');
-    const wcTriggers = [];
-    if (wcTr.atMention) wcTriggers.push('@');
-    if (wcTr.nameMention) wcTriggers.push('名字');
-    if (Array.isArray(wcTr.keywords) && wcTr.keywords.length) wcTriggers.push('关键词');
-    if (wcTr.question) wcTriggers.push('提问');
-    if (wcTr.poke) wcTriggers.push('拍一拍');
-    if (Array.isArray(wcTr.speakerIds) && wcTr.speakerIds.length) wcTriggers.push(`指定成员(${wcTr.speakerIds.length}:${wcTr.speakerIds.join(',')})`);
-    if (wcTr.anyMessage) wcTriggers.push('任意消息');
-    if (Number(wcTr.probability) > 0) wcTriggers.push(`概率${wcTr.probability}`);
-    const wakeLine = `【当前唤醒】${wcMode}，${wcTime}${wcTriggers.length ? `；触发：${wcTriggers.join('/')}` : ''}\n\n`;
-    // 操作者预写的「初始提示词」（圈子主题/群内氛围等）：**只在首次唤醒**注入。
-    // 放在最前面几段（角色/令牌之后）而不是末尾，是为了让它在长 prompt 里足够显眼；
-    // 后续唤醒不再带它 —— 那时它已经在这条 DSH 会话的上下文里了。
-    const initialPromptText = (reason === 'bootstrap' || isFreshRotation) ? formatInitialPromptV2(key) : '';
-    const initialPromptLine = initialPromptText ? `${initialPromptText}\n\n` : '';
-    const carryoverLine = isFreshRotation
-      ? buildCarryoverDigestV2(st, cfg.agy?.contextGuard?.carryoverMessages ?? 14)
-      : '';
-    // 时间感放在 base 的最末尾：紧接着就是【唤醒】原因与行动指令，位置最显眼。
-    const timeSenseLine = buildTimeSenseLine(st);
-    const base = roleLine + identityLine + tokenLine + initialPromptLine + antiAiLine + proactiveLine + stickerLine + imageGenLine + ttsLine + reminderLine + replyLine + companionLine + groupStyleLine + statusLine + wakeLine + sharedMemLine + sqliteMemLine + affectionGuideLine + memoryLine + crossGroupLine + carryoverLine + participationLine + preSleepLine + timeSenseLine;
-    // 唤醒原因里的那条消息本身多旧：`atMention@seq194` 这种形态能反查到原消息。
-    const triggeredSeq = wakeReasonSeq(reason);
-    const triggeredMsg = triggeredSeq ? findV2MessageBySeq(st, triggeredSeq) : null;
-    const triggeredAgo = triggeredMsg ? describeAge(triggeredMsg.time, Date.now()) : '';
-    const triggeredLine = triggeredAgo ? `（触发这条是 ${triggeredAgo} 前发的${triggeredMsg?.sender ? `，来自「${triggeredMsg.sender}」` : ''}，不是刚刚）` : '';
-    let resultPrompt = '';
-    if (reason === 'bootstrap') {
-      if (!preSleepEnabled) {
-        resultPrompt = `${base}【引导唤醒】你已接入 QQ 会话 ${key}（二代仿真模式，文本不会自动转发，所有发言与标读均通过工具一步完成）。\n上方已给出你的角色设定与状态，下方已附带【本次消息快照】：若需要回应，直接调用 qq_send_message 并带上 throughSeq 一步完成回复与收尾；若无需回应，直接调用 qq_mark_read(throughSeq) 结束回合（无需额外调用 qq_get_prompt 或 qq_set_wake_config）。`;
-      } else {
-        resultPrompt = `${base}【引导唤醒】你已接入 QQ 会话 ${key}。\n当前是二代仿真模式：你的文本输出不会自动发送到 QQ，所有发言必须通过工具完成。\n请先调用 qq_get_prompt 查看角色、推荐值、可用工具和状态；有待回应的消息先按首回复节奏处理，最后才用 qq_set_wake_config 设置你希望如何被唤醒。`;
-      }
-    } else if (reason === 'timeout') {
-      resultPrompt = `${base}【唤醒】${key}\n原因：你设置的有限潜水时间已到；在你规定的时间内没有任何一项条件被触发，只是因为时间到了所以你被唤醒。\n你可以查看消息，或继续设置新的唤醒条件。`;
-    } else if (reason === 'replyCheck') {
-      const checkTail = preSleepEnabled
-        ? `先调用 qq_wait_for_messages(timeoutMs=${preSleepMs}) 完成沉睡前观察后再收尾。`
-        : '直接调用 qq_mark_read(throughSeq) 一步收尾结束回合（严禁输出总结文字）。';
-      resultPrompt = `${base}【回复检查】${key}\n原因：你刚刚发送过消息，现在回来检查是否有人回复。\n已有回复时直接处理；如果没人回你，不用硬补一句，${checkTail}`;
-    } else if (reason === 'proactiveCheck') {
-      if (key.startsWith('private:')) {
-        resultPrompt = `${base}【主动机会】${key}\n原因：你和管理员已经有一段时间没私聊了，这是一次你可以主动发消息找他搭话的机会。\n可以自然问候近况、顺口聊聊【跨端共享记忆】里他刚忙完的事、或者分享一个刚想到的趣事/吐槽，像熟悉室友发 1~2 条简短手机消息（可配一张贴切表情包）；不要端着也不要写长文，如果确实没什么好聊也可以直接 qq_mark_read 安静收尾。`;
-      } else {
-        resultPrompt = `${base}【主动机会】${key}\n原因：群里已经安静了一段时间，这是一次你可以主动冒泡的机会。\n优先主动开个话题、追问上次没聊完的事、分享一个刚想到的想法；如果一时想不到，可以用 mcp__web-search-safe__web_search 搜一下当前热点/时事/网络热梗，再结合记忆里的群友兴趣挑一个自然角度。只要内容自然，就大胆开口；如果实在没话想说，再安静收尾（qq_mark_read 或 qq_set_wake_config）。`;
-      }
-    } else if (reason === 'poke') {
-      resultPrompt = `${base}【唤醒】${key}\n原因：有人拍了一拍（可能拍了你，也可能拍了别人）。\n先看未读/最近消息里的 [拍一拍] 事件：如果是拍你，可以自然回应一句，也可以用 qq_send_poke 回一个拍一拍；如果是拍别人，觉得有趣也可以接梗。除了回应，偶尔也可以主动戳一下正在聊的人/熟人，像真人手贱/提醒/逗一下，但别频繁。不想接就安静收尾（qq_mark_read 或 qq_set_wake_config）。`;
-    } else if (reason === 'group_increase') {
-      resultPrompt = `${base}【唤醒】${key}\n原因：有新成员加入群聊。\n查看未读消息里的 [新人入群] 事件，用符合人设的简短语气欢迎一下新人（并用 throughSeq 一步收尾）；若群里刚好冷场或不想插话，也可 qq_mark_read 收尾。`;
-    } else if (reason === 'fact_check' || reason === 'fact_check_auto') {
-      const pendingFc = pendingFactCheckByKey.get(key);
-      const recentUnread = Array.isArray(st.unread) ? st.unread.slice(-5) : [];
-      const recentFwdIds = [...new Set(recentUnread.flatMap((m) => (Array.isArray(m?.forwardIds) ? m.forwardIds : [])))];
-      const recentHasMedia = recentUnread.some((m) => m?.hasMedia || (Array.isArray(m?.media) && m.media.length > 0));
-      const directiveText = pendingFc?.directive || buildFactCheckDirective({
-        mode: reason === 'fact_check_auto' ? 'auto' : 'manual',
-        sender: '群友',
-        hasForward: recentFwdIds.length > 0,
-        forwardIds: recentFwdIds,
-        hasMedia: recentHasMedia,
+    const companion = first ? companionState.buildPromptLine() : '';
+    const groupStyle = first && !privateChat ? groupStyleManager.buildPromptInjection(key) : '';
+    const legacyMemory = [memory, crossGroupLine.trim(), carryover].filter(Boolean).join('\n\n');
+    const systemGuide = guide.filter(Boolean).join('\n');
+    if (auditSections) {
+      Object.assign(auditSections, {
+        role: roleLine, sqliteMemory: sqliteMem, sharedMemory: sharedMem,
+        legacyMemory, stickers: stickerLine, systemGuide,
       });
-      resultPrompt = `${base}【唤醒 · 基米求真任务】${key}\n原因：${reason}\n${directiveText}`;
-    } else {
-      const finishGuide = preSleepEnabled
-        ? '决定潜水前必须按上面的【沉睡前强制等待】先等够观察窗口。'
-        : '发言请优先用 qq_send_message 带上 throughSeq 一步完成收尾；不发言直接调 qq_mark_read(throughSeq) 结束回合，结束后请仅输出单个句号「。」结束本轮（不要输出任何总结文字）。';
-      resultPrompt = `${base}【唤醒】${key}\n原因：${reason}${triggeredLine}\n【行动前】先看下方【本次消息快照】：有没有人直接找你？你有没有真正想说的？\n【引用：只在必要时用】只有指向非最新消息时才传 replyToMessageId，其他情况不要引用。\n${finishGuide}`;
     }
-    if (auditSections && typeof auditSections === 'object') {
-      const tailLen = Math.max(0, resultPrompt.length - base.length);
-      const guideParts = identityLine + tokenLine + initialPromptLine + antiAiLine + proactiveLine + imageGenLine + replyLine + statusLine + wakeLine + participationLine + preSleepLine + timeSenseLine + resultPrompt.slice(resultPrompt.length - tailLen);
-      auditSections.role = roleLine;
-      auditSections.sqliteMemory = sqliteMemLine;
-      auditSections.sharedMemory = sharedMemLine;
-      auditSections.legacyMemory = memoryLine + crossGroupLine + carryoverLine;
-      auditSections.stickers = stickerLine;
-      auditSections.systemGuide = guideParts;
-    }
-    return resultPrompt;
+    return [roleLine, initial, companion, groupStyle, legacyMemory, sharedMem, sqliteMem, stickerLine, participation, systemGuide]
+      .filter(Boolean).join('\n\n');
   }
 
   function buildWakeReminderPromptV2(key) {
@@ -10715,7 +10633,7 @@ async function main() {
     return `${roleLine}${identityLine}${tokenLine}【提醒】你还没有完成回合收尾。请直接调用 qq_mark_read（传入已读水位 throughSeq）或 qq_set_wake_config 完成收尾。${waitNote}`;
   }
 
-  async function sendWakePromptV2(key, reason) {
+  async function sendWakePromptV2(key, reason, seq = 0) {
     if (cfg.socialV2?.enabled === false) return;
     if (currentMode !== 'reserved2' || socialV2.paused) return;
     if (!isSessionAllowedInCurrentMode(key)) {
@@ -10727,11 +10645,7 @@ async function main() {
       return;
     }
     const st = getSocialV2State(key);
-    // 防空转闸门：非定时器、非拍一拍的普通/点名消息唤醒，若此时未读列表已被上一轮顺手读空处理，直接跳过，避免 unreadCount=0 空唤醒白烧额度！
-    if (!isTimerWakeReason(reason) && String(reason ?? '').split(':')[0] !== 'poke' && !(Array.isArray(st.unread) && st.unread.length > 0)) {
-      log(`[reserved2] 跳过空唤醒 ${key}（${reason}）：当前无未读消息 (unreadCount=0)`);
-      return;
-    }
+    if (!wakeCandidateRelevantV2(st, reason, seq)) return;
     if (extensionManager) {
       const wakeHook = await extensionManager.runHook('onBeforeWake', {
         sessionKey: key,
@@ -10745,15 +10659,9 @@ async function main() {
     }
     // 防重入：如果该会话已经有一个 DSH turn 在进行中（AI 正在思考/调用工具），
     // 或已有排队/在途 prompt，则不再投递新的候选唤醒，避免“思维链进行中又塞入一个 question 唤醒”。
+    if (!wakeCandidateRelevantV2(st, reason, seq)) return;
     if (isConversationBusyV2(key, st)) {
-      if (!Array.isArray(st.pendingWakeReasons)) st.pendingWakeReasons = [];
-      const seq = st.lastUnreadSeq || 0;
-      if (!st.pendingWakeReasons.some((r) => r && r.reason === reason && r.seq === seq)) {
-        st.pendingWakeReasons.push({ reason, seq });
-        // 有界队列：最多保留 20 条，防止消息洪峰下无限增长。
-        if (st.pendingWakeReasons.length > 20) st.pendingWakeReasons.splice(0, st.pendingWakeReasons.length - 20);
-      }
-      log(`[reserved2] 会话繁忙，暂存唤醒原因 ${key}（${reason}@seq${seq}，原因=${busyReasonV2(key, st)}）`);
+      rememberPendingWakeV2(key, st, reason, seq);
       return;
     }
     // 唤醒频率硬限制：超限则**延后重试**，不能直接丢弃。直接 return 的后果：
@@ -10770,7 +10678,7 @@ async function main() {
     // 即使常规自动唤醒用满了小时限额，被群友直接 @ 或叫名字时仍单独放宽通道，避免“连 @ 都哑火”。
     const isDirectWake = key.startsWith('private:')
       || isDirectedWakeReason(reason)
-      || /^(?:quote|bootstrap)\b/i.test(String(reason || ''));
+      || /^(?:quote|bootstrap|keyword)\b/i.test(String(reason || ''));
     const effMaxPerMinute = isDirectWake
       ? (maxPerMinute > 0 ? Math.max(maxPerMinute, 2) : 0)
       : maxPerMinute;
@@ -10791,16 +10699,11 @@ async function main() {
       }
       // 每次只等一小段（最长 60s）：小时级限频不会一次性睡满一小时而错过中途可用的窗口。
       const waitMs = Math.min(60000, Math.max(1000, Math.round(retryAfterMs) || 5000));
+      if (reason.startsWith('speakerProb:')) return;
       if (!st.rateLimitRetryTimer) {
         st.rateLimitRetryTimer = setTimeout(() => {
           st.rateLimitRetryTimer = null;
-          // 消息类原因在重试前再确认一次：等待窗口里消息可能已被别的回合处理掉，
-          // 没必要为一条已经处理过的消息再唤醒一次（定时器类原因与未读无关，不检查）。
-          if (!isTimerWakeReason(reason) && !isDirectedWakeReason(reason) && !(Array.isArray(st.unread) && st.unread.length > 0)) {
-            log(`[reserved2] 限频重试前发现未读已清空，跳过 ${key}（${reason}）`);
-            return;
-          }
-          void sendWakePromptV2(key, reason).catch((error) => log(`[reserved2] 限频重试唤醒异常 ${key}:`, error?.message ?? error));
+          void sendWakePromptV2(key, reason, seq).catch((error) => log(`[reserved2] 限频重试唤醒异常 ${key}:`, error?.message ?? error));
         }, waitMs);
         st.rateLimitRetryTimer.unref?.();
       }
@@ -10844,7 +10747,7 @@ async function main() {
     try {
       pendingWakeKeys.add(key);
       armPendingWakeLease(key);
-      const result = await deliverPrompt(key, promptText, { wakeReason: reason });
+      const result = await deliverPrompt(key, promptText, { wakeReason: reason, wakeSeq: seq });
       const restoreFiniteSleep = () => {
         if (hadFiniteSleep) {
           st.wakeConfig.sleepUntil = prevSleepUntil;
@@ -10859,6 +10762,9 @@ async function main() {
         rollbackWakeTime();
         restoreFiniteSleep();
         log(`[reserved2] 唤醒投递被拒 ${key}: ${result.error || '未知错误'}`);
+      } else if (result?.skipped) {
+        rollbackWakeTime();
+        restoreFiniteSleep();
       } else if (result && result.queued === true) {
         // 入队而非真正在途：保留 pendingWakeKeys，等 DSH 恢复后真正投递的 turn/end 再触发收尾保护；
         // 不能在这里删除，否则补投的唤醒回合会丢失“未设置唤醒配置”的安全兜底。
@@ -10950,15 +10856,22 @@ async function main() {
 
   const WAKE_PRIORITY = {
     private: 100,
+    bootstrap: 98,
+    admin: 98,
+    fact_check: 95,
+    trpg_crit: 95,
     atMention: 90,
+    poke: 90,
+    nameMention: 85,
     question: 80,
     speaker: 75,
-    nameMention: 70,
     keyword: 60,
     anyMessage: 50,
     replyCheck: 40,
     timeout: 30,
-    proactiveCheck: 20
+    proactiveCheck: 20,
+    speakerProb: 10,
+    probability: 5,
   };
 
   // 唤醒原因可能带子类型（如 keyword:小鲸鱼、speaker:昵称），取冒号前的基名计算优先级。
@@ -10979,154 +10892,115 @@ async function main() {
     return TIMER_WAKE_REASONS.has(String(reason ?? '').split(':')[0]);
   }
 
-  function armPendingWakeTimerV2(key, st, delayMs, fallbackReason) {
-    if (st.pendingWakeTimer) {
-      clearTimeout(st.pendingWakeTimer);
-      st.pendingWakeTimer = null;
+  function rememberPendingWakeV2(key, st, reason, seq) {
+    const items = st.pendingWakeReasons ??= [];
+    if (!items.some((item) => item.reason === reason && item.seq === seq)) {
+      items.push({ reason, seq });
+      if (items.length > 20) {
+        const lowest = Math.min(...items.map((item) => wakePriorityV2(item.reason)));
+        items.splice(items.findIndex((item) => wakePriorityV2(item.reason) === lowest), 1);
+      }
     }
+    log(`[reserved2] 会话繁忙，暂存唤醒 ${key}（${reason}@seq${seq}，原因=${busyReasonV2(key, st)}）`);
+  }
+
+  function armPendingWakeTimerV2(key, st, delayMs) {
+    clearTimeout(st.pendingWakeTimer);
+    st.pendingWakeDueAt = Date.now() + delayMs;
     st.pendingWakeTimer = setTimeout(() => {
+      const { pendingWakeReason: reason, pendingWakeSeq: seq } = st;
       st.pendingWakeTimer = null;
       st.pendingWakeFirstAt = 0;
-      const finalReason = st.pendingWakeReason || fallbackReason;
+      st.pendingWakeDueAt = 0;
+      st.pendingWakeDeadlineAt = 0;
       st.pendingWakeReason = null;
-      void sendWakePromptV2(key, finalReason).catch((error) => log(`[reserved2] 计划唤醒异常 ${key}:`, error?.message ?? error));
+      st.pendingWakeSeq = 0;
+      st.speakerWakeBatch = null;
+      // If a candidate was already handled, let other queued reasons have a chance.
+      if (!wakeCandidateRelevantV2(st, reason, seq)) {
+        replayPendingWakeReasonsV2(key);
+        return;
+      }
+      void sendWakePromptV2(key, reason, seq).catch((error) => log(`[reserved2] 计划唤醒异常 ${key}:`, error?.message ?? error));
     }, Math.max(0, delayMs));
-    // 与其它 per-conversation 定时器保持一致：别让一个待唤醒定时器把进程钉住不退出。
     st.pendingWakeTimer.unref?.();
   }
 
-  /**
-   * 当对话合并处于等待期且随后收到同一对话的追加消息（即便未再次命中触发词）时，
-   * 滑动顺延定时器，把等待期内的多条连发消息合并进同一次唤醒。
-   */
   function extendPendingMessageMergeV2(key, st) {
-    if (!st || !st.pendingWakeTimer || !st.pendingWakeFirstAt) return false;
-    const mergeCfg = normalizeMessageMergeConfig(cfg.socialV2?.wake);
-    if (!mergeCfg.enabled) return false;
-    if (st.pendingWakeReason && !shouldApplyMessageMerge(st.pendingWakeReason)) return false;
+    if (!st?.pendingWakeTimer || !st.pendingWakeFirstAt || st.pendingWakeDeadlineAt) return;
+    const merge = normalizeMessageMergeConfig(cfg.socialV2?.wake);
+    if (!merge.enabled || !shouldApplyMessageMerge(st.pendingWakeReason)) return;
     const { delayMs, reset } = computeMessageMergeDelay({
-      nowMs: Date.now(),
       firstMessageAt: st.pendingWakeFirstAt,
-      waitMs: mergeCfg.waitMs,
-      maxWaitMs: mergeCfg.maxWaitMs,
+      waitMs: merge.waitMs,
+      maxWaitMs: merge.maxWaitMs,
     });
-    if (!reset) return false;
-    armPendingWakeTimerV2(key, st, delayMs, st.pendingWakeReason || 'messageMerge');
-    log(`[reserved2] 对话合并顺延 ${key}（补充消息），${Math.round(delayMs / 100) / 10}s 后一并唤醒`);
-    return true;
+    if (reset) armPendingWakeTimerV2(key, st, delayMs);
   }
 
-  function scheduleWakeV2(key, reason) {
-    if (cfg.socialV2?.enabled === false) return;
-    if (socialV2.paused) return;
-    if (!isSessionAllowedInCurrentMode(key)) {
-      log(`[reserved2] 跳过计划唤醒 ${key}（${reason}）：会话已不在当前模式允许范围内`);
-      return;
-    }
+  function scheduleWakeV2(key, reason, seq = 0) {
+    if (cfg.socialV2?.enabled === false || socialV2.paused || !isSessionAllowedInCurrentMode(key)) return;
     const st = getSocialV2State(key);
-    const isDirectWake = key.startsWith('private:')
-      || /^(?:atMention|nameMention|poke|bootstrap|admin|direct)/i.test(String(reason || ''));
-    const normalBatchMs = boundedTimerDelay(Number(st.wakeConfig?.batchWindowMs) || 2800, 2800, 1000, 3600000);
-    const directBatchMs = boundedTimerDelay(
+    if (!seq && !isTimerWakeReason(reason)) seq = st.lastUnreadSeq || 0;
+    if (!wakeCandidateRelevantV2(st, reason, seq)) return;
+    const direct = key.startsWith('private:') || isDirectedWakeReason(reason) || reason === 'bootstrap' || reason === 'admin';
+    const batchMs = normalWakeBatchMs(st);
+    const directMs = Math.min(batchMs, boundedTimerDelay(
       Number(st.wakeConfig?.directBatchWindowMs ?? cfg.socialV2?.wake?.directBatchWindowMs) || 500,
-      500,
-      300,
-      8000,
-    );
-    const mergeCfg = normalizeMessageMergeConfig(cfg.socialV2?.wake);
-    const useMerge = mergeCfg.enabled && shouldApplyMessageMerge(reason);
-    const targetBatchMs = useMerge
-      ? mergeCfg.waitMs
-      : (isDirectWake ? Math.min(normalBatchMs, directBatchMs) : normalBatchMs);
+      500, 300, 8000,
+    ));
+    const now = Date.now();
 
     if (st.pendingWakeTimer) {
-      // 合并窗口内已有待发送唤醒：按优先级升级最终原因
-      const cur = st.pendingWakeReason || reason;
-      const curWasDirect = key.startsWith('private:') || /^(?:atMention|nameMention|poke|bootstrap|admin|direct)/i.test(String(cur || ''));
-      if (wakePriorityV2(reason) > wakePriorityV2(cur)) {
+      const current = st.pendingWakeReason;
+      const priority = wakePriorityV2(reason);
+      const currentPriority = wakePriorityV2(current);
+      if (priority > currentPriority || (priority === currentPriority && seq > st.pendingWakeSeq)) {
         st.pendingWakeReason = reason;
-        log(`[reserved2] 合并窗口内升级唤醒原因 ${key}: ${cur} -> ${reason}`);
+        st.pendingWakeSeq = seq;
       }
-      if (useMerge) {
-        if (!st.pendingWakeFirstAt) st.pendingWakeFirstAt = Date.now();
-        const { delayMs, reset } = computeMessageMergeDelay({
-          nowMs: Date.now(),
-          firstMessageAt: st.pendingWakeFirstAt,
-          waitMs: mergeCfg.waitMs,
-          maxWaitMs: mergeCfg.maxWaitMs,
-        });
-        if (reset) {
-          armPendingWakeTimerV2(key, st, delayMs, st.pendingWakeReason || reason);
-          log(`[reserved2] 对话合并顺延 ${key}（${reason}），${Math.round(delayMs / 100) / 10}s 后一并唤醒`);
-        }
-      } else if (isDirectWake && !curWasDirect && normalBatchMs > targetBatchMs + 500) {
-        armPendingWakeTimerV2(key, st, targetBatchMs, reason);
-        log(`[reserved2] 直呼/点名触发极速唤醒 ${key}（${reason}），缩短至 ${Math.round(targetBatchMs / 100) / 10}s`);
+      if (direct && !st.pendingWakeDeadlineAt) {
+        st.pendingWakeDeadlineAt = Math.min(st.pendingWakeDueAt, now + directMs);
+        const { delayMs } = computeMessageMergeDelay({ nowMs: now, waitMs: directMs, deadlineAt: st.pendingWakeDeadlineAt });
+        armPendingWakeTimerV2(key, st, delayMs);
+      } else {
+        extendPendingMessageMergeV2(key, st);
       }
       return;
     }
     if (isConversationBusyV2(key, st)) {
-      if (!Array.isArray(st.pendingWakeReasons)) st.pendingWakeReasons = [];
-      const seq = st.lastUnreadSeq || 0;
-      if (!st.pendingWakeReasons.some((r) => r && r.reason === reason && r.seq === seq)) {
-        st.pendingWakeReasons.push({ reason, seq });
-        // 有界队列：最多保留 20 条，防止消息洪峰下无限增长。
-        if (st.pendingWakeReasons.length > 20) st.pendingWakeReasons.splice(0, st.pendingWakeReasons.length - 20);
-      }
-      log(`[reserved2] 会话繁忙，暂存唤醒原因 ${key}（${reason}@seq${seq}，原因=${busyReasonV2(key, st)}）`);
+      rememberPendingWakeV2(key, st, reason, seq);
       return;
     }
-    cancelReplyCheckV2(key); // 真实唤醒已接管，取消普通回复检查，避免 30s 后再补一刀
+    cancelReplyCheckV2(key);
     if (st.sleepTimer) {
       clearTimeout(st.sleepTimer);
       st.sleepTimer = null;
     }
+    const merge = normalizeMessageMergeConfig(cfg.socialV2?.wake);
+    const useMerge = !direct && merge.enabled && shouldApplyMessageMerge(reason);
+    const delayMs = direct ? directMs : (useMerge ? merge.waitMs : batchMs);
     st.pendingWakeReason = reason;
-    st.pendingWakeFirstAt = useMerge ? Date.now() : 0;
-    armPendingWakeTimerV2(key, st, targetBatchMs, reason);
-    log(`[reserved2] 计划唤醒 ${key}（${reason}${useMerge ? '，对话合并中' : ''}），${Math.round(targetBatchMs / 100) / 10}s 后发送`);
+    st.pendingWakeSeq = seq;
+    st.pendingWakeFirstAt = useMerge ? now : 0;
+    st.pendingWakeDeadlineAt = direct ? now + delayMs : 0;
+    armPendingWakeTimerV2(key, st, delayMs);
+    log(`[reserved2] 计划唤醒 ${key}（${reason}），${Math.round(delayMs / 100) / 10}s 后发送`);
   }
 
-  /**
-   * 回合结束后补发「繁忙期间暂存」的唤醒原因。
-   *
-   * 两类原因必须分开处理：
-   *   · 点名类（@/名字/私聊/拍一拍）必须补发：标读只证明看过，不代表回应过；
-   *     普通关键词/提问/概率类仍只在 unread 包含对应 seq 时补发；
-   *   · 定时器类（timeout/replyCheck/proactiveCheck/bootstrap/admin）与未读水位无关：
-   *     那一轮很可能已经把未读全部标读，用 unread 判断会让「到点唤醒」被静默吞掉 ——
-   *     timeout 时 sleepTimer 已被清空，结果是会话停在「sleepUntil 已过期、无任何定时器」。
-   */
   function replayPendingWakeReasonsV2(key) {
     const st = getSocialV2State(key);
-    if (!Array.isArray(st.pendingWakeReasons) || !st.pendingWakeReasons.length) return null;
-    const item = st.pendingWakeReasons.shift();
-    if (!item || typeof item !== 'object') return st.pendingWakeReasons.length ? replayPendingWakeReasonsV2(key) : null;
-    if (isTimerWakeReason(item.reason)) {
-      if (item.reason === 'timeout') {
-        log(`[reserved2] ${key} 补收繁忙期间到期的潜水定时器`);
-        setupSleepTimerV2(key);
-      } else if (item.reason === 'replyCheck') {
-        log(`[reserved2] ${key} 补排繁忙期间的回复检查`);
-        scheduleReplyCheckV2(key);
-      } else if (item.reason === 'proactiveCheck') {
-        // 主动机会有周期性重排，错过一次可接受（也不该在回合结束时立刻补一刀）。
-        log(`[reserved2] ${key} 繁忙期间的主动机会已过期，跳过补发`);
-      } else {
-        log(`[reserved2] ${key} 补发繁忙期间积压的唤醒：${item.reason}`);
-        scheduleWakeV2(key, item.reason);
-      }
-      return { reason: item.reason, action: 'timer' };
+    const items = st.pendingWakeReasons ?? [];
+    while (items.length) {
+      const priority = Math.max(...items.map((item) => wakePriorityV2(item.reason)));
+      const [item] = items.splice(items.findIndex((entry) => wakePriorityV2(entry.reason) === priority), 1);
+      const { reason, seq } = item;
+      if (!wakeCandidateRelevantV2(st, reason, seq)) continue;
+      if (reason === 'timeout') setupSleepTimerV2(key);
+      else if (reason === 'replyCheck') scheduleReplyCheckV2(key);
+      else if (reason !== 'proactiveCheck') scheduleWakeV2(key, reason, seq);
+      return;
     }
-    const stillRelevant = Array.isArray(st.unread) && st.unread.some((m) => m && Number(m.seq) >= Number(item.seq));
-    if (stillRelevant) {
-      log(`[reserved2] ${key} 补发繁忙期间积压的未读唤醒：${item.reason}@seq${item.seq}`);
-      scheduleWakeV2(key, item.reason);
-      return { reason: item.reason, action: 'replayed' };
-    }
-    log(`[reserved2] ${key} 繁忙期间唤醒 ${item.reason}@seq${item.seq} 已被当前回合处理清空，跳过重复空转补发`);
-    if (st.pendingWakeReasons.length) return replayPendingWakeReasonsV2(key);
-    return { reason: item.reason, action: 'skipped' };
   }
 
   function setupSleepTimerV2(key) {
@@ -11201,6 +11075,10 @@ async function main() {
       st.pendingWakeTimer = null;
     }
     st.pendingWakeFirstAt = 0;
+    st.pendingWakeDueAt = 0;
+    st.pendingWakeDeadlineAt = 0;
+    st.pendingWakeSeq = 0;
+    st.speakerWakeBatch = null;
     st.pendingWakeReason = null;
     if (st.sleepTimer) {
       clearTimeout(st.sleepTimer);
@@ -11317,6 +11195,9 @@ async function main() {
     const quoteTargetIsSelf = await isQuoteTargetSelf(event.message ?? [], kind, id, event.self_id);
     if (!isSessionAllowedInCurrentMode(key)) return;
     if (!plainContent && !quoteTargetIsSelf) return;
+    const eventMessageId = event.message_id ?? event.msg_id;
+    if (currentMode === 'reserved2' && eventMessageId != null
+      && seenMessageIds.has(`${key}:${eventMessageId}`)) return;
     const isOwner = String(event.user_id) === String(cfg.ownerQQ ?? '');
     const roleState = readRoleState();
 
@@ -11515,14 +11396,15 @@ async function main() {
         ? (sanitizeDisplayName(event.sender?.card || event.sender?.nickname) || String(event.user_id))
         : (sanitizeDisplayName(event.sender?.nickname || event.sender?.card) || '私聊');
       const allForwardIds = [...new Set([...extractForwardIds(event.message ?? []), ...quotedForwardIds])];
-      appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? null, allForwardIds);
+      const stored = appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? event.sender?.user_id ?? null, allForwardIds);
+      if (!stored) return;
       if (trpgCritEvent) {
         const critSummary = `[骰娘刚播报结果] ${trpgCritEvent.publicReply}（玩家刚刚触发了大成功/大失败，你可以用自己的角色口吻简短吐槽或接茬一句）`;
         appendSocialV2Message(key, '系统', critSummary, critSummary, false, false, null, [], null, []);
         const critSt = getSocialV2State(key);
         critSt.bootstrapSent = true;
         saveSocialV2State();
-        scheduleWakeV2(key, 'trpg_crit');
+        scheduleWakeV2(key, 'trpg_crit', stored.seq);
         appendActivity(`${key} [trpg] 大成功/大失败触发 AI 人设吐槽唤醒`);
         return;
       }
@@ -11537,6 +11419,7 @@ async function main() {
         return;
       }
       const st = getSocialV2State(key);
+      const configuredSpeaker = configuredSpeakerProbability(stored.userId) != null;
 
       // 🔍 基米求真：主动召唤（基米求真/求真）与可选自动嗅探转发新闻/疑似谣言
       const fcCfg = cfg.socialV2?.factCheck ?? {};
@@ -11550,7 +11433,7 @@ async function main() {
         now: Date.now(),
         lastAutoAt: factCheckAutoCooldown.get(key) || 0,
       });
-      if (fcTrigger.triggered) {
+      if (fcTrigger.triggered && (!configuredSpeaker || fcTrigger.mode === 'manual')) {
         const cachedFc = fcTrigger.fingerprint
           ? factCheckStore.lookupCache(fcTrigger.fingerprint, fcCfg.cacheHours)
           : null;
@@ -11591,11 +11474,14 @@ async function main() {
           if (fcTrigger.mode === 'auto') factCheckAutoCooldown.set(key, Date.now());
           st.bootstrapSent = true;
           saveSocialV2State();
-          scheduleWakeV2(key, fcTrigger.mode === 'manual' ? 'fact_check' : 'fact_check_auto');
+          scheduleWakeV2(key, fcTrigger.mode === 'manual' ? 'fact_check' : 'fact_check_auto', stored.seq);
           appendActivity(`${key} [fact_check] 触发${fcTrigger.mode === 'manual' ? '主动求真' : '自动嗅探'}（${(fcTrigger.matchedSignals || []).join(', ')}）`);
           return;
         }
       }
+      const reason = st.bootstrapSent || configuredSpeaker
+        ? evaluateWakeTriggerV2(key, st, event, kind, plainContent, quoteTargetIsSelf)
+        : null;
       // 0 Token 网关层跟风复读（repeat_chain）：群友连续刷相同短句时直接复读，零大模型开销
       const effectiveSelfIdForRepeat = String(event?.self_id ?? selfUserId ?? '').trim();
       const explicitAtSelfForRepeat = Array.isArray(event?.message)
@@ -11604,6 +11490,9 @@ async function main() {
         kind === 'group'
         && !quoteTargetIsSelf
         && !explicitAtSelfForRepeat
+        && !configuredSpeaker
+        && !isDirectedWakeReason(reason)
+        && !reason?.startsWith('keyword:')
         && !hasAtAllWithoutExplicitSelf(event?.message, event?.self_id ?? selfUserId)
       ) {
         const hit = repeatChain.observe(key, event.user_id, plainContent, cfg.socialV2?.repeatChain, Date.now(), event.message);
@@ -11615,20 +11504,20 @@ async function main() {
           return;
         }
       }
-      if (!st.bootstrapSent) {
+      if (!st.bootstrapSent && !configuredSpeaker) {
         if (kind === 'group' && hasAtAllWithoutExplicitSelf(event?.message, event?.self_id ?? selfUserId)) {
           appendActivity(`${key} [reserved2] 忽略 @全体成员 群公告首次唤醒`);
           return;
         }
         st.bootstrapSent = true;
         saveSocialV2State();
-        scheduleWakeV2(key, 'bootstrap');
+        scheduleWakeV2(key, 'bootstrap', stored.seq);
       } else {
-        const reason = evaluateWakeTriggerV2(key, st, event, kind, textContent, plainContent, quoteTargetIsSelf);
         if (reason) {
           const isDirect = key.startsWith('private:')
             || explicitAtSelfForRepeat
             || Boolean(quoteTargetIsSelf)
+            || reason.startsWith('keyword:')
             || isDirectedWakeReason(reason);
           const useLlmSilence = Boolean(cfg.semanticAux?.enabled && cfg.semanticAux?.llmSilenceJudgeEnabled);
           const judge = await silenceJudge.evaluateAsync({
@@ -11643,7 +11532,7 @@ async function main() {
             appendActivity(`${key} [silence_judge] 旁路拦截低价值唤醒 (score=${judge.score}, ${judge.reason})`);
             log(`[silence_judge] ${key} 0 Token 拦截唤醒 (${reason}, score=${judge.score}, ${judge.reason})`);
           } else {
-            scheduleWakeV2(key, reason);
+            scheduleWakeV2(key, reason, stored.seq);
           }
         } else {
           extendPendingMessageMergeV2(key, st);
@@ -11974,13 +11863,15 @@ async function main() {
     appendActivity(`${key} 拍一拍事件：${msg.text.slice(0, 80)}`);
     if (currentMode !== 'reserved2') return;
     if (socialV2.paused) return;
+    // [local-poke-self-only]
+    if (!targetIsSelf) return;
     const st = getSocialV2State(key);
     if (!st.bootstrapSent) {
       st.bootstrapSent = true;
       saveSocialV2State();
       scheduleWakeV2(key, 'bootstrap');
     } else if (st.wakeConfig?.triggers?.poke) {
-      scheduleWakeV2(key, 'poke');
+      scheduleWakeV2(key, 'poke', msg.seq);
     }
   }
 
@@ -12186,7 +12077,7 @@ async function main() {
                 const sendToolHit = sendToolSucceededSessions.has(frame.sessionId);
                 // turn/start 丢了（重连后由快照补发的回合）就无从判断「这一轮有没有行动」：
                 // 此时记 miss 会冤枉 AI，连续 3 次就把 AI 自己设的唤醒配置重置成默认值。
-                if (turnStart > 0 || sendToolHit) {
+                if (sendToolHit || (turnStart > 0 && ended.reason.kind === 'completed')) {
                   const actionTaken = sendToolHit || (turnStart > 0 && st.lastActionAt >= turnStart);
                   if (actionTaken) {
                     st.wakeConfig.noActionCount = 0;
@@ -12201,7 +12092,7 @@ async function main() {
                     }
                   }
                   saveSocialV2State();
-                } else {
+                } else if (!turnStart) {
                   log(`[reserved2] ${key} 回合结束但缺少 turn/start（重连补发），跳过无行动计数`);
                 }
                 const turnReplied = Boolean(sendToolHit || (turnStart > 0 && st.lastAiReplyAt >= turnStart));
@@ -12238,34 +12129,28 @@ async function main() {
               if (pendingWakeKeys.has(key)) {
                 pendingWakeKeys.delete(key);
                 disarmPendingWakeLease(key);
-                if (key.startsWith('private:')) {
-                  // 私聊每条新消息都会 100% 触发唤醒，无需强制追问唤醒条件或阻塞 5 分钟沉睡观察窗口
-                  wakeConfigUpdatedKeys.delete(key);
-                  markReadCalledKeys.delete(key);
-                  wakeConfigMissCount.delete(key);
-                } else if (hadExplicitWakeConfig || hadExplicitMarkRead) {
+                wakeConfigUpdatedKeys.delete(key);
+                markReadCalledKeys.delete(key);
+                if (hadExplicitWakeConfig || hadExplicitMarkRead) {
                   ensureWakeableV2(getSocialV2State(key), { key });
-                  wakeConfigUpdatedKeys.delete(key);
-                  markReadCalledKeys.delete(key);
                   wakeConfigMissCount.delete(key);
-                } else if (sendToolSucceeded && cfg.socialV2?.wake?.preSleepWaitEnabled !== true) {
-                  // 省流模式自动收尾：模型本轮已成功发出消息但漏传 throughSeq / 漏调 mark_read 时，
-                  // 自动将已展示快照推进标读并完成收尾，绝不再额外补发一轮提醒 Turn 白烧额度！
-                  const stAuto = getSocialV2State(key);
-                  acknowledgeMessagesV2(stAuto, readThroughSeqV2(stAuto));
-                  ensureWakeableV2(stAuto, { key });
+                } else if (ended.reason.kind === 'completed' && sendToolSucceeded
+                    && cfg.socialV2?.wake?.preSleepWaitEnabled !== true) {
+                  const st = getSocialV2State(key);
+                  acknowledgeMessagesV2(st, readThroughSeqV2(st));
+                  ensureWakeableV2(st, { key });
                   wakeConfigMissCount.delete(key);
                   saveSocialV2State();
-                  log(`[reserved2] ${key} 本轮已发送消息，省流模式自动确认已读收尾（免除追问提醒）`);
-                } else {
-                  const currentMiss = (wakeConfigMissCount.get(key) ?? 0) + 1;
+                } else if (ended.reason.kind === 'completed' && sendToolSucceeded && !key.startsWith('private:')) {
+                  // Only a confirmed action can trigger a follow-up under the opt-in pre-sleep policy.
+                  const misses = (wakeConfigMissCount.get(key) ?? 0) + 1;
                   const maxReminders = Number(cfg.socialV2?.wake?.maxWakeConfigReminders) || 1;
-                  if (currentMiss < maxReminders) {
-                    wakeConfigMissCount.set(key, currentMiss);
+                  if (misses < maxReminders) {
+                    wakeConfigMissCount.set(key, misses);
                     pendingWakeKeys.add(key);
                     armPendingWakeLease(key);
                     deliverPrompt(key, buildWakeReminderPromptV2(key)).then((result) => {
-                      if (result && result.ok === false) {
+                      if (result?.ok === false) {
                         pendingWakeKeys.delete(key);
                         disarmPendingWakeLease(key);
                       }
@@ -12274,15 +12159,12 @@ async function main() {
                       disarmPendingWakeLease(key);
                       log(`[reserved2] ${key} 唤醒提醒投递失败: ${error?.message ?? error}`);
                     });
-                    log(`[reserved2] ${key} 未设置唤醒条件，发送提醒 (${currentMiss}/${maxReminders})`);
                   } else {
-          const st = getSocialV2State(key);
-                    acknowledgeMessagesV2(st, readThroughSeqV2(st));
-                    st.wakeConfig = defaultWakeConfigV2();
                     wakeConfigMissCount.delete(key);
-                    saveSocialV2State();
-                    log(`[reserved2] ${key} 未显式收尾，已自动标读并重置为默认潜水唤醒配置`);
                   }
+                } else {
+                  wakeConfigMissCount.delete(key);
+                  log(`[reserved2] ${key} 回合未确认处理消息（${ended.reason.kind}），保留未读`);
                 }
               }
               // 繁忙期间被暂存的唤醒原因：当前 turn 结束后补一次（定时器类与消息类语义不同，
@@ -12416,9 +12298,12 @@ async function main() {
                     if (!shouldBlockSilentReply(key)) {
                       log(`[reserved2] 私聊未调发送工具，自动兜底转发文本回复 (${key}) ${cleanedPrivate.length} 字`);
                       appendActivity(`${key} [reserved2] 私聊兜底回复：${cleanedPrivate.slice(0, 80)}${cleanedPrivate.length > 80 ? '…' : ''}`);
+                      const through = readThroughSeqV2(pst);
                       await sendToQQ(key, cleanedPrivate, { ai: true });
-                      pst.unread = [];
-                      saveSocialV2State();
+                      if (lastSendSucceeded(key)) {
+                        acknowledgeMessagesV2(pst, through);
+                        saveSocialV2State();
+                      }
                     }
                   } else {
                     log(`[reserved2] AI 内部输出（不自动转发）(${key}): ${plain.slice(0, 80)}`);
@@ -12442,7 +12327,6 @@ async function main() {
                   appendActivity(`${key} 🛡️ 防长思考熔断：思考过长已中止，自动脱身`);
                   if (currentMode === 'reserved2') {
                     const guardSt = getSocialV2State(key);
-                    acknowledgeMessagesV2(guardSt, readThroughSeqV2(guardSt));
                     guardSt.wakeConfig = defaultWakeConfigV2();
                     saveSocialV2State();
                     if (!sendToolSucceeded && !shouldBlockSilentReply(key) && !socialV2.paused) {

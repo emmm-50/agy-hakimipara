@@ -157,8 +157,8 @@ export function createMediaPipeline(ctx) {
     };
   })();
 
-  async function toModelMedia(buffer, mimeType, label = '图片') {
-    const out = await normalizeImageForModel(buffer, mimeType, { ...modelMediaLimits, label });
+  async function toModelMedia(buffer, mimeType, label = '图片', signal) {
+    const out = await normalizeImageForModel(buffer, mimeType, { ...modelMediaLimits, label, signal });
     if (!out.ok) {
       log(`[media] ${label} 不提供：${out.error}`);
       return out;
@@ -182,6 +182,8 @@ export function createMediaPipeline(ctx) {
   }
 
   async function fetchOneBotImage(media, opts = {}) {
+    const { signal } = opts;
+    signal?.throwIfAborted();
     const bot = getBot();
     const limitBytes = Math.min(25 * 1024 * 1024, Math.max(MAX_MEDIA_BYTES, Number(opts?.maxBytes) || MAX_MEDIA_BYTES));
     const emojiId = String(media.emojiId || emojiIdFromFileName(media.file) || '');
@@ -200,11 +202,12 @@ export function createMediaPipeline(ctx) {
     const tryUrls = async () => {
       for (const url of urls) {
         try {
-          const fetched = await safeFetchBuffer(url, limitBytes, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
+          const fetched = await safeFetchBuffer(url, limitBytes, { allowPorts: MEDIA_FETCH_ALLOW_PORTS, signal });
           const accepted = acceptImageBuffer(fetched.buffer, `${label} URL `);
           if (accepted) return { ...accepted, mimeType: accepted.mimeType || mimeFromUrl(url) };
           failures.push(`${url} 不是有效图片`);
         } catch (error) {
+          signal?.throwIfAborted();
           failures.push(`${url}: ${error?.message ?? error}`);
         }
       }
@@ -215,7 +218,7 @@ export function createMediaPipeline(ctx) {
       if (!(media.kind === 'image' || media.kind === 'sticker')) return null;
       if (!media.file || !isProbablySafeImageFileRef(media.file)) return null;
       try {
-        const info = await bot.getImage({ file: String(media.file) });
+        const info = await bot.getImage({ file: String(media.file) }, { signal });
         const obj = info && typeof info === 'object' ? info : {};
         const base64 = base64FromMaybe(obj.data) || base64FromMaybe(obj.base64) || base64FromMaybe(obj.file);
         if (base64) {
@@ -228,10 +231,11 @@ export function createMediaPipeline(ctx) {
         }
         if (obj.url) {
           try {
-            const fetched = await safeFetchBuffer(String(obj.url), limitBytes, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
+            const fetched = await safeFetchBuffer(String(obj.url), limitBytes, { allowPorts: MEDIA_FETCH_ALLOW_PORTS, signal });
             const accepted = acceptImageBuffer(fetched.buffer, 'get_image URL 图片');
             if (accepted) return { ...accepted, mimeType: accepted.mimeType || mimeFromUrl(obj.url) };
           } catch (error) {
+            signal?.throwIfAborted();
             failures.push(`get_image url: ${error?.message ?? error}`);
           }
         }
@@ -245,6 +249,7 @@ export function createMediaPipeline(ctx) {
           }
         }
       } catch (error) {
+        signal?.throwIfAborted();
         failures.push(`get_image: ${error?.message ?? error}`);
       }
       return null;
@@ -346,27 +351,30 @@ export function createMediaPipeline(ctx) {
     return { error: 'OneBot 网关未提供可读取的音视频下载链接或本地文件' };
   }
 
-  async function fetchFaceMedia(media) {
+  async function fetchFaceMedia(media, signal) {
+    signal?.throwIfAborted();
     const bot = getBot();
     const faceId = Number(media.faceId);
     const fallbackText = media.summary ? `[表情:${media.summary}]` : `[表情#${media.faceId}]`;
     if (!Number.isInteger(faceId)) return { text: fallbackText };
     try {
-      const face = await bot.fetchFaceEntity(faceId);
+      const face = await bot.fetchFaceEntity(faceId, { signal });
       if (face && typeof face === 'object') {
         const desc = face.q_des || (Array.isArray(face.emoji_name_alias) && face.emoji_name_alias[0]) || '';
         if (face.url) {
           try {
-            const fetched = await safeFetchBuffer(String(face.url), MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
+            const fetched = await safeFetchBuffer(String(face.url), MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS, signal });
             const accepted = acceptImageBuffer(fetched.buffer, '表情图片');
             if (accepted) return { ...accepted, mimeType: accepted.mimeType || mimeFromUrl(face.url), text: desc ? `[表情:${desc}]` : '' };
           } catch (error) {
+            signal?.throwIfAborted();
             log(`表情图片抓取失败: ${error?.message ?? error}`);
           }
         }
         return { text: desc ? `[表情:${desc}]` : fallbackText };
       }
     } catch (error) {
+      signal?.throwIfAborted();
       log(`fetchFaceEntity 失败: ${error?.message ?? error}`);
     }
     return { text: fallbackText };
@@ -426,11 +434,12 @@ export function createMediaPipeline(ctx) {
     return parts;
   }
 
-  async function fetchMediaData(mediaList) {
+  async function fetchMediaData(mediaList, { signal } = {}) {
     const out = [];
     let index = 0;
     let totalBytes = 0;
     for (const media of Array.isArray(mediaList) ? mediaList : []) {
+      if (signal?.aborted) break;
       index += 1;
       if (index > MAX_MEDIA_COUNT) {
         out.push({ index, kind: media?.kind === 'face' ? 'face' : (media?.kind === 'sticker' ? 'sticker' : 'image'), text: `（超过单条上限 ${MAX_MEDIA_COUNT}，已跳过）` });
@@ -438,59 +447,64 @@ export function createMediaPipeline(ctx) {
       }
       if (!media || typeof media !== 'object') continue;
       if (media.kind === 'video' || media.kind === 'audio') continue;
-      if (media.kind === 'face') {
-        const face = await fetchFaceMedia(media);
-        const prep = face.buffer ? await toModelMedia(face.buffer, face.mimeType, `表情#${media.faceId ?? index}`) : null;
-        if (prep?.ok) {
-          if (totalBytes + prep.buffer.length > MAX_MEDIA_BYTES) {
-            out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: '（图片总大小超限，已跳过）' });
-            continue;
+      try {
+        if (media.kind === 'face') {
+          const face = await fetchFaceMedia(media, signal);
+          const prep = face.buffer ? await toModelMedia(face.buffer, face.mimeType, `表情#${media.faceId ?? index}`, signal) : null;
+          if (prep?.ok) {
+            if (totalBytes + prep.buffer.length > MAX_MEDIA_BYTES) {
+              out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: '（图片总大小超限，已跳过）' });
+              continue;
+            }
+            totalBytes += prep.buffer.length;
+            out.push({
+              index,
+              kind: 'face',
+              faceId: media.faceId ? String(media.faceId) : undefined,
+              mimeType: prep.mimeType,
+              data: prep.buffer.toString('base64'),
+              text: [face.text || '', prep.note ? `（${prep.note}）` : ''].filter(Boolean).join(' '),
+            });
+          } else if (prep && !prep.ok) {
+            out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: `（获取失败：${prep.error}）` });
+          } else {
+            out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: face.text || `[表情#${media.faceId}]` });
           }
-          totalBytes += prep.buffer.length;
-          out.push({
+        } else {
+          const img = await fetchOneBotImage(media, { signal });
+          const kind = media.kind === 'sticker' ? 'sticker' : 'image';
+          const noun = kind === 'sticker' ? '表情' : '图片';
+          const base = {
             index,
-            kind: 'face',
-            faceId: media.faceId ? String(media.faceId) : undefined,
-            mimeType: prep.mimeType,
-            data: prep.buffer.toString('base64'),
-            text: [face.text || '', prep.note ? `（${prep.note}）` : ''].filter(Boolean).join(' '),
-          });
-        } else if (prep && !prep.ok) {
-          out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: `（获取失败：${prep.error}）` });
-        } else {
-          out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: face.text || `[表情#${media.faceId}]` });
-        }
-      } else {
-        const img = await fetchOneBotImage(media);
-        const kind = media.kind === 'sticker' ? 'sticker' : 'image';
-        const noun = kind === 'sticker' ? '表情' : '图片';
-        const base = {
-          index,
-          kind,
-          ...(media.file ? { file: String(media.file) } : {}),
-          ...(media.url ? { url: String(media.url) } : {}),
-          ...(media.emojiId ? { emojiId: String(media.emojiId) } : {}),
-          ...(media.summary ? { summary: String(media.summary) } : {}),
-          ...(media.subType ? { subType: String(media.subType) } : {}),
-        };
-        const prep = img?.buffer ? await toModelMedia(img.buffer, img.mimeType, `${noun}${index}`) : null;
-        if (prep?.ok) {
-          if (totalBytes + prep.buffer.length > MAX_MEDIA_BYTES) {
-            out.push({ ...base, text: `（${noun}总大小超限，已跳过）` });
-            continue;
+            kind,
+            ...(media.file ? { file: String(media.file) } : {}),
+            ...(media.url ? { url: String(media.url) } : {}),
+            ...(media.emojiId ? { emojiId: String(media.emojiId) } : {}),
+            ...(media.summary ? { summary: String(media.summary) } : {}),
+            ...(media.subType ? { subType: String(media.subType) } : {}),
+          };
+          const prep = img?.buffer ? await toModelMedia(img.buffer, img.mimeType, `${noun}${index}`, signal) : null;
+          if (prep?.ok) {
+            if (totalBytes + prep.buffer.length > MAX_MEDIA_BYTES) {
+              out.push({ ...base, text: `（${noun}总大小超限，已跳过）` });
+              continue;
+            }
+            totalBytes += prep.buffer.length;
+            out.push({
+              ...base,
+              mimeType: prep.mimeType,
+              data: prep.buffer.toString('base64'),
+              text: prep.note ? `（${prep.note}）` : '',
+            });
+          } else if (prep && !prep.ok) {
+            out.push({ ...base, text: `（${noun}获取失败：${prep.error}）` });
+          } else {
+            out.push({ ...base, text: `（${noun}获取失败）` });
           }
-          totalBytes += prep.buffer.length;
-          out.push({
-            ...base,
-            mimeType: prep.mimeType,
-            data: prep.buffer.toString('base64'),
-            text: prep.note ? `（${prep.note}）` : '',
-          });
-        } else if (prep && !prep.ok) {
-          out.push({ ...base, text: `（${noun}获取失败：${prep.error}）` });
-        } else {
-          out.push({ ...base, text: `（${noun}获取失败）` });
         }
+      } catch (error) {
+        if (!signal?.aborted) throw error;
+        break;
       }
     }
     return out;

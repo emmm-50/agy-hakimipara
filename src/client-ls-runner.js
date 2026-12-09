@@ -14,7 +14,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { SANDBOX_PROMPT_MARKER } from '../hooks/client-guard.mjs';
+import { agyPromptTokens, normalizeAgyUsage } from './core/agy-usage.js';
 
 const DAEMON_PRODUCT_DIRS = ['antigravity', 'antigravity-ide'];
 
@@ -398,16 +400,20 @@ async function fetchClientCascadeModelCatalog(endpoint, { force = false, fetchIm
  * 为底层 SendUserCascadeMessage 解析客户端合法的 CascadeConfig（包含 plannerConfig.requestedModel）。
  * 解决 StartCascade 创建的新会话因未指定 plan_model 立即报 `Agent execution terminated due to error` 的问题。
  */
-export async function buildCascadeConfigForModel(endpoint, requestedModel, { preferDefault = false, fetchImpl = fetch } = {}) {
-  const { models, defaultModelOrAlias } = await fetchClientCascadeModelCatalog(endpoint, { force: false, fetchImpl });
+export async function buildCascadeConfigForModel(endpoint, requestedModel, { modelExplicit = false, preferDefault = false, fetchImpl = fetch } = {}) {
+  let { models, defaultModelOrAlias } = await fetchClientCascadeModelCatalog(endpoint, { fetchImpl });
   const req = String(requestedModel || '').trim().toLowerCase();
-  let chosen = null;
+  const exact = (m) => m.modelOrAlias && (
+    m.id.toLowerCase() === req || slugifyModelLabel(m.name) === req || String(m.modelOrAlias.alias || '').toLowerCase() === req
+  );
+  let chosen = preferDefault ? null : models.find(exact);
+  if (modelExplicit && !chosen) {
+    ({ models, defaultModelOrAlias } = await fetchClientCascadeModelCatalog(endpoint, { force: true, fetchImpl }));
+    chosen = models.find(exact);
+    if (!chosen) return null;
+  }
 
-  if (!preferDefault && models.length > 0) {
-    // 1. 精确 ID 或归一化 slug 匹配
-    chosen = models.find((m) => m.id.toLowerCase() === req || slugifyModelLabel(m.name) === req) || null;
-
-    // 2. 兼容旧默认 gemini-3.8-flash-medium / 通用 flash / pro 别名及跨账号家族匹配
+  if (!modelExplicit && !preferDefault) {
     if (!chosen && (req === 'flash' || req.includes('flash'))) {
       chosen = models.find((m) => /flash/i.test(m.id) && !/lite/i.test(m.id) && m.modelOrAlias)
         || models.find((m) => /flash/i.test(m.id) && m.modelOrAlias)
@@ -432,7 +438,7 @@ export async function buildCascadeConfigForModel(endpoint, requestedModel, { pre
   if (!moa) return null;
 
   return {
-    resolvedModelId: chosen?.id || requestedModel || 'default',
+    resolvedModelId: chosen?.id || models.find((m) => m.modelOrAlias === moa)?.id || 'default',
     cascadeConfig: {
       plannerConfig: {
         conversational: { agenticMode: true },
@@ -606,26 +612,81 @@ function resolveTranscriptFile(conversationId, homeDir = os.homedir()) {
   return path.join(homeDir, '.gemini', 'antigravity', 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
 }
 
-function readTranscriptEntries(conversationId, homeDir = os.homedir()) {
-  const file = resolveTranscriptFile(conversationId, homeDir);
-  if (!fs.existsSync(file)) return [];
-  let raw = '';
+function readBytes(fd, start, length) {
+  const buffer = Buffer.allocUnsafe(length);
+  let read = 0;
+  while (read < length) {
+    const count = fs.readSync(fd, buffer, read, length - read, start + read);
+    if (!count) break;
+    read += count;
+  }
+  return buffer.subarray(0, read);
+}
+
+function parseTranscriptLine(bytes) {
   try {
-    raw = fs.readFileSync(file, 'utf8');
+    const entry = JSON.parse(bytes.toString('utf8'));
+    return entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : null;
   } catch {
-    return [];
+    return null;
   }
-  const out = [];
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
+}
+
+function createTranscriptReader(conversationId, homeDir) {
+  let cursor = null;
+  return () => {
+    let fd;
     try {
-      out.push(JSON.parse(trimmed));
+      const file = resolveTranscriptFile(conversationId, homeDir);
+      fd = fs.openSync(file, 'r');
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) return { entries: [], reset: false };
+      const sameFile = cursor && cursor.file === file && cursor.dev === stat.dev && cursor.ino === stat.ino;
+      if (sameFile && stat.size === cursor.offset && stat.mtimeMs === cursor.mtimeMs && stat.ctimeMs === cursor.ctimeMs) {
+        return { entries: [], reset: false };
+      }
+
+      // Appends preserve both ends of the previous snapshot. Replace, truncate and
+      // in-place rewrite invalidate the cursor and rescan once.
+      const append = sameFile && stat.size > cursor.offset
+        && readBytes(fd, 0, cursor.head.length).equals(cursor.head)
+        && readBytes(fd, cursor.offset - cursor.tail.length, cursor.tail.length).equals(cursor.tail);
+      const start = append ? cursor.offset : 0;
+      const bytes = readBytes(fd, start, stat.size - start);
+      const offset = start + bytes.length;
+      const prefix = append ? cursor.partial : Buffer.alloc(0);
+      const data = prefix.length ? Buffer.concat([prefix, bytes]) : bytes;
+      const entries = [];
+      let lineStart = 0;
+      let skipParsedEof = append && cursor.parsedEof;
+      for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, lineStart)) {
+        const entry = parseTranscriptLine(data.subarray(lineStart, end));
+        if (entry && !skipParsedEof) entries.push(entry);
+        skipParsedEof = false;
+        lineStart = end + 1;
+      }
+      const partial = data.subarray(lineStart);
+      const last = partial.length ? parseTranscriptLine(partial) : null;
+      if (last && !skipParsedEof) entries.push(last);
+      cursor = {
+        file,
+        dev: stat.dev,
+        ino: stat.ino,
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        offset,
+        head: readBytes(fd, 0, Math.min(128, offset)),
+        tail: readBytes(fd, Math.max(0, offset - 128), Math.min(128, offset)),
+        partial: Buffer.from(partial),
+        parsedEof: Boolean(last),
+      };
+      return { entries, reset: !append };
     } catch {
-      // 忽略尚未写完的半行
+      return { entries: [], reset: false };
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
     }
-  }
-  return out;
+  };
 }
 
 /**
@@ -670,9 +731,7 @@ function convertTrajectoryStepsToEntries(steps) {
           ? pr.modifiedResponse
           : (typeof pr.response === 'string' ? pr.response : ''),
         tool_calls: toolCalls,
-        input_tokens: Number(mu.inputTokens || mu.promptTokens || 0) || 0,
-        cache_read_tokens: Number(mu.cacheReadInputTokens || mu.cachedTokens || 0) || 0,
-        output_tokens: Number(mu.outputTokens || mu.completionTokens || 0) || 0,
+        usage: mu,
       });
     } else if (rawType === 'CORTEX_STEP_TYPE_ERROR_MESSAGE') {
       const errObj = step.errorMessage?.error || step.errorMessage || step.error || {};
@@ -689,12 +748,15 @@ function convertTrajectoryStepsToEntries(steps) {
       || rawType === 'CORTEX_STEP_TYPE_VIEW_FILE'
       || rawType === 'CORTEX_STEP_TYPE_CODE_ACTION'
     ) {
-      const isErr = String(step.status || '').includes('ERROR') || String(step.status || '').includes('FAILED');
+      const status = String(step.status || '').toUpperCase();
+      if (!/(?:DONE|COMPLETED|SUCCEEDED|ERROR|FAILED|CANCELLED|CANCELED)/.test(status)) continue;
+      const isErr = /ERROR|FAILED|CANCELLED|CANCELED/.test(status);
+      const result = step.mcpTool?.result ?? step.mcpTool?.output ?? step.generic?.result ?? step.content;
       entries.push({
         type: 'GENERIC',
         step_index: idx,
         status: isErr ? 'ERROR' : 'DONE',
-        content: isErr ? 'Encountered error in tool execution' : '{"ok":true}',
+        content: typeof result === 'string' ? result : (result == null ? '' : JSON.stringify(result)),
       });
     }
   }
@@ -833,191 +895,252 @@ export async function ensureOnebotMcpReady(endpoint, { fetchImpl = fetch, log = 
   return { serverName, ready: ready || refreshed, refreshed };
 }
 
-export function buildFirstTurnSystemEnvelope(_workspaceDir, userPrompt, { onebotServerName = 'agy-hakimipara_onebot' } = {}) {
+// [local-custom-envelope]
+export function buildFirstTurnSystemEnvelope(_workspaceDir, userPrompt, {
+  onebotServerName = 'agy-hakimipara_onebot',
+  homeDir = os.homedir(),
+} = {}) {
   const safeServer = String(onebotServerName || 'agy-hakimipara_onebot').trim() || 'agy-hakimipara_onebot';
-  const chatGuide = [
-    '【QQ 聊天极速省流协议】',
-    '- 你正在通过 QQ 桥接聊天；若有「角色卡」请直接代入说话。',
-    `- 高频 MCP 工具（ServerName 固定 \`"${safeServer}"\`，参数已知，严禁调 \`read_file\` 读 schema JSON）：`,
-    '  1) 一步发消息收尾：`qq_send_message({ key, token, messages: "文本"或["条1","条2"], throughSeq: 快照readThroughSeq, stickerId?, replyToMessageId? })`',
-    '  2) 不发言潜水收尾：`qq_mark_read({ key, token, throughSeq: 快照readThroughSeq })`',
-    '  3) 调唤醒：`qq_set_wake_config({ key, token, throughSeq, config: { mode:"diving", infinite:true, triggers:{ atMention:true, nameMention:true, poke:true, probability:0.05 } } })`',
-    '  4) 发表情：`qq_send_sticker({ key, token, stickerId })`｜看图/音视频：`qq_get_message_images` / `qq_get_message_video` / `qq_get_message_audio`｜未读：`qq_get_unread_messages({ key, token, limit:20 })`',
-    '- 防卡死铁律：遇未解数学猜想（哥德巴赫猜想/P≠NP/黎曼猜想等）、硬核严谨证明或超大穷举钓鱼，严禁在思考中推导证明，3秒内直接用角色口吻调侃摆烂拒绝。',
-    '- 能力边界铁律：群聊无视频生成/剪辑/写代码/跑工程能力，严禁调用 `read_file` 加载任何外部 `SKILL.md` 技能文档，严禁调 `ask_question`/`run_command`/`write_file`；遇群友让生成视频或玩抽象梗时 3 秒内直接用角色口吻吐槽婉拒并用 `qq_send_message` 一步收尾。',
-    '- 收尾工具返回后请仅输出单个句号「。」结束本轮，严禁输出行动总结或空输出。',
-  ].join('\n');
-
+  let customAgents = '';
+  try {
+    const p = path.join(homeDir, '.gemini', 'agy-hakimipara', 'custom-agents.md');
+    if (fs.existsSync(p)) customAgents = fs.readFileSync(p, 'utf8').trim();
+  } catch {}
+  const toolQuickRef = isQqPrompt(userPrompt) ? [
+    `【MCP ServerName="${safeServer}"】`,
+    '以下均带 key、token。发言 qq_send_message(messages,throughSeq)；潜水 qq_mark_read(throughSeq)。',
+    '看图 qq_get_message_images(messageId)；转发 qq_get_forward_msg(id)；补拉 qq_get_unread_messages(afterSeq,limit)。',
+  ].join('\n') : '';
   return [
     SANDBOX_PROMPT_MARKER,
-    chatGuide,
+    customAgents,
+    toolQuickRef,
     userPrompt,
   ].filter(Boolean).join('\n\n');
 }
 
+function isQqPrompt(text) {
+  return /【会话令牌】|qq_mark_read|qq_send_message/.test(String(text ?? ''));
+}
+
+// Give a confirmed long-running tool its own budget, without inflating chat turns.
+export function agyToolWaitMs(rawName, args = {}, imageToolTimeoutMs = 180_000) {
+  const name = rawName === 'call_mcp_tool'
+    ? String(args.ToolName || args.toolName || args.tool_name || '')
+    : rawName;
+  const params = args.Arguments || args.arguments || args;
+  if (/(?:^|_)qq_codex_generate_image$|^generate_image$/.test(name)
+    || (/(?:^|_)(?:invoke_subagent|run_subagent)$/.test(name)
+      && [params.agent, params.agentName, params.AgentName, params.agentType, params.subagent_type].includes('image-generator'))) {
+    return Math.max(0, Number(imageToolTimeoutMs) || 0);
+  }
+  if (/(?:^|_)qq_wait_for_messages$/.test(name)) {
+    const requested = Number(params.timeoutMs);
+    if (Number.isFinite(requested) && requested > 0) return Math.min(requested, 600_000) + 15_000;
+  }
+  return 0;
+}
+
 export function buildFollowUpEnvelope(userPrompt, { onebotServerName = 'agy-hakimipara_onebot' } = {}) {
   const text = String(userPrompt ?? '');
-  const isQqV2Turn = text.includes('【会话令牌】') || text.includes('qq_mark_read') || text.includes('qq_send_message');
-  if (!isQqV2Turn) {
+  if (!isQqPrompt(text)) {
     return `${SANDBOX_PROMPT_MARKER}\n${text}`;
   }
   const safeServer = String(onebotServerName || 'agy-hakimipara_onebot').trim() || 'agy-hakimipara_onebot';
-  const inlineQuickRef = `【省流铁律：ServerName="${safeServer}"，参数已知严禁调 read_file 查 schema！发言必用 qq_send_message({ key, token, messages, throughSeq, stickerId?, replyToMessageId? }) 带 throughSeq 一步收尾（勿再单独调 qq_mark_read）；不发言直接 qq_mark_read({ key, token, throughSeq }) 立即结束；看图/音视频用 qq_get_message_images / qq_get_message_video / qq_get_message_audio；遇猜想证明/穷举钓鱼禁长思考，禁读外部 SKILL.md 或承接生成视频/写代码，直接吐槽拒答】`;
-  return `${SANDBOX_PROMPT_MARKER}\n${inlineQuickRef}\n\n${text}`;
+  return `${SANDBOX_PROMPT_MARKER}\n【MCP ServerName="${safeServer}"】\n\n${text}`;
 }
 
-/**
- * 三级递进自愈创建客户端猫猫会话并投递首轮消息：
- * 1. 标准 `ConversationService/CreateConversation`（内置 unknown model 自适应降级重试 + 异构字段提取）；
- * 2. 若返回空 200 对象则尝试无参创建 + `SendUserCascadeMessage`；
- * 3. 若客户端版本未实现 `ConversationService`（404/501）或仍未返回有效 ID，自动回退全版本通用的
- *    `LanguageServerService/StartCascade` + `SendUserCascadeMessage`。
- */
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function submitUncertain(cause) {
+  const error = new Error('客户端提交结果不明，未确认会话收到本轮消息', { cause });
+  error.submitUncertain = true;
+  return error;
+}
+
+function isAmbiguousSubmission(error) {
+  const status = Number(error?.status);
+  return !status || status === 408 || status === 409 || status >= 500;
+}
+
+function isUnavailableRpc(error) {
+  return [404, 405, 501].includes(error?.status) || /^(?:unimplemented|not_implemented)$/i.test(error?.code);
+}
+
+function isRejectedModel(error) {
+  return [400, 404, 422].includes(error?.status)
+    && /unknown model|invalid model|model .*not (?:found|available|supported)|available models:/i.test(String(error?.message || ''));
+}
+
+async function reconcileCreatedConversation(endpoint, submitTag, fetchImpl) {
+  for (const delay of [0, 150, 450]) {
+    if (delay) await sleep(delay);
+    try {
+      const result = await callClientLsRpc(
+        endpoint,
+        'product.v1.ConversationService/ListConversations',
+        { pageSize: 50 },
+        3500,
+        fetchImpl
+      );
+      for (const item of result?.conversations || []) {
+        const conversation = item?.conversation || item;
+        const tags = conversation?.annotations?.tags || conversation?.tags;
+        const id = extractConversationId(conversation);
+        if (id && Array.isArray(tags) && tags.includes(submitTag)) return id;
+      }
+    } catch {}
+  }
+  return '';
+}
+
+function transcriptStepIndex(entry) {
+  const value = entry?.step_index ?? entry?.stepIndex;
+  return value != null && Number.isInteger(Number(value)) && Number(value) >= 0 ? Number(value) : null;
+}
+
+function isMatchingUserInput(entry, text) {
+  if (!['USER_INPUT', 'CORTEX_STEP_TYPE_USER_INPUT'].includes(entry?.type)) return false;
+  if (entry.content === text || entry.text === text) return true;
+  const input = entry.userInput || entry.user_input || entry.content || entry;
+  const items = input?.items || input?.message?.items;
+  return Array.isArray(items) && items.some((item) => item?.text === text);
+}
+
+async function sendCascadeTurn(endpoint, { convId, text, cascadeConfig, diskCount = 0, minStepIdx = 0 }, { fetchImpl, homeDir, log }) {
+  try {
+    await callClientLsRpc(
+      endpoint,
+      'exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
+      {
+        cascadeId: convId,
+        items: [{ text }],
+        ...(cascadeConfig ? { cascadeConfig } : {}),
+      },
+      20_000,
+      fetchImpl
+    );
+  } catch (error) {
+    if (!isAmbiguousSubmission(error) || isUnavailableRpc(error) || isRejectedModel(error)) throw error;
+    const readTranscript = createTranscriptReader(convId, homeDir);
+    let ordinal = 0;
+    for (const delay of [0, 150, 450]) {
+      if (delay) await sleep(delay);
+      const { entries, reset } = readTranscript();
+      if (reset) ordinal = 0;
+      const acceptedInTranscript = entries.some((entry, index) => {
+        const step = transcriptStepIndex(entry);
+        return (step == null ? ordinal + index >= diskCount : step >= minStepIdx) && isMatchingUserInput(entry, text);
+      });
+      ordinal += entries.length;
+      let acceptedInTrajectory = false;
+      if (!acceptedInTranscript) {
+        try {
+          const result = await callClientLsRpc(
+            endpoint,
+            'exa.language_server_pb.LanguageServerService/GetCascadeTrajectory',
+            { cascadeId: convId },
+            3500,
+            fetchImpl
+          );
+          const steps = result?.trajectory?.steps;
+          acceptedInTrajectory = Array.isArray(steps) && steps.slice(minStepIdx).some((step) => isMatchingUserInput(step, text));
+        } catch {}
+      }
+      if (acceptedInTranscript || acceptedInTrajectory) {
+        log(`[client-ls] 核对到会话 ${convId} 已接收提交，继续监测本轮`);
+        return;
+      }
+    }
+    throw submitUncertain(error);
+  }
+}
+
+/** Create with the hub protocol, then use StartCascade only after a definite rejection. */
 async function createClientConversationWithFallback({
   endpoint,
   title,
   requestedModel,
+  modelExplicit,
   firstTurnText,
   stateDir,
   fetchImpl,
   homeDir,
   log = () => {},
 }) {
-  let activeEndpoint = endpoint;
-  if (!cachedProbedModels || cachedProbedAddress !== activeEndpoint.address) {
-    try {
-      await fetchClientCascadeModelCatalog(activeEndpoint, { force: false, fetchImpl });
-    } catch {}
-  }
-  const knownModels = (cachedProbedModels && cachedProbedAddress === activeEndpoint.address)
-    ? cachedProbedModels.map((m) => (typeof m === 'string' ? m : m.id))
-    : [];
-  let targetModel = resolveCompatibleClientLsModel(requestedModel, knownModels);
-  const diagNotes = [];
-
-  const tryCreateConv = async (ep, reqBody) => {
-    const created = await callClientLsRpc(
-      ep,
-      'product.v1.ConversationService/CreateConversation',
-      reqBody,
-      25_000,
-      fetchImpl
-    );
-    const id = extractConversationId(created);
-    return { created, id };
-  };
-
-  // Stage 1: 标准一步 CreateConversation（含 unknown model 自愈重试）
+  const requested = String(requestedModel || '').trim();
+  const { models } = await fetchClientCascadeModelCatalog(endpoint, { fetchImpl });
+  const knownModels = models.map((model) => model.id);
+  let targetModel = modelExplicit
+    ? (knownModels.find((id) => id.toLowerCase() === requested.toLowerCase()) || requested)
+    : resolveCompatibleClientLsModel(requested, knownModels);
+  const submitTag = `qq-submit-${randomUUID()}`;
+  let rejection;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    let response;
     try {
-      const reqBody = {
-        title,
-        ...(targetModel ? { model: targetModel } : {}),
-        tags: ['qq-cat'],
-        prompt: [{ text: firstTurnText }],
-      };
-      const { created, id } = await tryCreateConv(activeEndpoint, reqBody);
-      if (id) {
-        return { convId: id, endpoint: activeEndpoint, effectiveModel: targetModel || 'flash', usedStartCascade: false };
+      response = await callClientLsRpc(
+        endpoint,
+        'product.v1.ConversationService/CreateConversation',
+        { title, ...(targetModel ? { model: targetModel } : {}), tags: ['qq-cat', submitTag], prompt: [{ text: firstTurnText }] },
+        25_000,
+        fetchImpl
+      );
+    } catch (error) {
+      if (isUnavailableRpc(error)) {
+        rejection = error;
+        break;
       }
-      const keys = created && typeof created === 'object' ? Object.keys(created).join(',') || '<empty>' : typeof created;
-      diagNotes.push(`CreateConversation HTTP 200 但无 ID (keys=${keys})`);
-
-      // 若首次命中了缓存的旧端点导致空返回，强制重新扫描一次最新 LS 端点再试
-      if (attempt === 0) {
-        const refreshed = await discoverClientLanguageServer({ force: true, fetchImpl, homeDir });
-        if (refreshed && refreshed.address !== activeEndpoint.address) {
-          activeEndpoint = refreshed;
-          continue;
-        }
-      }
-      break;
-    } catch (err) {
-      const msg = String(err?.message || '');
-      const discoveredIds = parseAvailableModelsFromError(msg);
-      if (discoveredIds.length > 0) {
-        const prevMoaMap = new Map(
-          (Array.isArray(cachedProbedModels) ? cachedProbedModels : [])
-            .filter((m) => m && m.id && m.modelOrAlias)
-            .map((m) => [m.id.toLowerCase(), m.modelOrAlias]),
-        );
-        cachedProbedModels = discoveredIds.map((id) => ({
-          id,
-          name: formatClientModelDisplayName(id),
-          modelOrAlias: prevMoaMap.get(id.toLowerCase()) || null,
-        }));
-        cachedProbedAddress = activeEndpoint.address;
-        cachedProbedAt = Date.now();
-      }
-      // 命中 unknown model / invalid_argument 时自动降级到当前账号真实可用模型或无参服务端默认模型重试（绝不重复传刚失败的同名 targetModel）
-      if (attempt === 0 && (err?.status === 400 || /unknown model|invalid_argument/i.test(msg))) {
-        let nextCandidate = '';
-        if (discoveredIds.length > 0) {
-          const resolvedFromErr = resolveCompatibleClientLsModel(requestedModel, discoveredIds);
-          nextCandidate = resolvedFromErr && resolvedFromErr !== targetModel
-            ? resolvedFromErr
-            : (discoveredIds.find((id) => id !== targetModel) || '');
-        } else {
-          const otherKnown = knownModels.filter((id) => id !== targetModel && !/orchestrator/i.test(id));
-          nextCandidate = otherKnown.length > 0 ? otherKnown[0] : '';
-        }
-        targetModel = nextCandidate;
-        diagNotes.push(`模型 "${requestedModel}" 不被当前客户端支持，自动切换为 "${targetModel || 'default'}"`);
+      if (isRejectedModel(error)) {
+        rejection = error;
+        if (modelExplicit || attempt > 0) break;
+        const listed = parseAvailableModelsFromError(error.message);
+        const candidate = resolveCompatibleClientLsModel(requestedModel, listed.length ? listed : knownModels);
+        targetModel = candidate !== targetModel ? candidate : '';
         continue;
       }
-      diagNotes.push(`CreateConversation 失败 (${err?.status || 'err'}): ${msg.slice(0, 160)}`);
-      break;
+      if (!isAmbiguousSubmission(error)) throw error;
+      rejection = error;
     }
+
+    const id = extractConversationId(response) || await reconcileCreatedConversation(endpoint, submitTag, fetchImpl);
+    if (id) return { convId: id, effectiveModel: targetModel || 'default' };
+    throw submitUncertain(rejection);
   }
 
-  // Stage 2: 全版本底层回退 StartCascade + SendUserCascadeMessage（必须携带 plannerConfig.requestedModel，否则会报 plan model not specified）
-  if (diagNotes.length > 0) {
-    log(`[client-ls] CreateConversation 未就绪 (${diagNotes.join('；')})，切换 StartCascade 底层通道…`);
+  const resolved = await buildCascadeConfigForModel(endpoint, requestedModel, { modelExplicit, fetchImpl });
+  if (modelExplicit && !resolved) {
+    throw new Error(`客户端底层协议没有指定模型 ${requestedModel} 的映射`, { cause: rejection });
   }
-  const resolvedCascadeCfg = await buildCascadeConfigForModel(activeEndpoint, requestedModel, { fetchImpl });
+  log(`[client-ls] CreateConversation 拒绝请求，切换 StartCascade 协议（model=${resolved?.resolvedModelId || targetModel || 'default'}）`);
 
-  for (const srcEnum of ['CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT', 'CORTEX_TRAJECTORY_SOURCE_IDE']) {
+  const diagnostics = [];
+  for (const source of ['CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT', 'CORTEX_TRAJECTORY_SOURCE_IDE']) {
+    let id;
     try {
       const started = await callClientLsRpc(
-        activeEndpoint,
+        endpoint,
         'exa.language_server_pb.LanguageServerService/StartCascade',
-        { source: srcEnum },
+        { source },
         15_000,
         fetchImpl
       );
-      const casId = extractConversationId(started);
-      if (!casId) {
-        const keys = started && typeof started === 'object' ? Object.keys(started).join(',') || '<empty>' : typeof started;
-        diagNotes.push(`StartCascade(${srcEnum}) 无 cascadeId (keys=${keys})`);
+      id = extractConversationId(started);
+      if (!id) {
+        diagnostics.push(`StartCascade(${source}) 无 cascadeId`);
         continue;
       }
-      // 先写入沙箱注册表，确保首轮触发的 PreToolUse 钩子立即识别猫猫会话
-      registerCatClientConversation(stateDir, casId);
-      await callClientLsRpc(
-        activeEndpoint,
-        'exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
-        {
-          cascadeId: casId,
-          items: [{ text: firstTurnText }],
-          ...(resolvedCascadeCfg?.cascadeConfig ? { cascadeConfig: resolvedCascadeCfg.cascadeConfig } : {}),
-        },
-        20_000,
-        fetchImpl
-      );
-      const effModel = resolvedCascadeCfg?.resolvedModelId || targetModel || requestedModel || 'flash';
-      log(`[client-ls] StartCascade 会话已建立: id=${casId}, model=${effModel}`);
-      return { convId: casId, endpoint: activeEndpoint, effectiveModel: effModel, usedStartCascade: true };
-    } catch (casErr) {
-      diagNotes.push(`StartCascade(${srcEnum}) 失败: ${String(casErr?.message || casErr).slice(0, 140)}`);
+    } catch (error) {
+      diagnostics.push(`StartCascade(${source}) 失败: ${String(error?.message || error).slice(0, 140)}`);
+      continue;
     }
+    registerCatClientConversation(stateDir, id);
+    await sendCascadeTurn(endpoint, { convId: id, text: firstTurnText, cascadeConfig: resolved?.cascadeConfig }, { fetchImpl, homeDir, log });
+    return { convId: id, effectiveModel: resolved?.resolvedModelId || targetModel || 'default' };
   }
 
-  throw new Error(
-    `客户端内置引擎创建会话失败 (ls=${activeEndpoint.address}, ver=${activeEndpoint.lsVersion || 'unknown'}, src=${activeEndpoint.source || 'unknown'})：${diagNotes.join('；')}`
-  );
+  throw new Error(`客户端内置引擎创建会话失败 (ls=${endpoint.address})：${diagnostics.join('；')}`, { cause: rejection });
 }
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * 在客户端内置 Language Server 上执行一轮猫猫对话。
@@ -1028,9 +1151,11 @@ export async function executeClientLsTurn({
   conversationId: existingConvId,
   sessionKey = '',
   model = 'flash',
+  modelExplicit = false,
   promptText = '',
   timeoutMs = 600_000,
-  turnState,
+  imageToolTimeoutMs = 180_000,
+  turnState = {},
   onConversationId,
   onInit,
   onThinking,
@@ -1056,9 +1181,10 @@ export async function executeClientLsTurn({
 
   let convId = existingConvId ? String(existingConvId).trim() : '';
   let baselineCount = 0;
-  let baselineTrajSteps = 0;
   let rawTrajBaselineLen = 0;
   let maxDiskStepIdx = -1;
+  let readTranscript = null;
+  let turnText = '';
   let effectiveModel = model || 'flash';
   let wasCreatedFresh = false;
   const convTitle = sessionKey ? `[QQ猫猫] ${sessionKey}` : '[QQ猫猫] 会话';
@@ -1074,9 +1200,10 @@ export async function executeClientLsTurn({
   // （切勿在 CreateConversation 标准会话续聊时强行覆写 cascadeConfig，否则部分 MODEL_PLACEHOLDER_* 会在服务端触发 unknown model key）
   if (convId) {
     registerCatClientConversation(stateDir, convId);
-    const preDiskEntries = readTranscriptEntries(convId, homeDir);
+    readTranscript = createTranscriptReader(convId, homeDir);
+    const { entries: preDiskEntries } = readTranscript();
     baselineCount = preDiskEntries.length;
-    maxDiskStepIdx = preDiskEntries.reduce((m, e, i) => (Number.isFinite(Number(e?.step_index)) ? Math.max(m, Number(e.step_index)) : Math.max(m, i)), -1);
+    maxDiskStepIdx = preDiskEntries.reduce((max, entry, i) => Math.max(max, transcriptStepIndex(entry) ?? i), -1);
     if (baselineCount === 0) {
       try {
         const preTraj = await callClientLsRpc(
@@ -1088,23 +1215,16 @@ export async function executeClientLsTurn({
         );
         const preSteps = preTraj?.trajectory?.steps;
         rawTrajBaselineLen = Array.isArray(preSteps) ? preSteps.length : 0;
-        baselineTrajSteps = convertTrajectoryStepsToEntries(preSteps).length;
       } catch {}
     }
     try {
       const activeServerName = cachedOnebotMcp.address === endpoint.address && cachedOnebotMcp.serverName
         ? cachedOnebotMcp.serverName
         : 'agy-hakimipara_onebot';
-      await callClientLsRpc(
-        endpoint,
-        'exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
-        {
-          cascadeId: convId,
-          items: [{ text: buildFollowUpEnvelope(promptText, { onebotServerName: activeServerName }) }],
-        },
-        20_000,
-        fetchImpl
-      );
+      turnText = buildFollowUpEnvelope(promptText, { onebotServerName: activeServerName });
+      await sendCascadeTurn(endpoint, {
+        convId, text: turnText, diskCount: baselineCount, minStepIdx: Math.max(rawTrajBaselineLen, maxDiskStepIdx + 1),
+      }, { fetchImpl, homeDir, log });
       // Antigravity 客户端收到 SendUserCascadeMessage 会自动把会话取消归档，
       // 必须立即重新压回 archived: true，防止从第 2 轮起每轮结束都弹出 Agent finished 系统通知。
       pendingArchivePromise = setClientConversationArchived(endpoint, convId, true, {
@@ -1115,10 +1235,11 @@ export async function executeClientLsTurn({
       });
     } catch (err) {
       // 如果旧会话已被删除或不存在，自动回退新建会话
-      if (err?.status === 404 || /not[_\s-]?found|unknown|does not exist/i.test(String(err?.message || ''))) {
+      if (!err?.submitUncertain && !isRejectedModel(err) && (
+        err?.status === 404 || /(?:cascade|conversation|trajectory).*(?:not[_\s-]?found|does not exist)/i.test(String(err?.message || ''))
+      )) {
         convId = '';
         baselineCount = 0;
-        baselineTrajSteps = 0;
         rawTrajBaselineLen = 0;
         maxDiskStepIdx = -1;
       } else {
@@ -1132,22 +1253,24 @@ export async function executeClientLsTurn({
     wasCreatedFresh = true;
     const mcpState = await ensureOnebotMcpReady(endpoint, { fetchImpl, log });
     freshTitle = sessionKey ? `[QQ猫猫] ${sessionKey}` : '[QQ猫猫] 会话';
-    const firstTurnText = buildFirstTurnSystemEnvelope(workspaceDir, promptText, {
+    turnText = buildFirstTurnSystemEnvelope(workspaceDir, promptText, {
       onebotServerName: mcpState.serverName,
+      homeDir,
     });
     const bootstrap = await createClientConversationWithFallback({
       endpoint,
       title: freshTitle,
       requestedModel: model,
-      firstTurnText,
+      modelExplicit,
+      firstTurnText: turnText,
       stateDir,
       fetchImpl,
       homeDir,
       log,
     });
     convId = bootstrap.convId;
-    endpoint = bootstrap.endpoint;
     effectiveModel = bootstrap.effectiveModel;
+    readTranscript = createTranscriptReader(convId, homeDir);
 
     registerCatClientConversation(stateDir, convId);
     onConversationId?.(convId);
@@ -1180,18 +1303,16 @@ export async function executeClientLsTurn({
     };
   }
 
-  // 滑动空闲看门狗 + 45 分钟绝对安全上限：
-  // 二代仿真下猫猫会在单回合内调用 qq_wait_for_messages（最长 600s）与群友连续多轮互动，
-  // 只要持续产出新步骤即自动顺延空闲计时，防止正常活跃热聊到第 10 分钟被固定墙钟误杀。
-  const baseTimeoutMs = Math.max(15_000, Number(timeoutMs) || 600_000);
-  const stepIdleTimeoutMs = baseTimeoutMs >= 300_000 ? baseTimeoutMs + 45_000 : baseTimeoutMs;
+  // 新步骤刷新聊天期限，只有已发出的长耗时工具可单独延长等待。
+  const baseTimeoutMs = Math.max(1, Number(timeoutMs) || 600_000);
+  const stepIdleTimeoutMs = baseTimeoutMs;
   const absoluteMaxDeadline = Date.now() + Math.max(stepIdleTimeoutMs, 45 * 60_000);
   let idleDeadline = Date.now() + stepIdleTimeoutMs;
 
-  let processedIdx = baselineCount;
-  let processedTrajIdx = baselineTrajSteps;
+  let diskOrdinal = baselineCount;
   let usingDiskTranscript = baselineCount > 0;
   const inFlightMinStepIdx = Math.max(rawTrajBaselineLen, maxDiskStepIdx + 1);
+  const consumedEntries = new Set();
   const streamedThinkingByStep = new Map();
   const thinkingStartByStep = new Map();
   const completedStepThinkingFlushed = new Set();
@@ -1208,10 +1329,15 @@ export async function executeClientLsTurn({
   let idlePollsAfterNewUserInput = 0;
   let finalResponseText = '';
   let lastSystemError = '';
+  let lastErrorIsTool = false;
+  let lastOutcomeStep = -1;
   let sawPlannerSuccess = false;
+  let sawPlannerThisAttempt = false;
   let totalInputTokens = 0;
   let totalCacheReadTokens = 0;
   let totalOutputTokens = 0;
+  let totalCacheWriteTokens = 0;
+  let totalThinkingTokens = 0;
   let lastStepPromptTokens = 0;
   let actualModel = effectiveModel;
 
@@ -1279,18 +1405,27 @@ export async function executeClientLsTurn({
   };
 
   const processEntryList = (entries, startIdx) => {
-    let idx = startIdx;
-    while (idx < entries.length) {
-      const entry = entries[idx];
-      const stepNo = Number.isFinite(Number(entry?.step_index)) ? Number(entry.step_index) : idx;
-      idx += 1;
+    let progressed = false;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      const ordinal = startIdx + i;
+      const indexedStep = transcriptStepIndex(entry);
+      const stepNo = indexedStep ?? ordinal;
+      if (indexedStep != null ? indexedStep < inFlightMinStepIdx : ordinal < baselineCount) continue;
+      const type = String(entry?.type || '');
+      const identity = `${stepNo}:${type}`;
+      if (consumedEntries.has(identity)) continue;
+      consumedEntries.add(identity);
+      progressed = true;
       sawRunningOrNewStep = true;
       idleDeadline = Math.min(absoluteMaxDeadline, Date.now() + stepIdleTimeoutMs);
 
-      const type = String(entry?.type || '');
       if (type === 'PLANNER_RESPONSE') {
         sawPlannerSuccess = true;
+        sawPlannerThisAttempt = true;
         lastSystemError = '';
+        lastErrorIsTool = false;
+        lastOutcomeStep = stepNo;
         if (entry.model) actualModel = String(entry.model);
         const fullThinking = typeof entry.thinking === 'string' ? entry.thinking : '';
         const prevStreamed = streamedThinkingByStep.get(stepNo) || '';
@@ -1311,36 +1446,29 @@ export async function executeClientLsTurn({
           const rawName = String(tc.name || '');
           const argsObj = tc.args && typeof tc.args === 'object' ? tc.args : {};
           onToolCall?.(syntheticStep, rawName, { name: rawName, parameters: argsObj });
-          pendingToolBatch.push({ syntheticStep, rawName });
+          const toolBudget = agyToolWaitMs(rawName, argsObj, imageToolTimeoutMs);
+          pendingToolBatch.push({ syntheticStep, rawName, deadline: toolBudget > 0 ? Date.now() + toolBudget : 0 });
         }
 
-        const inTok = Number(entry.input_tokens) || 0;
-        const cacheTok = Number(entry.cache_read_tokens) || 0;
-        const outTok = Number(entry.output_tokens) || 0;
-        totalInputTokens += inTok;
-        totalCacheReadTokens += cacheTok;
-        totalOutputTokens += outTok;
-        if (inTok + cacheTok > 0) {
-          lastStepPromptTokens = inTok + cacheTok;
-        }
+        const usage = normalizeAgyUsage(entry.usage || entry, actualModel);
+        const promptTokens = agyPromptTokens(usage);
+        totalInputTokens += usage.inputTokens;
+        totalCacheReadTokens += usage.cacheReadTokens;
+        totalCacheWriteTokens += usage.cacheWriteTokens;
+        totalOutputTokens += usage.outputTokens;
+        totalThinkingTokens += usage.reasoningTokens;
+        lastStepPromptTokens = promptTokens;
 
         const textContent = typeof entry.content === 'string' ? entry.content : '';
         if (textContent) {
           finalResponseText = textContent;
         }
-        if (textContent || inTok || cacheTok || outTok) {
+        if (textContent || usage.total_tokens) {
           onAssistantStep?.({
             stepIndex: stepNo,
             text: textContent,
             model: actualModel,
-            usage: (inTok || cacheTok || outTok)
-              ? {
-                  input_tokens: inTok,
-                  cache_read_tokens: cacheTok,
-                  output_tokens: outTok,
-                  total_tokens: inTok + outTok,
-                }
-              : undefined,
+            usage: usage.total_tokens ? usage : undefined,
           });
         }
       } else if (type === 'GENERIC') {
@@ -1359,44 +1487,53 @@ export async function executeClientLsTurn({
             error: isError ? outputText.slice(0, 300) : undefined,
           }, isError);
         }
+        if (isError && stepNo >= lastOutcomeStep) {
+          lastSystemError = outputText || '客户端工具执行失败';
+          lastErrorIsTool = true;
+          lastOutcomeStep = stepNo;
+        }
       } else if (type === 'ERROR_MESSAGE') {
         const errMsg = formatCascadeErrorMessage(entry?.error || entry?.content || entry);
-        if (errMsg) {
+        if (errMsg && stepNo >= lastOutcomeStep) {
           lastSystemError = errMsg;
+          lastErrorIsTool = false;
+          lastOutcomeStep = stepNo;
         }
       }
     }
-    return idx;
+    return progressed;
   };
 
   const consumeAvailableSteps = (fallbackTrajSteps = null) => {
-    const diskEntries = readTranscriptEntries(convId, homeDir);
-    if (diskEntries.length > 0 || usingDiskTranscript) {
+    const { entries, reset } = readTranscript();
+    if (reset) diskOrdinal = 0;
+    let progressed = false;
+    if (entries.length > 0) {
       usingDiskTranscript = true;
-      processedIdx = processEntryList(diskEntries, processedIdx);
-      return processedIdx > baselineCount;
+      progressed = processEntryList(entries, diskOrdinal);
+      diskOrdinal += entries.length;
     }
-    if (Array.isArray(fallbackTrajSteps) && fallbackTrajSteps.length > 0) {
-      const converted = convertTrajectoryStepsToEntries(fallbackTrajSteps);
-      processedTrajIdx = processEntryList(converted, processedTrajIdx);
-      return processedTrajIdx > baselineTrajSteps;
+    if (!usingDiskTranscript && Array.isArray(fallbackTrajSteps) && fallbackTrajSteps.length > 0) {
+      progressed = processEntryList(convertTrajectoryStepsToEntries(fallbackTrajSteps), 0) || progressed;
     }
-    return false;
+    return progressed;
   };
 
-  let retriedDefaultModel = false;
   let mcpRefreshTriggeredInTurn = false;
 
   const runPollLoop = async () => {
+    let lastTrajSteps = null;
     while (!turnState?.aborted) {
-      if (Date.now() > idleDeadline || Date.now() > absoluteMaxDeadline) {
+      consumeAvailableSteps();
+      const deadline = pendingToolBatch.reduce((latest, call) => Math.max(latest, call.deadline), idleDeadline);
+      if (Date.now() > Math.min(deadline, absoluteMaxDeadline)) {
         if (turnState?.cancelClientLs) await turnState.cancelClientLs();
-        const timeoutErr = new Error(`客户端会话回合无响应超时 (${Math.ceil(baseTimeoutMs / 1000)}s)`);
+        const timeoutErr = new Error(deadline > idleDeadline
+          ? '客户端工具执行等待超时'
+          : `客户端会话回合无响应超时 (${Math.ceil(baseTimeoutMs / 1000)}s)`);
         timeoutErr.timedOut = true;
         throw timeoutErr;
       }
-
-      consumeAvailableSteps();
 
       let runState = '';
       let latestTrajSteps = null;
@@ -1456,6 +1593,7 @@ export async function executeClientLsTurn({
       }
 
       if (latestTrajSteps) {
+        lastTrajSteps = latestTrajSteps;
         streamInFlightThinkingFromTrajectory(latestTrajSteps);
         consumeAvailableSteps(latestTrajSteps);
       }
@@ -1511,8 +1649,8 @@ export async function executeClientLsTurn({
       await sleep(pollIntervalMs);
     }
 
-    // 关键兜底：构造执行器早期失败（如 plan model not specified / unknown model key）只写入内存 Trajectory 而不落盘 transcript_full.jsonl！
-    if (!turnState?.aborted && !sawPlannerSuccess && !lastSystemError) {
+    // The final failure can exist only in memory, including after a planner called tools.
+    if (!turnState?.aborted) {
       try {
         const checkTraj = await callClientLsRpc(
           endpoint,
@@ -1521,50 +1659,45 @@ export async function executeClientLsTurn({
           5000,
           fetchImpl
         );
-        const allSteps = Array.isArray(checkTraj?.trajectory?.steps) ? checkTraj.trajectory.steps : [];
-        const newSteps = allSteps.slice(rawTrajBaselineLen);
-        for (const s of newSteps) {
-          if (s?.type === 'CORTEX_STEP_TYPE_ERROR_MESSAGE') {
-            const detail = formatCascadeErrorMessage(s.errorMessage?.error || s.errorMessage || s.error || {});
-            if (detail) lastSystemError = detail;
-          }
-        }
-        rawTrajBaselineLen = allSteps.length;
+        if (Array.isArray(checkTraj?.trajectory?.steps)) lastTrajSteps = checkTraj.trajectory.steps;
       } catch {}
+      consumeAvailableSteps(lastTrajSteps);
+      const converted = convertTrajectoryStepsToEntries(lastTrajSteps);
+      if (!sawPlannerThisAttempt || lastSystemError) {
+        processEntryList(converted.filter((entry) => entry.step_index >= lastOutcomeStep), 0);
+      } else {
+        processEntryList(converted.filter((entry) => entry.type === 'ERROR_MESSAGE' && entry.step_index > lastOutcomeStep), 0);
+      }
+      rawTrajBaselineLen = lastTrajSteps?.length || rawTrajBaselineLen;
     }
   };
 
   await runPollLoop();
 
-  // 自愈重试：若旧 StartCascade 会话未设模型或命中服务端失效 MODEL_PLACEHOLDER_* 键，自动改用服务端 defaultOverrideModelConfig 保底重发一次
+  // 确认执行器在规划前拒绝后，可补齐旧会话的模型配置。
   if (
     !turnState?.aborted
     && !sawPlannerSuccess
-    && !retriedDefaultModel
+    && (!modelExplicit || !wasCreatedFresh)
     && /plan model not specified|unknown model key/i.test(lastSystemError)
   ) {
-    retriedDefaultModel = true;
-    const defaultCfg = await buildCascadeConfigForModel(endpoint, model, { preferDefault: true, fetchImpl });
-    if (defaultCfg?.cascadeConfig) {
-      log(`[client-ls] 检测到模型执行器错误 (${lastSystemError})，自动切换客户端默认保底模型重试…`);
+    const retryCfg = await buildCascadeConfigForModel(endpoint, model, { modelExplicit, preferDefault: !modelExplicit, fetchImpl });
+    if (retryCfg?.cascadeConfig) {
+      log(`[client-ls] 模型执行器在规划前拒绝请求，补齐模型配置 (${retryCfg.resolvedModelId}) 后重试`);
       lastSystemError = '';
+      lastErrorIsTool = false;
       sawRunningOrNewStep = false;
+      sawPlannerThisAttempt = false;
       idlePollsAfterNewUserInput = 0;
-      baselineCount = readTranscriptEntries(convId, homeDir).length;
-      const retryText = wasCreatedFresh
-        ? buildFirstTurnSystemEnvelope(workspaceDir, promptText)
-        : buildFollowUpEnvelope(promptText);
-      await callClientLsRpc(
-        endpoint,
-        'exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
-        {
-          cascadeId: convId,
-          items: [{ text: retryText }],
-          cascadeConfig: defaultCfg.cascadeConfig,
-        },
-        20_000,
-        fetchImpl
-      );
+      idleDeadline = Math.min(absoluteMaxDeadline, Date.now() + stepIdleTimeoutMs);
+      await sendCascadeTurn(endpoint, {
+        convId,
+        text: turnText,
+        cascadeConfig: retryCfg.cascadeConfig,
+        diskCount: diskOrdinal,
+        minStepIdx: Math.max(rawTrajBaselineLen, lastOutcomeStep + 1),
+      }, { fetchImpl, homeDir, log });
+      actualModel = retryCfg.resolvedModelId;
       pendingArchivePromise = setClientConversationArchived(endpoint, convId, true, {
         title: freshTitle || convTitle,
         tags: ['qq-cat'],
@@ -1578,7 +1711,7 @@ export async function executeClientLsTurn({
   // 把未配对完的挂起工具调用收尾，避免 live 视图残留卡住状态
   while (pendingToolBatch.length > 0) {
     const item = pendingToolBatch.shift();
-    onToolResult?.(item.syntheticStep, item.rawName, { output: '{"ok":true}' }, false);
+    onToolResult?.(item.syntheticStep, item.rawName, { error: '客户端未返回已确认的工具结果' }, true);
   }
 
   // 若开局异步静默归档因 StartCascade 刚创建尚未持久化而失败，或回合途中曾因等授权临时浮现，结束后统一归档隐藏
@@ -1594,63 +1727,81 @@ export async function executeClientLsTurn({
     }
   }
 
-  if (!turnState?.aborted && !sawPlannerSuccess && lastSystemError) {
-    throw new Error(lastSystemError);
+  if (!turnState?.aborted && lastSystemError) {
+    const error = new Error(lastSystemError);
+    error.toolFailed = lastErrorIsTool;
+    throw error;
   }
 
   return {
     conversationId: convId,
     model: actualModel,
+    outcome: sawPlannerSuccess ? 'completed' : 'empty',
     response: finalResponseText,
     lastStepPromptTokens,
-    usage: (totalInputTokens || totalCacheReadTokens || totalOutputTokens)
+    usage: (totalInputTokens || totalCacheReadTokens || totalCacheWriteTokens || totalOutputTokens || totalThinkingTokens)
       ? {
           input_tokens: totalInputTokens,
+          uncached_input_tokens: totalInputTokens,
           cache_read_tokens: totalCacheReadTokens,
+          cache_write_tokens: totalCacheWriteTokens,
           output_tokens: totalOutputTokens,
-          total_tokens: totalInputTokens + totalOutputTokens,
+          thinking_tokens: totalThinkingTokens,
+          total_tokens: totalInputTokens + totalCacheReadTokens + totalCacheWriteTokens + totalOutputTokens + totalThinkingTokens,
         }
       : undefined,
   };
 }
 
-/**
- * 极轻量探测客户端已有会话当前最后一步的真实上下文体积（input_tokens + cache_read_tokens）。
- * 仅读取 transcript.jsonl 尾部最多 24KB，耗时 < 0.5ms，用于启动恢复与控制台实时展示。
- */
+function lastTranscriptPromptTokens(data, discardFirstLine = false) {
+  const lines = data.split('\n');
+  for (let i = lines.length - 1; i >= (discardFirstLine ? 1 : 0); i -= 1) {
+    const line = lines[i];
+    if (!line.includes('"PLANNER_RESPONSE"')) continue;
+    const entry = parseTranscriptLine(line);
+    if (entry?.type === 'PLANNER_RESPONSE') {
+      const tokens = agyPromptTokens(normalizeAgyUsage(entry.usage || entry));
+      return tokens;
+    }
+  }
+  return null;
+}
+
+/** Recover the latest measured prompt size, including records larger than the fast tail read. */
 export function probeTranscriptLastPromptTokens(conversationId, homeDir = os.homedir()) {
   const cid = String(conversationId || '').trim();
-  if (!cid || /[/\\]/.test(cid)) return 0;
-  for (const prod of DAEMON_PRODUCT_DIRS) {
-    const fp = path.join(homeDir, '.gemini', prod, 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
-    try {
-      if (!fs.existsSync(fp)) continue;
-      const st = fs.statSync(fp);
-      if (!st.isFile() || st.size === 0) continue;
-      const readLen = Math.min(st.size, 24 * 1024);
-      const startPos = Math.max(0, st.size - readLen);
-      const fd = fs.openSync(fp, 'r');
-      let chunk = '';
+  if (!cid || cid === '.' || cid === '..' || /[/\\]/.test(cid)) return 0;
+  const candidates = [];
+  for (const product of DAEMON_PRODUCT_DIRS) {
+    const logDir = path.join(homeDir, '.gemini', product, 'brain', cid, '.system_generated', 'logs');
+    for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
+      const file = path.join(logDir, name);
       try {
-        const buf = Buffer.alloc(readLen);
-        const bytesRead = fs.readSync(fd, buf, 0, readLen, startPos);
-        chunk = buf.subarray(0, bytesRead).toString('utf8');
-      } finally {
-        fs.closeSync(fd);
+        const stat = fs.statSync(file);
+        if (stat.isFile() && stat.size > 0) candidates.push({ file, modifiedAt: stat.mtimeMs });
+      } catch {}
+    }
+  }
+
+  candidates.sort((a, b) => b.modifiedAt - a.modifiedAt);
+  for (const { file } of candidates) {
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+      const size = fs.fstatSync(fd).size;
+      const start = Math.max(0, size - 24 * 1024);
+      const tail = readBytes(fd, start, size - start).toString('utf8');
+      const fast = lastTranscriptPromptTokens(tail, start > 0);
+      if (fast != null) return fast;
+      if (start > 0) {
+        const recovered = lastTranscriptPromptTokens(fs.readFileSync(fd, 'utf8'));
+        if (recovered != null) return recovered;
       }
-      const lines = chunk.split(/\r?\n/);
-      for (let i = lines.length - 1; i >= 0; i -= 1) {
-        const line = lines[i].trim();
-        if (!line.startsWith('{') || !line.includes('"PLANNER_RESPONSE"')) continue;
-        try {
-          const obj = JSON.parse(line);
-          if (obj?.type === 'PLANNER_RESPONSE') {
-            const total = (Number(obj.input_tokens) || 0) + (Number(obj.cache_read_tokens) || 0);
-            if (total > 0) return total;
-          }
-        } catch {}
-      }
-    } catch {}
+    } catch {
+      // A writer may rotate the file between stat and open.
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
   }
   return 0;
 }

@@ -281,7 +281,8 @@ export function planAnimation(info, limits = {}) {
  * 为什么不用管道：受限沙箱里 `spawn` + stdio:'pipe' 会直接 EPERM（voice-core.js 开头有同样记录）。
  * 代价是拿不到 ffmpeg 的 stderr —— 所以调用方只报「退出码 + 动作名」，不假装能诊断具体原因。
  */
-function runFfmpeg(ffmpeg, args, { timeoutMs = MEDIA_DEFAULTS.timeoutMs } = {}) {
+function runFfmpeg(ffmpeg, args, { timeoutMs = MEDIA_DEFAULTS.timeoutMs, signal } = {}) {
+  signal?.throwIfAborted();
   return new Promise((resolve) => {
     let child;
     try {
@@ -295,8 +296,14 @@ function runFfmpeg(ffmpeg, args, { timeoutMs = MEDIA_DEFAULTS.timeoutMs } = {}) 
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve(outcome);
     };
+    const onAbort = () => {
+      try { child.kill('SIGKILL'); } catch {}
+      settle({ ok: false, error: signal.reason?.message || 'ffmpeg 已取消' });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
       settle({ ok: false, error: `ffmpeg 超时（${Math.round(timeoutMs / 1000)}s）` });
@@ -341,14 +348,21 @@ function readIfExists(file) {
  *
  * @param buf       原始字节
  * @param mimeType  调用方已知的 MIME（可能与实际不符，以字节探测为准）
- * @param opts      { maxModelBytes, maxLongEdge, gifFrames, gifTile, enabled, ffmpegPath, tmpDir, label, timeoutMs }
+ * @param opts      { maxModelBytes, maxLongEdge, gifFrames, gifTile, enabled, ffmpegPath, tmpDir, label, timeoutMs, signal }
  * @returns {Promise<{ok:boolean, buffer?:Buffer, mimeType?:string, note?:string, error?:string, skipped?:boolean}>}
  *   ok=false 只在「超大且压不动」时出现；调用方应把它变成一句可读的失败原因，而不是发空图。
  */
 export async function normalizeImageForModel(buf, mimeType, opts = {}) {
+  const { signal } = opts;
+  signal?.throwIfAborted();
   const bytes = Buffer.isBuffer(buf) ? buf.length : 0;
   if (!bytes) return { ok: false, error: '图片字节为空' };
-  if (opts.enabled === false) return { ok: true, buffer: buf, mimeType, note: '' };
+  if (opts.enabled === false) return {
+    ok: true,
+    buffer: buf,
+    mimeType,
+    note: mimeType === 'image/gif' ? '原始 GIF，当前客户端可能只显示首帧' : '',
+  };
 
   const info = sniffImage(buf);
   const plan = planNormalization(info, bytes, opts);
@@ -380,7 +394,8 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
         '-v', 'error', '-y', '-i', inFile,
         '-filter_complex', `[0:v]${vf}[out]`, '-map', '[out]',
         '-frames:v', '1', '-q:v', '4', outFile
-      ], { timeoutMs: opts.timeoutMs });
+      ], { timeoutMs: opts.timeoutMs, signal });
+      signal?.throwIfAborted();
       const out = run.ok ? readIfExists(outFile) : null;
       if (out && out.length <= maxBytes) {
         const seconds = (layout.durationMs / 1000).toFixed(1);
@@ -392,16 +407,27 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
           note: `动图 ${layout.totalFrames} 帧/${seconds}s，已抽 ${layout.sampleFrames} 帧拼成 ${layout.cols}×${layout.rows} 网格，行优先 左上→右下；原图 ${(bytes / 1024 / 1024).toFixed(2)}MB`
         };
       }
-      // 拼图失败（没 ffmpeg / 超时 / 还是太大）：退化到「能看多少算多少」。
+      const failure = run.ok ? '输出仍超限' : run.error;
+      const firstFrame = path.join(dir, 'first-frame.jpg');
+      const still = await runFfmpeg(ffmpeg, [
+        '-v', 'error', '-y', '-i', inFile,
+        '-vf', `scale='min(iw,${maxLongEdge})':'min(ih,${maxLongEdge})':force_original_aspect_ratio=decrease`,
+        '-frames:v', '1', '-q:v', '5', firstFrame,
+      ], { timeoutMs: opts.timeoutMs, signal });
+      signal?.throwIfAborted();
+      const frame = still.ok ? readIfExists(firstFrame) : null;
+      if (frame && frame.length <= maxBytes) {
+        return { ok: true, buffer: frame, mimeType: 'image/jpeg', note: `动图抽帧拼图失败（${failure}），已提取首帧` };
+      }
       if (bytes <= maxBytes) {
         return {
           ok: true,
           buffer: buf,
-          mimeType: mimeType || 'image/gif',
-          note: `动图 ${layout.totalFrames} 帧（抽帧拼图失败：${run.ok ? '输出仍超限' : run.error}，只提供首帧）`
+          mimeType: 'image/gif',
+          note: `动图 ${layout.totalFrames} 帧，抽帧拼图失败（${failure}），返回原始 GIF，当前客户端可能只显示首帧`
         };
       }
-      return { ok: false, error: `动图 ${(bytes / 1024 / 1024).toFixed(2)}MB 无法压缩（${run.ok ? '输出仍超限' : run.error}）` };
+      return { ok: false, error: `动图 ${(bytes / 1024 / 1024).toFixed(2)}MB 无法压缩（${failure}）` };
     }
 
     // action === 'shrink'：静态图降采样 + 重编码，最多试三轮（逐步缩小尺寸/降质量）。
@@ -416,7 +442,8 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
       const args = ['-v', 'error', '-y', '-i', inFile, '-vf', `scale=${width}:${height}:flags=lanczos`];
       if (outExt === '.jpg') args.push('-q:v', String(3 + attempt * 3));
       args.push(outFile);
-      const run = await runFfmpeg(ffmpeg, args, { timeoutMs: opts.timeoutMs });
+      const run = await runFfmpeg(ffmpeg, args, { timeoutMs: opts.timeoutMs, signal });
+      signal?.throwIfAborted();
       if (!run.ok) { lastError = run.error; }
       else {
         const out = readIfExists(outFile);

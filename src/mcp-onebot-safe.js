@@ -241,11 +241,14 @@ function errorText(value, fallback) {
 
 async function agentApi(path, init = {}) {
   const timeoutMs = init.timeoutMs || 15000;
-  const { timeoutMs: _omit, ...rest } = init;
+  const { timeoutMs: _omit, signal: callerSignal, ...rest } = init;
   const headers = agentHeaders(rest.headers);
-  const res = await fetch(`${agentApiBase()}${path}`, { ...rest, headers, signal: AbortSignal.timeout(timeoutMs) });
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+  const res = await fetch(`${agentApiBase()}${path}`, { ...rest, headers, signal });
   let body = null;
   try { body = await res.json(); } catch { body = null; }
+  signal.throwIfAborted();
   if (!res.ok) {
     throw new Error(errorText(body?.error, `桥接 API HTTP ${res.status}`));
   }
@@ -437,6 +440,7 @@ const TOOL_CONFIG_FLAGS = {
   qq_get_self_image: 'getSelfImage',
   qq_send_self_image: 'sendSelfImage',
   qq_send_generated_image: 'sendGeneratedImage',
+  qq_codex_generate_image: 'codexGenerateImage',
   qq_send_web_image: 'sendWebImage',
   qq_sticker_note: 'stickerNote',
   qq_set_sticker_remark: 'setStickerRemark',
@@ -896,7 +900,7 @@ server.tool(
 
 server.tool(
   'qq_mark_read',
-  '将指定会话已查看的未读消息标记为已读。throughSeq 使用最近读取结果的 readThroughSeq，避免清除读取后才到达的新消息；省略 throughSeq 会按旧行为清空当前全部未读，因此推荐始终带上水位。注意：每次设置潜水/下一次唤醒前，桥接要求先用 qq_wait_for_messages(timeoutMs=300000) 完成一次沉睡前观察：5 分钟内没人说话可 mark_read 收尾沉睡；期间有人发新消息则先查看 newMessages，判断不需要你参与也可直接 mark_read 收尾；若你参与了回复，则下次想睡需重新等待观察窗口。',
+  '将会话中已查看的连续未读消息确认到 throughSeq。请传最近读取结果的 readThroughSeq；省略时按兼容行为清空当前未读。只有桥接启用了预睡观察（preSleepWaitEnabled）且提示还不能收尾时，才需要先按提示用 qq_wait_for_messages 的 messages 用途观察。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -1181,12 +1185,12 @@ if (cfg.socialV2?.tools?.recallMessage !== false) {
 
 server.tool(
   'qq_wait_for_messages',
-  '等待分两种用途。首答前已读消息、只想确认有没有补充：用 purpose="reply"，按最后来信时间补足 quietMs 静默，已安静足够就立即返回；读取/思考时新到的消息也会返回，新消息重算静默。timeoutMs 是最长预算，不要求等满；预算到但 quiet=false 不代表对方已说完。此用途绝不代替沉睡前观察。等对方继续说、等回复或睡前观察：用默认 purpose="messages"；先等新消息，收到后才按 quietMs 等静默，没有新消息会等到 timeoutMs，单传 quietMs 不会缩短总等待。静默下限由后台配置，默认 10000ms。**返回里的 canSleepNow / countsAsObservation / hint 直接告诉你现在能不能收尾、该用多大的 timeoutMs——照它做，不要反复试**：canSleepNow=true 就可以直接 mark_read / set_wake_config；false 时按 hint 给的 timeoutMs 一次等满（更短的等待不算沉睡前观察，满足不了闸门）。直接看 newMessages、unreadCount 和 readThroughSeq，返回消息无需重复查询；仍有未展示未读才补读。决定潜水/收尾时才用默认用途加 timeoutMs=300000 完成沉睡前观察，不能把 5 分钟观察放在首答之前；短等待不能代替。全程无人说话返回 preSleepWaitSatisfied=true；观察期间来了新消息返回 preSleepWaitObserved=true，读后不需参与可收尾，参与回复则下次收尾重新观察。',
+  '明确需要等后续消息时用默认 purpose="messages"。若对方明显还没说完，可选 purpose="reply" 等短暂静默，已安静足够会立即返回，quiet=false 表示预算耗尽时仍未达到静默。收到的 newMessages 可直接读取，还有未展示未读时再从 readThroughSeq 续读。启用了预睡观察（preSleepWaitEnabled）且 canSleepNow=false 时，准备潜水才按 hint 给的预算用 messages 观察；首答前按消息实际内容决定是否短等。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
     purpose: z.enum(['messages', 'reply']).optional().describe('默认 messages：等新消息/回复/睡前观察；reply：回复前短静默，计入最后来信后已过去的时间，绝不授予睡前观察资格'),
-    timeoutMs: z.number().optional().describe('等待预算毫秒数，默认 30000、最大 600000；reply 达到静默即返回，不必等满；沉睡前观察用 messages 并传 300000'),
+    timeoutMs: z.number().optional().describe('等待预算毫秒数，通常默认 30000；reply 达到静默即返回；启用预睡观察时按桥接 hint 提供的预算使用 messages'),
     minNewMessages: z.number().optional().describe('仅 messages 用途：至少等到多少条新消息才进入静默窗口，默认 1；reply 用途会忽略它'),
     quietMs: z.number().optional().describe('静默窗口毫秒数，建议 10000~12000；reply 从最后来信开始计时，messages 只在等到新消息后计时；后台默认至少 10000')
   },
@@ -1426,43 +1430,38 @@ server.tool(
 if (cfg.socialV2?.tools?.getImages !== false) {
   server.tool(
     'qq_get_message_images',
-    '获取指定 QQ 消息中的图片/表情，并直接以图像内容返回给模型（视觉模型可“看懂”）。当消息文本里出现 [图片]、[表情] 或 hasMedia=true 时调用。支持一条消息里的多张图片/表情；二代模式下必须携带会话令牌。**动图（GIF/动态表情）会被桥接抽帧拼成多格图再给你**：说明里会写「动图 N 帧/…s，已抽 X 帧拼成 A×B 网格，行优先 左上→右下」——按格子顺序理解动作即可，不要把它当成一张九宫格照片；没有这类说明就是静态图。体积过大的图会被自动缩放/重编码，说明里会给出原始尺寸与体积；如果真的压不到可用体积，返回里会直接写明原因（例如「超过上限」），此时如实告诉对方你看不到，不要编造画面。',
+    '查看指定 QQ 消息的图片/表情。动图成功抽帧时会附网格说明，按行从左上读到右下；拼图失败时，按结果提示查看首帧、原始 GIF 或读取失败原因。图片会按模型大小限制缩放。附带的最新未读仅作预览，需要确认已读时使用返回的已登记连续水位，缺失的消息用 qq_get_unread_messages 续读。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       messageId: z.union([z.number(), z.string()]).describe('要查看的消息 id（QQ 消息 id 可为负数；二代也可用本地 seq）'),
       token: z.string().optional().describe('二代会话令牌（reserved2 下必填，见唤醒提示中的【会话令牌】）')
     },
-    async ({ key, messageId, token }) => {
+    async ({ key, messageId, token }, { signal } = {}) => {
       try {
         const q = new URLSearchParams({ key, messageId: String(messageId) });
         const data = await agentApi(`/api/images/message?${q.toString()}`, {
           headers: token ? { 'x-agent-token': token } : {},
-          timeoutMs: 180000
+          timeoutMs: 165000,
+          signal
         });
         const images = Array.isArray(data?.images) ? data.images : [];
-        if (!images.length) {
-          return { content: [{ type: 'text', text: `消息 ${messageId} 没有可返回的图片/表情：${data?.note || '未找到'}` }] };
-        }
         const content = [];
         const textParts = [];
         for (const img of images) {
-          if (img?.data && img?.mimeType) {
-            textParts.push(`[${img.kind === 'face' ? '表情' : '图片'}${img.index ?? ''}${img.text ? ' ' + img.text : ''}]`);
-            content.push({ type: 'image', mimeType: img.mimeType, data: img.data });
-          } else {
-            textParts.push(`[${img.kind === 'face' ? '表情' : '图片'}${img.index ?? ''}${img.text ? ' ' + img.text : '（获取失败）'}]`);
-          }
+          textParts.push(`[${img.kind === 'face' || img.kind === 'sticker' ? '表情' : '图片'}${img.index ?? ''} ${img.text || (img.data ? '已取得' : '（获取失败）')}]`);
+          if (img.data && img.mimeType) content.push({ type: 'image', mimeType: img.mimeType, data: img.data });
         }
-        if (textParts.length) {
-          let headerText = `消息 ${messageId} 的媒体内容（${images.length} 项）：\n${textParts.join('\n')}`;
-          if (Array.isArray(data?.latestUnread) && data.latestUnread.length > 0) {
-            const unreadLines = data.latestUnread
-              .map((u) => `[seq=${u.seq ?? '?'}] ${u.sender || '群友'}: ${u.text || ''}`)
-              .join('\n');
-            headerText += `\n\n【顺带最新未读 (${data.unreadCount ?? data.latestUnread.length} 条, readThroughSeq=${data.readThroughSeq ?? '?'})】\n${unreadLines}\n看完图后可直接调 qq_send_message(key, token, messages, throughSeq=${data.readThroughSeq ?? '?'}) 一步回复收尾，无需再调 qq_get_unread_messages。`;
-          }
-          content.unshift({ type: 'text', text: headerText });
+        let headerText = images.length
+          ? `消息 ${messageId} 的媒体内容（${images.length} 项）：\n${textParts.join('\n')}`
+          : `消息 ${messageId} 没有可返回的图片/表情：${data?.note || '未找到'}`;
+        if (data?.mediaTimedOut) headerText += '\n媒体读取达到本次时间上限，已返回取得的内容。';
+        if (Array.isArray(data?.latestUnread) && data.latestUnread.length > 0) {
+          const unreadLines = data.latestUnread
+            .map((u) => `[seq=${u.seq ?? '?'}] ${u.sender || '群友'}: ${u.text || ''}`)
+            .join('\n');
+          headerText += `\n\n【最新未读预览（共 ${data.unreadCount ?? data.latestUnread.length} 条，已展示的连续水位 readThroughSeq=${data.readThroughSeq}）】\n${unreadLines}\n需要补齐未读时调用 qq_get_unread_messages(afterSeq=${data.readThroughSeq})。`;
         }
+        content.unshift({ type: 'text', text: headerText });
         return { content };
       } catch (error) {
         return { content: [{ type: 'text', text: `获取图片失败：${error?.message ?? error}` }], isError: true };
@@ -1943,7 +1942,7 @@ if (cfg.socialV2?.tools?.sendWebImage !== false) {
   );
 }
 
-if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
+if (cfg.socialV2?.tools?.codexGenerateImage !== false) {
 
   function normalizeCodexShape(raw) {
     const s = String(raw || '').trim().toLowerCase();
@@ -2057,20 +2056,28 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.setStickerR
 if (cfg.socialV2?.tools?.getForwardMsg !== false) {
   server.tool(
     'qq_get_forward_msg',
-    '查看当前会话中出现的合并转发消息/聊天记录内容（只读）。当消息文本里出现 `[转发消息 id=...]`，或 `qq_get_unread_messages` / `qq_get_recent_messages` / `qq_get_message_detail` 返回的某条消息带 `forwardIds` / `hasForward: true` 时调用。只能查看当前会话确实收到过的转发消息 id，不能任意读取。返回内容会包含每条消息的 text、media（图片/表情元数据）与 nestedForwardIds；如果合并转发里有图片，工具会直接把最多 5 张图片以图像内容返回给视觉模型；如果里面有嵌套合并转发，会附带嵌套转发 id 和前几条预览，必要时可继续用本工具查看嵌套 id。',
+    '按当前会话消息里的 forwardIds 或 [转发消息 id=...] 查看合并转发。默认返回文字、媒体元数据和嵌套预览；需要实际看图时显式传 includeImages=true，最多返回 5 张。可用 nestedForwardIds 继续查看嵌套转发。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-      id: z.string().describe('合并转发消息 id（来自消息里的 [转发消息 id=...] 或 forwardIds 数组）')
+      id: z.union([z.string().trim().min(1), z.number().int().safe()]).describe('转发 id，直接使用 forwardIds 或 [转发消息 id=...] 中的值；长数字以字符串传递'),
+      includeImages: z.boolean().optional().describe('默认 false；确需看图时传 true')
     },
-    async ({ key, token, id }) => {
+    async ({ key, token, id, includeImages }, { signal: clientSignal } = {}) => {
       try {
+        // 元数据与可选图片下载共享 MCP 调用预算。
+        const timeoutMs = 165000;
+        const startedAt = Date.now();
+        const timeout = AbortSignal.timeout(timeoutMs);
+        const signal = clientSignal ? AbortSignal.any([clientSignal, timeout]) : timeout;
         const q = new URLSearchParams({ key, id: String(id) });
         const data = await agentApi(`/api/socialV2/forward-message?${q.toString()}`, {
           headers: { 'x-agent-token': token },
-          timeoutMs: 120000
+          timeoutMs: 120000,
+          signal
         });
         const content = [{ type: 'text', text: serializeModelData(data) }];
+        if (!includeImages) return { content };
         // 收集所有层级的图片/表情元数据（含嵌套预览），最多返回 5 张。
         const images = [];
         const seen = new Set();
@@ -2091,16 +2098,18 @@ if (cfg.socialV2?.tools?.getForwardMsg !== false) {
         if (Array.isArray(data?.nestedPreviews)) {
           for (const np of data.nestedPreviews) collectMedia(np?.messages);
         }
-        const MAX_IMAGES = 5;
+        const maxImages = Math.min(5, Number(data?.maxMediaCount) || 5);
         const imageTexts = [];
         if (images.length) {
           try {
             const mediaRes = await agentApi('/api/socialV2/forward-media', {
               method: 'POST',
-              body: JSON.stringify({ key, media: images.slice(0, MAX_IMAGES) }),
+              body: JSON.stringify({ key, media: images.slice(0, maxImages), timeoutMs: Math.max(1, timeoutMs - (Date.now() - startedAt) - 5000) }),
               headers: { 'x-agent-token': token },
-              timeoutMs: 180000
+              timeoutMs,
+              signal
             });
+            if (mediaRes?.mediaTimedOut) content.push({ type: 'text', text: '媒体读取达到本次时间上限，已返回取得的内容。' });
             const mediaImages = Array.isArray(mediaRes?.images) ? mediaRes.images : [];
             for (const img of mediaImages) {
               if (img?.data && img?.mimeType) {
