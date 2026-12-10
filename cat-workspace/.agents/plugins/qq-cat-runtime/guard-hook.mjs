@@ -19,40 +19,19 @@ import { fileURLToPath } from 'node:url';
 
 const ALLOWED_MCP_SERVERS = new Set([
   'onebot',
-  'onebot-host',
-  'web-search-safe',
   'qq-cat-runtime_onebot',
-  'qq-cat-runtime_onebot-host',
-  'qq-cat-runtime_web-search-safe',
   'agy-hakimipara_onebot',
-  'agy-hakimipara_onebot-host',
-  'agy-hakimipara_web-search-safe',
   'antigravity-qq-cat_onebot',
-  'antigravity-qq-cat_onebot-host',
-  'antigravity-qq-cat_web-search-safe',
 ]);
 
 const ALLOWED_TOOL_PREFIXES = [
   'mcp_onebot_',
   'mcp__onebot__',
-  'mcp_onebot-host_',
-  'mcp__onebot-host__',
-  'mcp_web-search-safe_',
-  'mcp__web-search-safe__',
   'mcp_qq-cat-runtime_onebot_',
   'mcp__qq-cat-runtime_onebot__',
-  'mcp_qq-cat-runtime_onebot-host_',
-  'mcp__qq-cat-runtime_onebot-host__',
-  'mcp_qq-cat-runtime_web-search-safe_',
-  'mcp__qq-cat-runtime_web-search-safe__',
   'mcp_agy-hakimipara_onebot_',
   'mcp__agy-hakimipara_onebot__',
-  'mcp_agy-hakimipara_onebot-host_',
-  'mcp__agy-hakimipara_onebot-host__',
-  'mcp_agy-hakimipara_web-search-safe_',
-  'mcp__agy-hakimipara_web-search-safe__',
   'qq_',
-  'bili_',
 ];
 
 const ALLOWED_EXACT_TOOLS = new Set([
@@ -65,7 +44,9 @@ const PRODUCT_DIRS = ['antigravity-cli', 'antigravity', 'antigravity-ide'];
 
 const __filename = fileURLToPath(import.meta.url);
 const REPO_ASSETS_DIR = path.resolve(path.dirname(__filename), '..', '..', '..', '..', 'assets');
+const WORKSPACE_SKILLS_DIR = path.resolve(path.dirname(__filename), '..', '..', 'skills');
 const ALLOWED_GEN_IMG_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+const ALLOWED_WORKSPACE_SKILL_REL_RE = /^[a-z0-9._-]+\/SKILL\.md$/i;
 
 function isWithinDir(baseDir, targetPath) {
   const rel = path.relative(baseDir, targetPath);
@@ -112,7 +93,28 @@ const SCHEMA_READ_TOOLS = new Set([
   'read_file',
 ]);
 
-const ALLOWED_SCHEMA_REL_RE = /^(?:qq-cat-runtime_|agy-hakimipara_)?(onebot|onebot-host|web-search-safe)\/[^/\\]+\.(json|md)$/i;
+const ALLOWED_SCHEMA_REL_RE = /^(?:qq-cat-runtime_|agy-hakimipara_)?onebot\/[^/\\]+\.(json|md)$/i;
+
+function isAllowedWorkspaceSkillPath(rawPath) {
+  if (typeof rawPath !== 'string') return false;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0')) return false;
+  const resolved = path.resolve(trimmed);
+  const check = (candidate) => {
+    const rel = path.relative(WORKSPACE_SKILLS_DIR, candidate);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+    return ALLOWED_WORKSPACE_SKILL_REL_RE.test(rel.replace(/\\/g, '/'));
+  };
+  if (!check(resolved)) return false;
+  try {
+    if (!fs.existsSync(resolved)) return false;
+    const real = fs.realpathSync(resolved);
+    if (!check(real)) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
 
 function isAllowedMcpSchemaPath(rawPath) {
   if (typeof rawPath !== 'string') return false;
@@ -326,7 +328,7 @@ export function decide(payload) {
 
   if (SCHEMA_READ_TOOLS.has(toolName)) {
     const targetPath = args.AbsolutePath ?? args.Path ?? args.path ?? args.file_path ?? args.filePath ?? args.TargetFile ?? '';
-    if (isAllowedMcpSchemaPath(targetPath) || isAllowedOffloadedMediaPath(targetPath) || isAllowedNativeMediaCachePath(targetPath)) {
+    if (isAllowedMcpSchemaPath(targetPath) || isAllowedWorkspaceSkillPath(targetPath) || isAllowedOffloadedMediaPath(targetPath) || isAllowedNativeMediaCachePath(targetPath)) {
       return { decision: 'allow' };
     }
     if (/skill\.md$/i.test(String(targetPath || '').trim())) {

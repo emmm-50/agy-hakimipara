@@ -1059,7 +1059,11 @@ export function createSocialV2CoreRoutes(ctx) {
       ctx.markReadCalledKeys.add(key);
       ctx.saveSocialV2State();
       ctx.log(`[reserved2] 控制台/工具标记 ${key} 未读已读：${markedCount} 条，已确认下一次唤醒配置`);
-      sendJson({ ok: true, key, markedCount, unreadCount: st.unread.length, readThroughSeq: ctx.readThroughSeqV2(st), wakeGuaranteed: ctx.computeWakeSafetyV2(st.wakeConfig).guaranteed, wakeSafety: ctx.computeWakeSafetyV2(st.wakeConfig), wakeConfig: st.wakeConfig });
+      if (req.headers['x-agent-token']) {
+        sendJson({ ok: true, key, markedCount, unreadCount: st.unread.length, readThroughSeq: ctx.readThroughSeqV2(st) });
+      } else {
+        sendJson({ ok: true, key, markedCount, unreadCount: st.unread.length, readThroughSeq: ctx.readThroughSeqV2(st), wakeGuaranteed: ctx.computeWakeSafetyV2(st.wakeConfig).guaranteed, wakeSafety: ctx.computeWakeSafetyV2(st.wakeConfig), wakeConfig: st.wakeConfig });
+      }
       return true;
     }
     if (req.method === 'POST' && url.pathname === '/api/socialV2/wake-config') {
@@ -1732,6 +1736,7 @@ export function createSocialV2CoreRoutes(ctx) {
         const burstHint = messages.length >= 3 ? '你已经连发了多条，确认是必要的吗？真人很少一口气补完。' : undefined;
         const spaceWarn = ctx.findCjkSpaceWarning(messages);
         const splitWarn = ctx.findSplitBoundaryWarning(messages);
+        const isAgentCall = Boolean(req.headers['x-agent-token']);
         sendJson({
           ok: true,
           key,
@@ -1740,8 +1745,7 @@ export function createSocialV2CoreRoutes(ctx) {
           ...(Array.isArray(sentMessages.messageIds) && sentMessages.messageIds.some(Boolean)
             ? { messageIds: sentMessages.messageIds.filter(Boolean) }
             : {}),
-          delays,
-          quoted: quotedInfo,
+          ...(!isAgentCall ? { delays, quoted: quotedInfo } : {}),
           ...(sentStickerEntry ? { sticker: sentStickerEntry } : {}),
           ...(stickerSkippedByProbability ? { stickerSkippedByProbability: true, stickerProbability: stickerGateProb } : {}),
           ...(affectionApplied ? {
@@ -1760,10 +1764,12 @@ export function createSocialV2CoreRoutes(ctx) {
             markedCount,
             unreadCount: st.unread.length,
             turnCompleted: true,
-            nextAction: '消息已发出且本轮已读收尾已一步完成，无需再调用 qq_mark_read，请仅输出单个句号「。」结束本轮（不要输出总结文字，也避免空输出触发引擎重试）。',
+            nextAction: isAgentCall
+              ? '已发并标已读，仅输出「。」结束。'
+              : '消息已发出且本轮已读收尾已一步完成，无需再调用 qq_mark_read，请仅输出单个句号「。」结束本轮（不要输出总结文字，也避免空输出触发引擎重试）。',
           } : {}),
           ...(markReadNote ? { markReadSkipped: markReadNote } : {}),
-          ...(burstHint ? { hint: burstHint } : {}),
+          ...(!isAgentCall && burstHint ? { hint: burstHint } : {}),
           ...(spaceWarn ? { warn: spaceWarn } : {}),
           ...(splitWarn ? { splitWarn } : {}),
         });

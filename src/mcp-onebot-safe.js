@@ -400,6 +400,11 @@ const server = new McpServer({ name: 'onebot-safe', version: '2.7.4' });
 // 同时服务 chat / reserved / closed-agent 模式，用 v2 的开关去决定它们是否注册会误伤其它模式，
 // 所以这三个仍然只在调用时由桥接校验。
 const TOOL_CONFIG_FLAGS = {
+  qq_status: 'status',
+  qq_search_history: 'searchHistory',
+  qq_get_history_context: 'searchHistory',
+  qq_get_message_video: 'getVideo',
+  qq_get_message_audio: 'getAudio',
   qq_get_prompt: 'getPrompt',
   qq_get_unread_messages: 'getUnread',
   qq_get_recent_messages: 'getRecent',
@@ -450,11 +455,22 @@ const TOOL_CONFIG_FLAGS = {
   qq_reminder_list: 'reminders',
   qq_reminder_remove: 'reminders',
 };
+const RESERVED2_ONLY_TOOL_FLAGS = {
+  qq_send_group_message: 'sendGroup',
+  qq_send_private_message: 'sendPrivate',
+  qq_reply: 'reply',
+};
+const bootBridgeMode = (() => {
+  try {
+    const raw = fs.readFileSync(path.join(ROOT, 'state', 'mode.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    return String(parsed?.mode ?? '').trim();
+  } catch { return ''; }
+})();
 const disabledTools = [];
 // 别名必须同时出现在 schema 与规范化入口中，否则 Zod 会先把它丢弃。
 // 只兼容已有的等价参数，不把消息里的空格解释成分条。
 const TOOL_ARGUMENT_ALIASES = {
-  qq_send_message: { key: ['target'], messages: ['message', 'text', 'content'] },
   qq_get_message_detail: { key: ['target'] }
 };
 
@@ -507,6 +523,11 @@ function normalizeWakeArguments(config) {
     const flag = TOOL_CONFIG_FLAGS[name];
     if (flag && cfg.socialV2?.tools?.[flag] === false) {
       disabledTools.push(`${name}(${flag})`);
+      return undefined;
+    }
+    const r2Flag = RESERVED2_ONLY_TOOL_FLAGS[name];
+    if (r2Flag && bootBridgeMode === 'reserved2' && cfg.socialV2?.tools?.[r2Flag] === false) {
+      disabledTools.push(`${name}(${r2Flag}@reserved2)`);
       return undefined;
     }
     // ── 会话绑定闸门（SELF_KEY）──────────────────────────────────────────────
@@ -578,13 +599,6 @@ server.tool(
 //   （test-audit-security-mcp.mjs）用 `vm`/`new Function` 求值，那里没有 TLA —— 会直接
 //   `ReferenceError: await is not defined`，把整批断言打红。模式文件是桥接每次切换模式时
 //   原子写出的（bridge.js 的 writeMode），与 `/api/status` 同源，读盘既准确又是同步的。
-const bootBridgeMode = (() => {
-  try {
-    const raw = fs.readFileSync(path.join(ROOT, 'state', 'mode.json'), 'utf8');
-    const parsed = JSON.parse(raw);
-    return String(parsed?.mode ?? '').trim();
-  } catch { return ''; }
-})();
 const registerLegacyReadTools = bootBridgeMode === '' || bootBridgeMode === 'closed-agent';
 if (!registerLegacyReadTools) {
   console.error(`[onebot-safe] 当前桥接模式 ${bootBridgeMode}：不注册旧只读工具（qq_list_groups / qq_get_group_history），改用带令牌的 v2 读工具`);
@@ -998,24 +1012,31 @@ server.tool(
   }
 );
 
+const qqSendStickerEnabled = cfg.socialV2?.sticker?.enabled !== false;
+const qqSendAffectionEnabled = cfg.socialV2?.affection?.enabled !== false;
+
 server.tool(
   'qq_send_message',
-  '统一发送工具（强烈推荐一步到位用法）：可发一条或多条文字，同时可顺带传 stickerId 配发一张独立气泡表情包，并传 throughSeq（快照里的 readThroughSeq）一步完成已读收尾（无需再额外调用 qq_send_sticker 与 qq_mark_read，大幅节省回合步数）。二代仿真模式专用。注意：字符串=一条消息，数组=多条消息；每个字符串内部不要用空格分隔中文短句；只有指向非最新消息时才需传 replyToMessageId 引用。',
+  `统一发送工具（一步到位）：可发一条或多条纯文本，并传 throughSeq（快照里的 readThroughSeq）一步完成已读收尾，免去再调 qq_mark_read。${qqSendStickerEnabled ? '可选传 stickerId 配发一张独立气泡表情包。' : ''}字符串=一条，数组=分多条；每个字符串内不要用空格分隔中文短句；仅指向非最新消息时传 replyToMessageId。`,
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
     messages: z.union([z.string(), z.array(z.string()).min(1)]).describe('要发送的内容：字符串=一条；数组=分多条'),
     throughSeq: z.union([z.number(), z.string()]).optional().describe('推荐必传：顺带确认已读的水位 readThroughSeq（见唤醒快照），发完即自动完成本轮已读收尾，免去再调 qq_mark_read'),
-    stickerId: z.string().optional().describe('可选：发完文字后顺带作为单独气泡发出的表情包 ID（见唤醒提示中的常用表情列表），免去再调 qq_send_sticker'),
+    ...(qqSendStickerEnabled ? {
+      stickerId: z.string().optional().describe('可选：发完文字后顺带作为单独气泡发出的表情包 ID（见唤醒提示中的常用表情列表），免去再调 qq_send_sticker'),
+    } : {}),
     replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id（非零整数，可为负数，可选）'),
     atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊中用于点名某个人；与引用二选一即可，不要滥用）'),
     gapMode: z.enum(['auto', 'fixed', 'byLength']).optional().describe('auto=桥接随机；fixed=固定间隔；byLength=按字数计算'),
     gapMs: z.number().optional().describe('fixed 模式下的统一间隔（毫秒）'),
     gaps: z.array(z.number()).optional().describe('fixed 模式下逐条间隔（长度=条数-1）'),
-    affectionDelta: z.number().min(-10).max(10).optional().describe('可选：根据本轮互动质量对目标发言人动态加减好感度（-8~+6，普通日常不传或填0；暖心投缘+1~+5；熟人善意斗嘴0~-1；冒犯惹厌/骚扰-2~-8；后端自带高好感阻尼防崩）'),
-    affectionReason: z.string().max(100).optional().describe('可选：好感度变动简短原因（如“暖心安慰”“熟人互损斗嘴”“故意挑衅”）'),
-    affectionTarget: z.string().max(48).optional().describe('可选：群聊多人对话时指定目标群友昵称（私聊或已传 replyToMessageId/atUserId 时自动识别）'),
-    affectionFriendlyBanter: z.boolean().optional().describe('可选：若属于熟人之间善意玩梗/傲娇斗嘴设为 true，触发熟人斗嘴免伤保护'),
+    ...(qqSendAffectionEnabled ? {
+      affectionDelta: z.number().min(-10).max(10).optional().describe('可选：根据本轮互动质量对目标发言人动态加减好感度（-8~+6，普通日常不传或填0；暖心投缘+1~+5；熟人善意斗嘴0~-1；冒犯惹厌/骚扰-2~-8；后端自带高好感阻尼防崩）'),
+      affectionReason: z.string().max(100).optional().describe('可选：好感度变动简短原因（如“暖心安慰”“熟人互损斗嘴”“故意挑衅”）'),
+      affectionTarget: z.string().max(48).optional().describe('可选：群聊多人对话时指定目标群友昵称（私聊或已传 replyToMessageId/atUserId 时自动识别）'),
+      affectionFriendlyBanter: z.boolean().optional().describe('可选：若属于熟人之间善意玩梗/傲娇斗嘴设为 true，触发熟人斗嘴免伤保护'),
+    } : {}),
   },
   async ({ key, token, messages, throughSeq, stickerId, replyToMessageId, atUserId, gapMode, gapMs, gaps, affectionDelta, affectionReason, affectionTarget, affectionFriendlyBanter }) => {
     try {
@@ -1066,6 +1087,7 @@ server.tool(
   }
 );
 
+if (cfg.socialV2?.affection?.enabled !== false) {
 server.tool(
   'qq_adjust_affection',
   '独立调整指定会话目标成员的六级好感度（-20~100：不喜/正常/熟悉/亲近/亲密/思慕）。平时若发文字回复，优先直接在 qq_send_message 中顺带传 affectionDelta 一步完成；仅在不回文字直接潜水扣分、只发表情包/拍一拍或需对多位群友分别评估时调用本工具。后端自带高好感阻尼防崩与条目锁定保护。',
@@ -1097,6 +1119,7 @@ server.tool(
     }
   },
 );
+}
 
 if (cfg.socialV2?.tools?.sendPoke !== false) {
   server.tool(
@@ -2135,6 +2158,7 @@ if (cfg.socialV2?.tools?.getForwardMsg !== false) {
 }
 
 // ── Bilibili 联动与看片安全工具集 ────────────────────────────────────────────
+if (cfg.bilibili?.enabled === true) {
 server.tool(
   'bili_status',
   '查看当前 B 站（Bilibili）连接状态、已登录账号（UID/昵称）、主人 UID、白名单以及私信/评论发送开关与今日配额（只读）。',
@@ -2317,8 +2341,10 @@ server.tool(
     }
   },
 );
+}
 
 // ── 抖音自主观看与专用浏览器工具集（本地专用 Edge/Chrome CDP + 严格安全护栏） ──
+if (cfg.douyin?.enabled === true) {
 server.tool(
   'douyin_status',
   '读取抖音专用浏览器状态、当前正在播放的视频信息、北京时间时段预算、自主观看状态以及兴趣画像与观看记录摘要。',
@@ -2649,8 +2675,10 @@ server.tool(
     }
   },
 );
+}
 
 // ── 跨端共享记忆工具集（桌面客户端专属全权限工具 + 猫猫会话受限工具） ──────────
+if (cfg.sharedMemory?.enabled === true) {
 // 纵深防御：若当前 MCP 进程由聊天沙箱注入了 QQ_BRIDGE_SELF_KEY，物理跳过注册 desktop_* 工具！
 if (!RAW_SELF_KEY_ENV) {
   server.tool(
@@ -2768,6 +2796,7 @@ server.tool(
     }
   },
 );
+}
 
 if (cfg.socialV2?.tools?.reminders !== false) {
   server.tool(

@@ -131,12 +131,23 @@ export function attachOneBotEventDispatch(bot, ctx) {
     log?.(`✅ OneBot 机器人已连接：${modeDesc}`);
     void pollOnebotStatus?.();
     bot.getLoginInfo({ timeoutMs: 6000 })
-      .then((login) => {
-        if (login?.nickname) {
-          setSelfIdentity?.(String(login.nickname));
-          log?.(`机器人账号已识别: ${login.nickname} (${login.user_id ?? ''})`);
-        }
+      .then(async (login) => {
         if (login?.user_id != null) setSelfUserId?.(String(login.user_id));
+        let nick = login?.nickname ? String(login.nickname) : '';
+        if (login?.user_id != null) {
+          try {
+            const fresh = await bot.call('get_stranger_info', {
+              user_id: Number(login.user_id),
+              no_cache: true,
+            }, { timeoutMs: 5000 });
+            const freshNick = String(fresh?.nick || fresh?.nickname || '').trim();
+            if (freshNick) nick = freshNick;
+          } catch {}
+        }
+        if (nick) {
+          setSelfIdentity?.(nick);
+          log?.(`机器人账号已识别: ${nick} (${login?.user_id ?? ''})`);
+        }
       })
       .catch(() => {});
   });

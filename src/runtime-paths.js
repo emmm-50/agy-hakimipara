@@ -160,16 +160,6 @@ export function ensureRuntimeInitialized(dataDir = resolveDataDir()) {
           args: [path.join(CODE_ROOT, 'src', 'mcp-onebot-safe.js')],
           env: { QQ_CAT_DATA_DIR: dataDir },
         },
-        'onebot-host': {
-          command: nodeCmd,
-          args: [path.join(CODE_ROOT, 'src', 'mcp-host-server.js')],
-          env: { QQ_CAT_DATA_DIR: dataDir },
-        },
-        'web-search-safe': {
-          command: nodeCmd,
-          args: [path.join(CODE_ROOT, 'src', 'mcp-web-search-safe.js')],
-          env: { QQ_CAT_DATA_DIR: dataDir },
-        },
       },
     };
     const dstMcpCfg = path.join(dstPluginDir, 'mcp_config.json');

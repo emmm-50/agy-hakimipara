@@ -2183,8 +2183,8 @@ export function createSqliteMemoryEngine({ stateDir = '', affectionConfig = DEFA
             locked: Boolean(prof.affinity_locked),
             includeHint: affCfg.injectPromptStyle,
           })
-          : `互动好感=${affScore}`;
-        const hasMeaningfulAffection = affScore < 0 || affScore >= 10 || Boolean(prof.affinity_locked);
+          : '';
+        const hasMeaningfulAffection = affCfg.enabled && (affScore < 0 || affScore >= 10 || Boolean(prof.affinity_locked));
         if (isPrivate) {
           const nick = prof.dm_nickname || prof.nickname || uid;
           const rel = prof.dm_relation || prof.relation;

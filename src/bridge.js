@@ -8829,16 +8829,26 @@ async function main() {
         } catch {}
       }
       if (wakeBlocked()) return skipWake();
-      if (rotatedReason) wakeState.modelSeenSeqs = new Set();
+      if (rotatedReason) {
+        wakeState.modelSeenSeqs = new Set();
+        wakeState.injectedMemoryLines = new Set();
+      }
+      const isFirstWake = Boolean(rotatedReason || opts.wakeReason === 'bootstrap' || !wakeState.bootstrapSent);
+      const includeRecentInSnap = isFirstWake && !rotatedReason;
       rolePick = roleForWake(key, { forceFull: Boolean(rotatedReason) });
-      wakeSnapshot = buildWakeSnapshotV2(key, opts.wakeSeq);
+      wakeSnapshot = buildWakeSnapshotV2(key, opts.wakeSeq, { includeRecent: includeRecentInSnap });
+      const wakeMemAdded = [];
       promptText = buildWakePromptV2(key, opts.wakeReason, {
         rotatedReason, auditSections, precomputedFacts, rolePick, snapshot: wakeSnapshot, triggerSeq: opts.wakeSeq,
+        memAddedOut: wakeMemAdded,
       });
       if (wakeSnapshot) {
-        const snapBlock = `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}`;
-        auditSections.snapshot = snapBlock;
-        promptText += snapBlock;
+        const snapText = formatWakeSnapshotCompactV2(wakeSnapshot, { includeRecent: includeRecentInSnap });
+        if (snapText) {
+          const snapBlock = `\n${snapText}`;
+          auditSections.snapshot = snapBlock;
+          promptText += snapBlock;
+        }
       }
     } else if (!opts.silent) {
       const isOwnerNow = isOwnerQqSessionKey(key);
@@ -8912,6 +8922,11 @@ async function main() {
         if (!wakeState.bootstrapSent) {
           wakeState.bootstrapSent = true;
           saveSocialV2State();
+        }
+        wakeState.lastInjectedAgentToken = wakeToken;
+        if (Array.isArray(wakeMemAdded) && wakeMemAdded.length) {
+          wakeState.injectedMemoryLines ??= new Set();
+          for (const line of wakeMemAdded) wakeState.injectedMemoryLines.add(line);
         }
         if (wakingSpeaker) {
           wakeState.speakerWakeTimes ??= new Map();
@@ -9784,6 +9799,7 @@ async function main() {
       });
     }
     if (st.recentMessages.length > recentLimit) st.recentMessages.splice(0, st.recentMessages.length - recentLimit);
+    if (list.length > 0) st.lastSelfSentAt = now;
     // AI 实际发言/参与了，说明这轮选择“继续回复”，沉睡前观察状态作废；下次想睡需重新走 5 分钟等待。
     st.preSleepWaitSatisfiedAt = 0;
     st.preSleepWaitObservedAt = 0;
@@ -10142,6 +10158,43 @@ async function main() {
     return Number.isFinite(value) ? Math.max(0, value) : 90000;
   }
 
+  function lastSelfSentAtMs(st) {
+    if (Number.isFinite(st?.lastSelfSentAt) && st.lastSelfSentAt > 0) return st.lastSelfSentAt;
+    const list = Array.isArray(st?.recentMessages) ? st.recentMessages : [];
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (m?.isSelf && Number.isFinite(Number(m.time)) && Number(m.time) > 0) return Number(m.time);
+    }
+    return 0;
+  }
+
+  function resolveSpeakerWakePolicy(st, speakerId, now = Date.now()) {
+    const baseProb = configuredSpeakerProbability(speakerId);
+    if (baseProb == null) return null;
+    const wake = cfg.socialV2?.wake ?? {};
+    const warmWindowMs = Number(wake.speakerWarmWindowMs);
+    const coldProbRaw = wake.speakerColdProbabilities?.[speakerId] ?? wake.speakerColdProbability;
+    const coldCooldownRaw = wake.speakerColdCooldownMs;
+    const hasColdOverride = Number.isFinite(warmWindowMs) && warmWindowMs > 0
+      && (coldProbRaw != null && Number.isFinite(Number(coldProbRaw))
+        || coldCooldownRaw != null && Number.isFinite(Number(coldCooldownRaw)));
+    if (!hasColdOverride) {
+      return { probability: baseProb, cooldownMs: speakerCooldownMs(), warm: true };
+    }
+    const lastSent = lastSelfSentAtMs(st);
+    const warm = lastSent > 0 && (now - lastSent) < warmWindowMs;
+    if (warm) {
+      return { probability: baseProb, cooldownMs: speakerCooldownMs(), warm: true };
+    }
+    const coldProb = coldProbRaw != null && Number.isFinite(Number(coldProbRaw))
+      ? Math.max(0, Math.min(1, Number(coldProbRaw)))
+      : baseProb;
+    const coldCd = coldCooldownRaw != null && Number.isFinite(Number(coldCooldownRaw))
+      ? Math.max(0, Number(coldCooldownRaw))
+      : speakerCooldownMs();
+    return { probability: coldProb, cooldownMs: coldCd, warm: false };
+  }
+
   function normalWakeBatchMs(st) {
     return boundedTimerDelay(Number(st.wakeConfig?.batchWindowMs) || 2800, 2800, 1000, 3600000);
   }
@@ -10151,8 +10204,9 @@ async function main() {
     const source = seq ? st.unread.find((m) => m.seq === seq) : st.unread.at(-1);
     if (!source) return reason === 'poke' && !seq;
     if (!reason.startsWith('speakerProb:')) return true;
-    return configuredSpeakerProbability(source.userId) > 0
-      && !speakerWakeCoolingDown(st, source.userId, speakerCooldownMs());
+    const policy = resolveSpeakerWakePolicy(st, source.userId);
+    return !!policy && policy.probability > 0
+      && !speakerWakeCoolingDown(st, source.userId, policy.cooldownMs);
   }
 
   function evaluateWakeTriggerV2(key, st, event, kind, plainContent, quoteTargetIsSelf) {
@@ -10200,13 +10254,14 @@ async function main() {
     }
     // [local-speaker-prob]
     const speakerId = String(event?.user_id ?? event?.sender?.user_id ?? '');
-    const probability = configuredSpeakerProbability(speakerId);
-    if (probability != null) {
-      if (probability <= 0 || speakerWakeCoolingDown(st, speakerId, speakerCooldownMs())) return null;
+    const now = Date.now();
+    const speakerPolicy = resolveSpeakerWakePolicy(st, speakerId, now);
+    if (speakerPolicy != null) {
+      if (speakerPolicy.probability <= 0 || speakerWakeCoolingDown(st, speakerId, speakerPolicy.cooldownMs, now)) return null;
       const merge = normalizeMessageMergeConfig(cfg.socialV2?.wake);
       const waitMs = merge.enabled ? merge.waitMs : normalWakeBatchMs(st);
-      return takeSpeakerWakeChance(st, probability, {
-        now: Date.now(),
+      return takeSpeakerWakeChance(st, speakerPolicy.probability, {
+        now,
         waitMs,
         maxWaitMs: merge.enabled ? merge.maxWaitMs : waitMs,
       }) ? `speakerProb:${sanitizeDisplayName(event?.sender?.card || event?.sender?.nickname) || speakerId}` : null;
@@ -10331,7 +10386,88 @@ async function main() {
     return [...packet.messages, ...packet.recent, ...(packet.trigger && !packet.trigger.preview ? [packet.trigger] : [])];
   }
 
-  function buildWakeSnapshotV2(key, triggerSeq = 0) {
+  function formatCompactChatLineV2(msg) {
+    if (!msg) return '';
+    if (typeof msg === 'string') return msg;
+    const at = msg.at ? `${msg.at} ` : '';
+    const who = msg.isSelf
+      ? '我'
+      : `${msg.isOwner ? '【主人】' : ''}${msg.sender || msg.userId || '群友'}`;
+    let body = String(msg.text || msg.plain || '').trim();
+    if (msg.hasMedia && msg.messageId) {
+      const mediaList = Array.isArray(msg.media) ? msg.media : [];
+      const firstSummary = String(mediaList[0]?.summary || '[图片]').replace(/^\[|\]$/g, '') || '图片';
+      const countSuffix = mediaList.length > 1 ? `×${mediaList.length}` : '';
+      const mediaTag = `[${firstSummary}${countSuffix} messageId=${msg.messageId}]`;
+      if (!body || body === '[图片]' || body === '[动画表情]' || body === `[${firstSummary}]`) {
+        body = mediaTag;
+      } else {
+        body = `${body} [messageId=${msg.messageId}]`;
+      }
+    }
+    if (Array.isArray(msg.forwardIds) && msg.forwardIds.length) {
+      body = `${body ? `${body} ` : ''}[forwardId=${msg.forwardIds.join(',')}]`;
+    }
+    return `${at}${who}: ${body || '(空消息)'}`;
+  }
+
+  function formatWakeSnapshotCompactV2(snapshot, { includeRecent = false } = {}) {
+    if (!snapshot) return '';
+    const lines = [];
+    if (includeRecent && Array.isArray(snapshot.recent) && snapshot.recent.length > 0) {
+      lines.push('【近期参考】');
+      for (const msg of snapshot.recent) {
+        const line = formatCompactChatLineV2(msg);
+        if (line) lines.push(line);
+      }
+      if (Array.isArray(snapshot.messages) && snapshot.messages.length > 0) {
+        lines.push('【新增消息】');
+      }
+    }
+    if (Array.isArray(snapshot.messages)) {
+      for (const msg of snapshot.messages) {
+        const line = formatCompactChatLineV2(msg);
+        if (line) lines.push(line);
+      }
+    }
+    if (snapshot.trigger) {
+      const tLine = formatCompactChatLineV2(snapshot.trigger);
+      if (tLine) lines.push(`[触发] ${tLine}`);
+    }
+    return lines.join('\n');
+  }
+
+  function dedupeSessionMemoryInjectionV2(st, rawText) {
+    const clean = String(rawText || '').trim();
+    if (!clean) return { text: '', addedLines: [] };
+    const seen = st?.injectedMemoryLines instanceof Set ? st.injectedMemoryLines : null;
+    if (!seen || seen.size === 0) {
+      const addedLines = clean.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('【'));
+      return { text: clean, addedLines };
+    }
+    const rawLines = clean.split('\n');
+    const kept = [];
+    const addedLines = [];
+    let pendingHeader = '';
+    for (const line of rawLines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('【')) {
+        pendingHeader = line;
+        continue;
+      }
+      if (seen.has(trimmed)) continue;
+      if (pendingHeader) {
+        kept.push(pendingHeader);
+        pendingHeader = '';
+      }
+      kept.push(line);
+      addedLines.push(trimmed);
+    }
+    return { text: kept.join('\n'), addedLines };
+  }
+
+  function buildWakeSnapshotV2(key, triggerSeq = 0, { includeRecent = true } = {}) {
     const context = cfg.socialV2?.context ?? {};
     const canReadUnread = v2ToolEnabled('getUnread');
     const canReadRecent = v2ToolEnabled('getRecent');
@@ -10343,7 +10479,7 @@ async function main() {
     };
     const maxChars = bounded('wakeMaxChars', 6000, 500, 20000);
     const maxUnread = bounded('wakeMessageLimit', 12, 1, 100);
-    const maxRecent = bounded('wakeRecentLimit', 4, 0, 20);
+    const maxRecent = includeRecent ? bounded('wakeRecentLimit', 4, 0, 20) : 0;
     // 一次快照只取一次 now：同一批消息的 ago 必须彼此可比。
     const now = Date.now();
     const newestIncoming = [...(Array.isArray(st.unread) ? st.unread : [])].reverse()
@@ -10360,13 +10496,14 @@ async function main() {
       readThroughSeq: readThroughSeqV2(st),
       partial: st.unread.length > 0
     };
+    const packetRenderedLength = () => formatWakeSnapshotCompactV2(packet, { includeRecent }).length;
     const tryAdd = (field, msg) => {
       const previousThrough = packet.readThroughSeq;
       packet[field].push(compactModelMessage(msg, { now }));
       packet.includedUnreadCount = packet.messages.length;
       packet.readThroughSeq = readThroughSeqV2(st, snapshotVisibleMessagesV2(packet));
       packet.partial = packet.messages.length < st.unread.length;
-      if (JSON.stringify(packet).length <= maxChars) return true;
+      if (packetRenderedLength() <= maxChars) return true;
       packet[field].pop();
       packet.includedUnreadCount = packet.messages.length;
       packet.readThroughSeq = previousThrough;
@@ -10381,21 +10518,21 @@ async function main() {
     if (canReadUnread && trigger && !packet.messages.some((m) => m.seq === trigger.seq)) {
       const full = compactModelMessage(trigger, { now });
       packet.trigger = full;
-      if (JSON.stringify(packet).length > maxChars) {
+      if (packetRenderedLength() > maxChars) {
         packet.trigger = {
           seq: full.seq, messageId: full.messageId, hasMedia: full.hasMedia,
-          sender: String(full.sender || '').slice(0, 24), ago: full.ago,
+          sender: String(full.sender || '').slice(0, 24), ago: full.ago, at: full.at,
           text: String(full.plain || full.text || '').slice(0, 80),
           forwardIds: full.forwardIds?.slice(0, 1), preview: true,
         };
-        while (packet.messages.length > 1 && JSON.stringify(packet).length > maxChars) packet.messages.pop();
-        if (JSON.stringify(packet).length > maxChars) {
+        while (packet.messages.length > 1 && packetRenderedLength() > maxChars) packet.messages.pop();
+        if (packetRenderedLength() > maxChars) {
           delete packet.trigger.sender;
           packet.trigger.text = packet.trigger.text.slice(0, 32);
-          if (packet.messages.length && JSON.stringify(packet).length > maxChars) {
+          if (packet.messages.length && packetRenderedLength() > maxChars) {
             const oldest = packet.messages[0];
             packet.messages[0] = {
-              seq: oldest.seq, messageId: oldest.messageId, hasMedia: oldest.hasMedia,
+              seq: oldest.seq, messageId: oldest.messageId, hasMedia: oldest.hasMedia, at: oldest.at,
               text: String(oldest.plain || oldest.text || '').slice(0, 48),
             };
           }
@@ -10480,10 +10617,11 @@ async function main() {
 
   function buildWakePromptV2(key, reason, {
     rotatedReason = '', auditSections = null, precomputedFacts = null, rolePick = null,
-    snapshot = null, triggerSeq = 0,
+    snapshot = null, triggerSeq = 0, memAddedOut = null,
   } = {}) {
     const st = getSocialV2State(key);
     const first = Boolean(rotatedReason || reason === 'bootstrap' || !st.bootstrapSent);
+    const needToken = first || st.lastInjectedAgentToken !== st.agentToken;
     const activeRole = resolveSessionRole(key);
     const pick = rolePick ?? roleForWake(key, { forceFull: first });
     const roleLine = activeRole && pick.full
@@ -10492,26 +10630,30 @@ async function main() {
     const privateChat = key.startsWith('private:');
     const trigger = findV2MessageBySeq(st, triggerSeq);
     const lastIncoming = st.recentMessages.findLast((m) => m && !m.isSelf);
-    const triggerLabel = trigger ? `（seq=${trigger.seq}）` : '';
     const identity = [selfDisplayName, selfUserId && `QQ ${selfUserId}`].filter(Boolean).join(' / ');
+    const wakeParts = [key, reason];
+    if (snapshot && Number.isFinite(snapshot.readThroughSeq)) {
+      wakeParts.push(`readThroughSeq=${snapshot.readThroughSeq}`);
+    }
+    if (snapshot?.partial && v2ToolEnabled('getUnread')) {
+      wakeParts.push('还有未读可补拉');
+    }
     const guide = [
-      identity && `【你的身份】${identity}`,
-      `【唤醒】${key}，原因：${reason}${triggerLabel}`,
-      `【会话令牌】${st.agentToken}`,
+      first && identity && `【你的身份】${identity}`,
+      needToken && `【会话令牌】${st.agentToken}`,
       buildTimeSenseLine(st, trigger).trim(),
+      `【唤醒】${wakeParts.join(' | ')}`,
     ];
     if (!snapshot && v2ToolEnabled('getUnread')) {
       guide.push('请用 qq_get_unread_messages 获取本次未读。');
     } else if (!snapshot && v2ToolEnabled('getRecent')) {
       guide.push('请用 qq_get_recent_messages 查看消息。');
-    } else if (snapshot?.partial && v2ToolEnabled('getUnread')) {
-      guide.push('需要补看未读时，从快照 readThroughSeq 继续取。');
     }
-    if ((privateChat || isDirectedWakeReason(reason)) && snapshot
+    if (first && (privateChat || isDirectedWakeReason(reason)) && snapshot
       && [...snapshot.messages, snapshot.trigger].some((msg) => msg?.hasMedia && msg.messageId)) {
       guide.push('需要理解消息中的图片时，按 messageId 调 qq_get_message_images。');
     }
-    if (lastIncoming && looksLikeUnfinished(String(lastIncoming.tail || lastIncoming.plain || lastIncoming.text || ''))) {
+    if (v2ToolEnabled('waitMessages') && lastIncoming && looksLikeUnfinished(String(lastIncoming.tail || lastIncoming.plain || lastIncoming.text || ''))) {
       const timing = replyTimingV2(st);
       if (timing.remainingQuietMs > 2000) {
         guide.push(`对方可能还没说完，可用 qq_wait_for_messages(purpose="reply", quietMs=${timing.quietMs}) 等短暂停顿。`);
@@ -10539,9 +10681,12 @@ async function main() {
         break;
       }
     }
+    if (String(reason || '').startsWith('speakerProb:')) {
+      guide.push('本轮由重点关注发言人触发，不必拘泥于“没点名就潜水”，优先用熟人损友的轻松语气自然接一句或轻打趣（点到为止、不带真刺不硬怼）；若看到有人挤兑/欺负她或她圆不回来，别潜水，按角色卡顺手撑腰兜底（普通无关闲聊接不上再潜水）。');
+    }
     const contextQuery = extractContextQueryV2(st, triggerSeq);
     const speaker = trigger || lastIncoming;
-    const sqliteMem = cfg.socialV2?.memoryV2?.enabled !== false ? sqliteMemory.buildPromptInjection({
+    const rawSqliteMem = cfg.socialV2?.memoryV2?.enabled !== false ? sqliteMemory.buildPromptInjection({
       scope: key,
       query: contextQuery,
       speakerId: String(speaker?.userId ?? speaker?.senderId ?? ''),
@@ -10549,6 +10694,13 @@ async function main() {
       recordTrace: true,
       precomputedFacts,
     }) : '';
+    const dedupedMem = first
+      ? { text: String(rawSqliteMem || '').trim(), addedLines: String(rawSqliteMem || '').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('【')) }
+      : dedupeSessionMemoryInjectionV2(st, rawSqliteMem);
+    const sqliteMem = dedupedMem.text;
+    if (Array.isArray(memAddedOut) && dedupedMem.addedLines.length) {
+      memAddedOut.push(...dedupedMem.addedLines);
+    }
     const sharedMem = sharedMemory.buildPromptInjection({
       isOwnerSession: isOwnerQqSessionKey(key),
       isGroupSession: !privateChat,
@@ -10569,7 +10721,7 @@ async function main() {
       guide.push('需要用 Codex 生图或改图时，可用 qq_codex_generate_image。');
     }
     const promptHints = resolveSessionPromptHintsV2(key);
-    const participation = promptHints.participationHintEnabled ? formatParticipationV2(st, key) : '';
+    const participation = first && promptHints.participationHintEnabled ? formatParticipationV2(st, key) : '';
     const proactiveLine = promptHints.proactiveHintEnabled ? '有能接的话题就自然接一句。' : '';
     if (proactiveLine) guide.push(proactiveLine);
     if (first && cfg.socialV2?.memoryV2?.enabled !== false && cfg.socialV2?.affection?.enabled !== false
