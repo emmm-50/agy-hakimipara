@@ -29,6 +29,13 @@ import { EventEmitter } from 'node:events';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
+// SnowLuma 的 DataLine（我的电脑、手机、Pad）会出现在 OneBot 好友列表中。
+const SNOWLUMA_DATALINE_UIDS = new Set(['2113929217', '2113929218', '2113929219']);
+
+export function isSnowLumaVirtualFriendId(userId) {
+  return SNOWLUMA_DATALINE_UIDS.has(String(userId ?? '').trim());
+}
+
 export const ONEBOT_MODES = ['ws-reverse', 'ws', 'hybrid'];
 
 /** 主流 OneBot v11 框架接入预设清单（供控制台向导与后端校验共用） */
@@ -1322,8 +1329,11 @@ export class OneBotClient extends EventEmitter {
     return this.call('get_msg', { message_id: normId }, options);
   }
 
-  getFriendList(options) {
-    return this.call('get_friend_list', {}, options);
+  async getFriendList(options) {
+    const friends = await this.call('get_friend_list', {}, options);
+    return Array.isArray(friends)
+      ? friends.filter((friend) => !isSnowLumaVirtualFriendId(friend?.user_id))
+      : friends;
   }
 
   getGroupList(options) {

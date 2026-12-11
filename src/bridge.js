@@ -11,7 +11,7 @@ import { execFileSync, spawn as spawnDetached } from 'node:child_process';
 import { GEN1_ROLE_LINE_RE, parseRoleSections, roleCharStats, selectRoleText } from './role-card.js';
 import { createPromptAuditStore } from './prompt-audit.js';
 import { fileURLToPath } from 'node:url';
-import { OneBotClient, normalizeOneBotConfig, text } from './onebot-client.js';
+import { OneBotClient, isSnowLumaVirtualFriendId, normalizeOneBotConfig, text } from './onebot-client.js';
 import {
   DEFAULT_ONEBOT_LAUNCHER_CONFIG,
   createOneBotLauncher,
@@ -5551,7 +5551,7 @@ async function main() {
         const nextFriendMap = new Map();
         for (const f of friends) {
           const uid = String(f?.user_id ?? '').trim();
-          if (!uid) continue;
+          if (!uid || isSnowLumaVirtualFriendId(uid)) continue;
           const info = {
             user_id: uid,
             nickname: sanitizeDisplayName(f?.nickname ?? '', 40),
@@ -6339,7 +6339,7 @@ async function main() {
       if (req.method === 'GET' && url.pathname === '/api/memory-v2/avatar') {
         const uid = String(url.searchParams.get('uid') ?? '').trim();
         const asJson = url.searchParams.get('format') === 'json';
-        if (!/^\d{5,12}$/.test(uid)) {
+        if (!/^\d{5,12}$/.test(uid) || isSnowLumaVirtualFriendId(uid)) {
           if (asJson) sendJson({ ok: false, error: '无效 QQ 号' }, 404);
           else { res.writeHead(404); res.end(); }
           return;
@@ -12438,6 +12438,8 @@ async function main() {
                   const pst = key.startsWith('private:') ? getSocialV2State(key) : null;
                   const isPureFinishPunctuation = /^[。\.…·\s]+$/.test(cleanedPrivate);
                   const looksLikeInternalSummary = isPureFinishPunctuation || /(?:^(?:已收尾|进入潜水|本轮唤醒)|unreadCount|throughSeq|preSleepWait|qq_wait_for_messages|qq_set_wake_config|qq_mark_read|qq_send_message|私聊会话\s*private:|保持不打扰|无需回复)/i.test(cleanedPrivate);
+                  const looksLikeTechnicalError = /^(?:[⚠❌]\uFE0F?\s*)?(?:发送失败|调用失败|操作失败|未授权|Encountered error)/i.test(cleanedPrivate)
+                    || /(?:\bagent\s*token\b|会话令牌|\btoken\s*无效|\b403\s+Forbidden\b)/i.test(cleanedPrivate);
                   if (
                     key.startsWith('private:')
                     && !hadExplicitMarkRead
@@ -12446,6 +12448,7 @@ async function main() {
                     && (Array.isArray(pst?.unread) && pst.unread.length > 0)
                     && cleanedPrivate
                     && !looksLikeInternalSummary
+                    && !looksLikeTechnicalError
                   ) {
                     if (!shouldBlockSilentReply(key)) {
                       log(`[reserved2] 私聊未调发送工具，自动兜底转发文本回复 (${key}) ${cleanedPrivate.length} 字`);
