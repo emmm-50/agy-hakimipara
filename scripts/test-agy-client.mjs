@@ -18,8 +18,6 @@ import {
 } from '../src/agy-client.js';
 import { evaluateClientHook, resolveNormalSessionPolicy, SANDBOX_PROMPT_MARKER } from '../hooks/client-guard.mjs';
 import {
-  buildFirstTurnSystemEnvelope,
-  buildFollowUpEnvelope,
   discoverClientLanguageServer,
   executeClientLsTurn,
   extractConversationId,
@@ -1043,7 +1041,7 @@ process.stdin.on('end', () => {
     }
   });
 
-  await test('client-ls resilience: fake HTTP-200 port filtering, empty CreateConversation -> StartCascade fallback & unknown-model self-heal', async () => {
+  await test('client-ls resilience: ignore reused HTTP-200 ports and avoid resubmitting an unconfirmed conversation', async () => {
     // 1. Unit checks for heterogenous ID extraction & model normalization
     assert.equal(extractConversationId({ conversation: { id: 'c-1' } }), 'c-1');
     assert.equal(extractConversationId({ id: 'c-top' }), 'c-top');
@@ -1102,7 +1100,7 @@ process.stdin.on('end', () => {
       'Agent execution terminated due to error. (failed to construct executor: plan model not specified) [code=2]'
     );
 
-    // 2. End-to-end resilience: fake port 59999 returns HTTP 200 HTML; real port 58888 returns HTTP 200 {} on CreateConversation -> falls back to StartCascade + GetCascadeTrajectory!
+    // 2. Ignore the HTML endpoint, then handle an empty JSON response without sending the prompt twice.
     const fakeHome2 = path.join(tmpDir, 'fake-home-resilience');
     const daemonDir2 = path.join(fakeHome2, '.gemini', 'antigravity', 'daemon');
     fs.mkdirSync(daemonDir2, { recursive: true });
@@ -1115,9 +1113,8 @@ process.stdin.on('end', () => {
     fs.utimesSync(oldFile, nowSec - 10, nowSec - 10);
     fs.utimesSync(fakeNewerFile, nowSec, nowSec);
 
-    let trajPollCount = 0;
     const calledMethods = [];
-    const mockResilientFetch = async (url, init = {}) => {
+    const mockResilientFetch = async (url) => {
       const u = String(url);
       // Port 59999 simulates a hijacked/reused port serving SPA HTML 200 OK for every route
       if (u.includes(':59999/')) {
@@ -1129,10 +1126,9 @@ process.stdin.on('end', () => {
         };
       }
 
-      const body = init.body ? JSON.parse(init.body) : {};
       const parts = u.split('/');
       const method = `${parts[parts.length - 2].split('.').pop()}/${parts[parts.length - 1]}`;
-      calledMethods.push({ method, body });
+      calledMethods.push(method);
 
       const jsonRes = (obj, status = 200) => ({
         ok: status >= 200 && status < 300,
@@ -1154,65 +1150,10 @@ process.stdin.on('end', () => {
         });
       }
       if (method === 'ConversationService/CreateConversation') {
-        // Exact reproduction of user bug report: HTTP 200 OK with empty object (no conversation.id)!
         return jsonRes({});
       }
-      if (method === 'LanguageServerService/StartCascade') {
-        return jsonRes({ cascadeId: 'fallback-cascade-777' });
-      }
-      if (method === 'LanguageServerService/SendUserCascadeMessage') {
-        if (!body?.cascadeConfig?.plannerConfig?.requestedModel?.model) {
-          throw new Error('SendUserCascadeMessage MUST pass cascadeConfig.plannerConfig.requestedModel on StartCascade!');
-        }
-        trajPollCount = 0;
-        return jsonRes({});
-      }
-      if (method === 'ConversationService/GetConversation') {
-        return jsonRes({ error: 'unimplemented' }, 501);
-      }
-      if (method === 'LanguageServerService/GetCascadeTrajectory') {
-        trajPollCount += 1;
-        return jsonRes({
-          status: trajPollCount === 1 ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE',
-          trajectory: {
-            cascadeId: 'fallback-cascade-777',
-            steps: [
-              { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
-              {
-                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
-                metadata: {
-                  generatorModel: 'gemini-3-flash',
-                  modelUsage: { inputTokens: 500, cacheReadInputTokens: 100, outputTokens: 25 },
-                },
-                plannerResponse: {
-                  thinking: '正在走 StartCascade 兜底通道回复',
-                  toolCalls: [
-                    {
-                      id: 'tc-fb-1',
-                      name: 'call_mcp_tool',
-                      argumentsJson: JSON.stringify({
-                        ServerName: 'agy-hakimipara_onebot',
-                        ToolName: 'qq_send_message',
-                        Arguments: { key: 'private:12345', messages: '兜底成功喵！' },
-                      }),
-                    },
-                  ],
-                },
-              },
-              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_DONE' },
-              {
-                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
-                metadata: {
-                  generatorModel: 'gemini-3-flash',
-                  modelUsage: { inputTokens: 550, cacheReadInputTokens: 500, outputTokens: 15 },
-                },
-                plannerResponse: {
-                  response: 'StartCascade 全程无感自愈完成',
-                },
-              },
-            ],
-          },
-        });
+      if (method === 'ConversationService/ListConversations') {
+        return jsonRes({ conversations: [] });
       }
       return jsonRes({}, 200);
     };
@@ -1220,9 +1161,7 @@ process.stdin.on('end', () => {
     const ep = await discoverClientLanguageServer({ force: true, fetchImpl: mockResilientFetch, homeDir: fakeHome2 });
     assert.equal(ep?.address, '127.0.0.1:58888', 'Must reject HTTP-200 HTML fake port 59999 and select real LS 58888');
 
-    const seenCalls = [];
-    const diagLogs = [];
-    const turnOut = await executeClientLsTurn({
+    await assert.rejects(executeClientLsTurn({
       workspaceDir: tmpDir,
       stateDir: path.join(tmpDir, 'resilience-state'),
       sessionKey: 'private:12345',
@@ -1231,19 +1170,11 @@ process.stdin.on('end', () => {
       fetchImpl: mockResilientFetch,
       homeDir: fakeHome2,
       pollIntervalMs: 20,
-      log: (m) => diagLogs.push(m),
-      onToolCall: (_step, name, info) => seenCalls.push({ name, info }),
-    });
-
-    assert.equal(turnOut.conversationId, 'fallback-cascade-777');
-    assert.equal(turnOut.response, 'StartCascade 全程无感自愈完成');
-    assert.equal(seenCalls.length, 1);
-    assert.equal(seenCalls[0].info.parameters.ToolName, 'qq_send_message');
-    assert.equal(turnOut.usage.input_tokens, 1050);
-    assert.equal(turnOut.usage.output_tokens, 40);
-    assert.ok(diagLogs.some((l) => l.includes('StartCascade')), 'Must log Stage 1 -> Stage 2 fallback diagnostics to bridge.log');
-    const sendCall = calledMethods.find((c) => c.method === 'LanguageServerService/SendUserCascadeMessage');
-    assert.deepEqual(sendCall?.body?.cascadeConfig?.plannerConfig?.requestedModel, { model: 'MODEL_PLACEHOLDER_PUBLIC_PRO' });
+    }), { submitUncertain: true });
+    assert.equal(calledMethods.filter((method) => method === 'ConversationService/CreateConversation').length, 1);
+    assert.ok(calledMethods.includes('ConversationService/ListConversations'));
+    assert.ok(!calledMethods.includes('LanguageServerService/StartCascade'));
+    assert.ok(!calledMethods.includes('LanguageServerService/SendUserCascadeMessage'));
   });
 
   await test('client-ls follow-up: preserves session model without cascadeConfig & self-heals unpersisted trajectory executor errors', async () => {
@@ -2224,15 +2155,6 @@ process.stdin.on('end', () => {
   });
 
   await test('Thinking Guard trips and cancels runaway reasoning on impossible math proofs without hanging', async () => {
-    const sample = '【会话令牌】tok\n\n用户消息：证明哥德巴赫猜想';
-    const firstEnv = buildFirstTurnSystemEnvelope('', sample);
-    const followEnv = buildFollowUpEnvelope(sample);
-    assert.ok(firstEnv.includes('哥德巴赫猜想') && firstEnv.includes('P≠NP'));
-    assert.ok(firstEnv.includes('SKILL.md') && firstEnv.includes('生成视频'));
-    assert.ok(followEnv.includes('猜想证明'));
-    assert.ok(followEnv.includes('SKILL.md') && followEnv.includes('生成视频'));
-    assert.ok(followEnv.length - sample.length < 400, 'follow-up envelope must stay within token budget');
-
     const { decide: decideGuard } = await import('../cat-workspace/.agents/plugins/qq-cat-runtime/guard-hook.mjs');
     const skillDeny = decideGuard({
       toolCall: {

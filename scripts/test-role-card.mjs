@@ -95,27 +95,18 @@ test('统计与小节报告可用于控制台预览', () => {
 });
 
 test('真实人格卡可用，且筛选不丢公共内容', () => {
-  const file = new URL('../roles/小猫.md', import.meta.url);
+  const file = new URL('../roles/贴吧老哥.md', import.meta.url);
   const raw = fs.readFileSync(file, 'utf8');
-  const v2 = selectRoleText(raw, 'v2');
-  const v1 = selectRoleText(raw, 'v1');
-  assert.ok(v2.length > 0 && v1.length > 0);
-  // 人设部分两种模式都必须保留
-  for (const text of [v1, v2]) {
-    assert.match(text, /小猫/);
+  for (const mode of ['v1', 'v2']) {
+    const text = selectRoleText(raw, mode);
+    assert.match(text, /贴吧老哥/);
     assert.match(text, /AI 味|去 AI 味/);
   }
-  // 二代注入的文本里不应再出现一代的分条机制
-  assert.doesNotMatch(v2, /空格分隔（例如|\[SILENT\]/);
+  assert.doesNotMatch(selectRoleText(raw, 'v2'), /\[SILENT\]/);
 
-  const broFile = new URL('../roles/贴吧老哥.md', import.meta.url);
-  const broRaw = fs.readFileSync(broFile, 'utf8');
-  assert.match(selectRoleText(broRaw, 'v2'), /贴吧老哥/);
-  assert.doesNotMatch(selectRoleText(broRaw, 'v2'), /\[SILENT\]/);
-
-  // 显式验证 Windows CRLF (\r\n) 换行符下标题与分代标记依然 100% 正常解析
-  const crlfCard = raw.replace(/\r?\n/g, '\r\n');
-  assert.doesNotMatch(selectRoleText(crlfCard, 'v2'), /空格分隔（例如|\[SILENT\]/);
+  // 用已有分代卡片覆盖 Windows CRLF。
+  const crlfCard = CARD.replace(/\n/g, '\r\n');
+  assert.equal(selectRoleText(crlfCard, 'v2'), selectRoleText(CARD, 'v2'));
 });
 
 test('inspectRoleV2Filter 精准识别一代指令行、〔一代〕小节与超上限截断行', () => {

@@ -1,5 +1,5 @@
 /**
- * Bilibili 扫码连接、WBI 签名、看片互动、游标防重放与安全守卫离线单元测试
+ * Bilibili 扫码连接、WBI 签名、看片互动与游标防重放离线单元测试
  */
 
 import assert from 'node:assert/strict';
@@ -19,7 +19,6 @@ import {
 } from '../src/bili-client.js';
 import { renderQrDataUrl, renderQrPng } from '../src/bili-qr.js';
 import { SENSITIVE_RE } from '../src/sensitive.js';
-import { decide } from '../cat-workspace/.agents/plugins/qq-cat-runtime/guard-hook.mjs';
 
 const TEST_WBI_IMG = {
   img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
@@ -430,14 +429,7 @@ try {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
-// 5. PreToolUse 安全守卫对 bili_* 放行且继续拦截高危本机工具
-{
-  assert.equal(decide({ toolCall: { name: 'bili_read_video', args: { target: 'BV1GJ411x7h7' } } }).decision, 'allow');
-  assert.equal(decide({ toolCall: { name: 'mcp_agy-hakimipara_onebot_bili_send_dm', args: {} } }).decision, 'allow');
-  assert.equal(decide({ toolCall: { name: 'run_command', args: { CommandLine: 'whoami' } } }).decision, 'deny');
-}
-
-// 6. 逛 B 站多目标分享解析与配置归一化
+// 5. 逛 B 站多目标分享解析与配置归一化
 {
   const p1 = parseRoamShareTargets('group：223344， 群: 223344; qq：100001, 私聊 : 998877, bili-dm, 123456, bad_target');
   assert.deepEqual(p1.targets, ['group:223344', 'private:100001', 'private:998877', 'bili-dm']);
