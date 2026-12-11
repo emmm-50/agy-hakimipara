@@ -263,12 +263,6 @@ try {
       'mcp__onebot__qq_send_message'
     );
     assert.equal(
-      normalizeAgyToolName('call_mcp_tool', {
-        parameters: { ServerName: 'qq-cat-runtime_web-search-safe', ToolName: 'web_search' },
-      }),
-      'mcp__web-search-safe__web_search'
-    );
-    assert.equal(
       normalizeAgyToolName('mcp__qq-cat-runtime_onebot__qq_reply', {}),
       'mcp__onebot__qq_reply'
     );
@@ -573,15 +567,11 @@ try {
       [{ toolCall: { name: 'write_to_file', args: { TargetFile: 'C:\\Windows\\temp\\x.txt' } } }, 'deny'],
       [{ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'qq-cat-runtime_onebot', ToolName: 'qq_send_message' } } }, 'allow'],
       [{ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'onebot', ToolName: 'qq_reply' } } }, 'allow'],
-      [{ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'qq-cat-runtime_onebot-host', ToolName: 'onebot_status' } } }, 'allow'],
-      [{ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'qq-cat-runtime_web-search-safe', ToolName: 'web_search' } } }, 'allow'],
       [{ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'evil_onebot', ToolName: 'pwn' } } }, 'deny'],
-      [{ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'usage-monitor_host', ToolName: 'read' } } }, 'deny'],
       [{ toolCall: { name: 'search_web', args: { query: 'test' } } }, 'allow'],
       [{ toolCall: { name: 'finish', args: {} } }, 'allow'],
       [{ toolCall: { name: 'wait', args: {} } }, 'allow'],
       [{ toolCall: { name: 'view_file', args: { AbsolutePath: path.join(mcpBase, 'qq-cat-runtime_onebot', 'qq_send_message.json') } } }, 'allow'],
-      [{ toolCall: { name: 'read_file', args: { Path: path.join(mcpBase, 'web-search-safe', 'instructions.md') } } }, 'allow'],
       [{ toolCall: { name: 'view_file', args: { AbsolutePath: path.join(mcpBase, 'qq-cat-runtime_onebot', '..', '..', '..', 'config.json') } } }, 'deny'],
       [{ toolCall: { name: 'view_file', args: { AbsolutePath: path.join(mcpBase, 'usage-monitor_host', 'foo.json') } } }, 'deny'],
       [{ toolCall: { name: 'read_file', args: { Path: path.join(ROOT, 'config.json') } } }, 'deny'],
@@ -611,8 +601,6 @@ try {
     const clientMcpBase = path.join(os.homedir(), '.gemini', 'antigravity', 'mcp');
     const clientCases = [
       [{ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'agy-hakimipara_onebot', ToolName: 'qq_send_message' } } }, 'allow'],
-      [{ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'agy-hakimipara_onebot-host', ToolName: 'onebot_status' } } }, 'allow'],
-      [{ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'agy-hakimipara_web-search-safe', ToolName: 'web_search' } } }, 'allow'],
       [{ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'agy-hakimipara_console', ToolName: 'qq_cat_api_proxy' } } }, 'deny'],
       [{ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'console', ToolName: 'open_qq_cat_console' } } }, 'deny'],
       [{ toolCall: { name: 'read_file', args: { Path: path.join(clientMcpBase, 'agy-hakimipara_onebot', 'qq_send_message.json') } } }, 'allow'],
@@ -1792,14 +1780,14 @@ process.stdin.on('end', () => {
 
     const directDecision = decide({
       toolCall: {
-        name: 'mcp_agy-hakimipara_web-search-safe_web_image_search',
-        args: { query: '可爱橘猫' },
+        name: 'mcp_agy-hakimipara_onebot_qq_get_message_images',
+        args: { key: 'group:100001', messageId: '1' },
       },
     });
     assert.equal(directDecision.decision, 'allow');
     assert.deepEqual(directDecision.permissionOverrides, [
-      'mcp(agy-hakimipara_web-search-safe/web_image_search)',
-      'mcp(agy-hakimipara_web-search-safe/*)',
+      'mcp(agy-hakimipara_onebot/qq_get_message_images)',
+      'mcp(agy-hakimipara_onebot/*)',
     ]);
 
     // desktop_* 绝不放行

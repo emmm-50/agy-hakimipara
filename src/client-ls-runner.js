@@ -923,15 +923,24 @@ function isQqPrompt(text) {
   return /【会话令牌】|qq_mark_read|qq_send_message/.test(String(text ?? ''));
 }
 
-// Give a confirmed long-running tool its own budget, without inflating chat turns.
-export function agyToolWaitMs(rawName, args = {}, imageToolTimeoutMs = 180_000) {
-  const name = rawName === 'call_mcp_tool'
+function resolveToolCallName(rawName, args) {
+  return rawName === 'call_mcp_tool'
     ? String(args.ToolName || args.toolName || args.tool_name || '')
     : rawName;
+}
+
+function isImageSubagentCall(name, params) {
+  return /(?:^|_)(?:invoke_subagent|run_subagent)$/.test(name)
+    && [params.TypeName, params.typeName, params.type_name, params.agent, params.agentName,
+      params.AgentName, params.agentType, params.subagent_type].some((value) => String(value ?? '').trim() === 'image-generator');
+}
+
+// Give a confirmed long-running tool its own budget, without inflating chat turns.
+export function agyToolWaitMs(rawName, args = {}, imageToolTimeoutMs = 180_000) {
+  const name = resolveToolCallName(rawName, args);
   const params = args.Arguments || args.arguments || args;
   if (/(?:^|_)qq_codex_generate_image$|^generate_image$/.test(name)
-    || (/(?:^|_)(?:invoke_subagent|run_subagent)$/.test(name)
-      && [params.agent, params.agentName, params.AgentName, params.agentType, params.subagent_type].includes('image-generator'))) {
+    || isImageSubagentCall(name, params)) {
     return Math.max(0, Number(imageToolTimeoutMs) || 0);
   }
   if (/(?:^|_)qq_wait_for_messages$/.test(name)) {
@@ -1340,6 +1349,9 @@ export async function executeClientLsTurn({
   let totalThinkingTokens = 0;
   let lastStepPromptTokens = 0;
   let actualModel = effectiveModel;
+  let imageCallbackDeadline = 0;
+  let waitingForImageCallback = false;
+  const imageCallbackWaitMs = Math.min(120_000, Math.max(0, Number(imageToolTimeoutMs) || 0));
 
   const tripThinkingGuard = (stepIdx, chars, startedAt) => {
     if (thinkingGuardReason) return;
@@ -1445,9 +1457,15 @@ export async function executeClientLsTurn({
           const syntheticStep = stepNo * 100 + i + 1;
           const rawName = String(tc.name || '');
           const argsObj = tc.args && typeof tc.args === 'object' ? tc.args : {};
+          const imageSubagent = isImageSubagentCall(rawName, argsObj);
+          if (imageSubagent && imageCallbackWaitMs > 0) {
+            imageCallbackDeadline = Date.now() + imageCallbackWaitMs;
+          } else if (/(?:^|_)qq_(?:send_generated_image|codex_generate_image)$/.test(resolveToolCallName(rawName, argsObj))) {
+            imageCallbackDeadline = 0;
+          }
           onToolCall?.(syntheticStep, rawName, { name: rawName, parameters: argsObj });
           const toolBudget = agyToolWaitMs(rawName, argsObj, imageToolTimeoutMs);
-          pendingToolBatch.push({ syntheticStep, rawName, deadline: toolBudget > 0 ? Date.now() + toolBudget : 0 });
+          pendingToolBatch.push({ syntheticStep, rawName, imageSubagent, deadline: toolBudget > 0 ? Date.now() + toolBudget : 0 });
         }
 
         const usage = normalizeAgyUsage(entry.usage || entry, actualModel);
@@ -1477,6 +1495,7 @@ export async function executeClientLsTurn({
           || /Encountered error|permission_denied|blocked by hook|not found|无法执行/i.test(outputText);
         if (pendingToolBatch.length > 0) {
           const item = pendingToolBatch.shift();
+          if (isError && item.imageSubagent) imageCallbackDeadline = 0;
           if (isError && item.rawName === 'call_mcp_tool' && !mcpRefreshTriggeredInTurn && shouldRefreshMcpOnToolError(outputText)) {
             mcpRefreshTriggeredInTurn = true;
             log(`[client-ls] 本轮 call_mcp_tool 触发 MCP 连接/服务异常（${outputText.slice(0, 120)}），已自动触发客户端 MCP 刷新自愈…`);
@@ -1612,6 +1631,10 @@ export async function executeClientLsTurn({
       if (runState === 'RUN_STATE_RUNNING' || waitingApproval) {
         sawRunningOrNewStep = true;
         idlePollsAfterNewUserInput = 0;
+        if (waitingForImageCallback) {
+          waitingForImageCallback = false;
+          imageCallbackDeadline = 0;
+        }
         if (!waitingApproval && !unarchivedForApproval) {
           if (!wasCreatedFresh && !followUpRunningReArchived) {
             followUpRunningReArchived = true;
@@ -1637,6 +1660,15 @@ export async function executeClientLsTurn({
           // 再读一次落盘末尾，确保最后一个 PLANNER_RESPONSE 完整写入
           await sleep(80);
           consumeAvailableSteps(latestTrajSteps);
+          if (!lastSystemError && Date.now() < Math.min(imageCallbackDeadline, absoluteMaxDeadline)) {
+            if (!waitingForImageCallback) {
+              log('[client-ls] 生图子任务已派发，继续监听客户端回调');
+              waitingForImageCallback = true;
+            }
+            idleDeadline = Math.max(idleDeadline, imageCallbackDeadline);
+            await sleep(pollIntervalMs);
+            continue;
+          }
           break;
         }
         idlePollsAfterNewUserInput += 1;
