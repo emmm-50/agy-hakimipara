@@ -10721,9 +10721,6 @@ async function main() {
         break;
       }
     }
-    if (String(reason || '').startsWith('speakerProb:')) {
-      guide.push('本轮由重点关注发言人触发，不必拘泥于“没点名就潜水”，优先用熟人损友的轻松语气自然接一句或轻打趣（点到为止、不带真刺不硬怼）；若看到有人挤兑/欺负她或她圆不回来，别潜水，按角色卡顺手撑腰兜底（普通无关闲聊接不上再潜水）。');
-    }
     const contextQuery = extractContextQueryV2(st, triggerSeq);
     const speaker = trigger || lastIncoming;
     const rawSqliteMem = cfg.socialV2?.memoryV2?.enabled !== false ? sqliteMemory.buildPromptInjection({

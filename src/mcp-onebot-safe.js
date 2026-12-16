@@ -1505,7 +1505,7 @@ if (cfg.socialV2?.tools?.getImages !== false) {
           const unreadLines = data.latestUnread
             .map((u) => `[seq=${u.seq ?? '?'}] ${u.sender || '群友'}: ${u.text || ''}`)
             .join('\n');
-          headerText += `\n\n【最新未读预览（共 ${data.unreadCount ?? data.latestUnread.length} 条，已展示的连续水位 readThroughSeq=${data.readThroughSeq}）】\n${unreadLines}\n需要补齐未读时调用 qq_get_unread_messages(afterSeq=${data.readThroughSeq})。`;
+          headerText += `\n\n【取图期间新未读（${data.unreadCount ?? data.latestUnread.length} 条，readThroughSeq=${data.readThroughSeq}）】\n${unreadLines}\n需补齐时调 qq_get_unread_messages(afterSeq=${data.readThroughSeq})。`;
         }
         content.unshift({ type: 'text', text: headerText });
         return { content };

@@ -1970,10 +1970,14 @@ export function createSocialV2MediaRoutes(ctx) {
       try {
         const images = media.length ? await ctx.fetchMediaData(media, budget) : [];
         const v2State = agentToken && ctx.v2ToolEnabled('getUnread') && ctx.socialV2?.conversations?.get(key);
-        const unreadSummary = v2State?.unread?.length ? {
-          unreadCount: v2State.unread.length,
-          readThroughSeq: ctx.readThroughSeqV2(v2State),
-          latestUnread: v2State.unread.slice(-5).map((m) => ({
+        const readThroughSeq = v2State ? ctx.readThroughSeqV2(v2State) : 0;
+        const newUnread = v2State?.unread?.length
+          ? v2State.unread.filter((m) => Number(m?.seq) > readThroughSeq)
+          : [];
+        const unreadSummary = newUnread.length ? {
+          unreadCount: newUnread.length,
+          readThroughSeq,
+          latestUnread: newUnread.slice(-5).map((m) => ({
             seq: m?.seq,
             sender: m?.sender || '',
             text: String(m?.text || m?.plain || '').slice(0, 120),

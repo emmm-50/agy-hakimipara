@@ -3052,3 +3052,61 @@ test('P0/P2 regressions: wakeMemAdded scope, Claude cold-cache usage & direct-re
   });
   assert.deepEqual(classifyDirectReplyV2('1\n2\n3\n4\n5', 4).messages, ['1\n2\n3\n4\n5']);
 });
+
+test('Prompt & media dedup: no repeated speakerProb boilerplate & /api/images/message filters unread > readThroughSeq', async () => {
+  const bridgeSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'bridge.js'), 'utf8');
+  assert.equal(bridgeSrc.includes('本轮由重点关注发言人触发'), false, 'speakerProb wake should not repeat verbose boilerplate');
+
+  const { createSocialV2MediaRoutes } = await import('../src/routes/social-v2-media.js');
+  const conversations = new Map([[
+    'group:12345',
+    {
+      unread: [
+        { seq: 10, sender: 'Alice', text: 'already shown 1', time: 1000 },
+        { seq: 11, sender: 'Bob', text: 'already shown 2', time: 2000 },
+      ],
+    },
+  ]]);
+  let watermark = 11;
+  const handle = createSocialV2MediaRoutes({
+    cfg: {},
+    currentMode: 'reserved2',
+    agentTokenOk: (k, t) => k === 'group:12345' && t === 'tok-ok',
+    modeAllowed: () => true,
+    v2ToolEnabled: (name) => name === 'getImages' || name === 'getUnread',
+    findMessageMedia: () => [{ kind: 'image', index: 1, url: 'https://example.invalid/a.jpg' }],
+    fetchMediaData: async () => [{ kind: 'image', index: 1, mimeType: 'image/jpeg', data: 'abc' }],
+    socialV2: { conversations },
+    readThroughSeqV2: () => watermark,
+    log: () => {},
+  });
+  const fakeRes = { once() {}, off() {} };
+
+  // Case 1: 没有超过 readThroughSeq 的新未读 -> 不应附带 latestUnread
+  let out1 = null;
+  const h1 = await handle(
+    { method: 'GET', headers: { 'x-agent-token': 'tok-ok' } },
+    fakeRes,
+    new URL('http://127.0.0.1:3120/api/images/message?key=group%3A12345&messageId=99'),
+    { sendJson: (obj) => { out1 = obj; } }
+  );
+  assert.equal(h1, true);
+  assert.equal(out1?.ok, true);
+  assert.equal(out1?.latestUnread, undefined);
+  assert.equal(out1?.unreadCount, undefined);
+
+  // Case 2: 取图期间新进 seq=12 -> 只返回 seq > 11 的新未读，不重复 10/11
+  conversations.get('group:12345').unread.push({ seq: 12, sender: 'Carol', text: 'brand new msg', time: 3000 });
+  let out2 = null;
+  const h2 = await handle(
+    { method: 'GET', headers: { 'x-agent-token': 'tok-ok' } },
+    fakeRes,
+    new URL('http://127.0.0.1:3120/api/images/message?key=group%3A12345&messageId=99'),
+    { sendJson: (obj) => { out2 = obj; } }
+  );
+  assert.equal(h2, true);
+  assert.equal(out2?.ok, true);
+  assert.equal(out2?.unreadCount, 1);
+  assert.equal(out2?.readThroughSeq, 11);
+  assert.deepEqual(out2?.latestUnread?.map((m) => m.seq), [12]);
+});
