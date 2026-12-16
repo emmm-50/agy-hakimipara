@@ -1792,7 +1792,7 @@ function lastTranscriptPromptTokens(data, discardFirstLine = false) {
     if (!line.includes('"PLANNER_RESPONSE"')) continue;
     const entry = parseTranscriptLine(line);
     if (entry?.type === 'PLANNER_RESPONSE') {
-      const tokens = agyPromptTokens(normalizeAgyUsage(entry.usage || entry));
+      const tokens = agyPromptTokens(normalizeAgyUsage(entry.usage || entry, entry.model));
       return tokens;
     }
   }

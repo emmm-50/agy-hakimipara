@@ -3004,3 +3004,51 @@ test('message-merge: sliding debounce wait, maxWaitMs cap, and immediate system 
   const r3 = computeMessageMergeDelay({ nowMs: t0 + 5980, firstMessageAt: t0, waitMs: 2000, maxWaitMs: 6000 });
   assert.deepEqual(r3, { delayMs: 0, reset: false, capped: true });
 });
+
+test('P0/P2 regressions: wakeMemAdded scope, Claude cold-cache usage & direct-reply classifier', async () => {
+  // 1) wakeMemAdded 必须声明在 if (opts.wakeReason) 外层，防止投递后 ReferenceError 跳过已读回执与记忆去重
+  const bridgeSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'bridge.js'), 'utf8');
+  const deliverIdx = bridgeSrc.indexOf('async function deliverPromptNow(');
+  const deliverEnd = bridgeSrc.indexOf('function deliverPrompt(', deliverIdx);
+  assert.ok(deliverIdx > 0 && deliverEnd > deliverIdx);
+  const deliverSlice = bridgeSrc.slice(deliverIdx, deliverEnd);
+  const declPos = deliverSlice.indexOf('let wakeMemAdded');
+  const ifWakePos = deliverSlice.indexOf('if (opts.wakeReason)');
+  const refPos = deliverSlice.indexOf('Array.isArray(wakeMemAdded)');
+  assert.ok(declPos > 0 && ifWakePos > declPos && refPos > ifWakePos, 'wakeMemAdded must be declared before if (opts.wakeReason)');
+  assert.doesNotMatch(deliverSlice, /const wakeMemAdded\s*=/);
+
+  // 2) Claude 模型冷缓存 input_tokens >= cache_read_tokens 时不可误减 cache_read_tokens
+  const { normalizeAgyUsage, agyPromptTokens } = await import('../src/core/agy-usage.js');
+  const claudeCold = normalizeAgyUsage({
+    input_tokens: 18090,
+    cache_read_tokens: 9148,
+    output_tokens: 313,
+    total_tokens: 18403,
+  }, 'claude-sonnet-5-5-medium');
+  assert.equal(claudeCold.inputTokens, 18090);
+  assert.equal(claudeCold.cacheReadTokens, 9148);
+  assert.equal(agyPromptTokens(claudeCold), 27238);
+  assert.equal(claudeCold.total_tokens, 27551);
+
+  // 3) P2 直出分类器：正常文本、换行分条、[SILENT]、纯句号与内部状态汇报隔离
+  const helperStart = bridgeSrc.indexOf('const SILENT_MARKER =');
+  const helperEnd = bridgeSrc.indexOf('function classifyDirectReplyV2(', helperStart);
+  assert.ok(helperStart > 0 && helperEnd > helperStart);
+  const fnEnd = bridgeSrc.indexOf('\n}', helperEnd) + 2;
+  const factory = new Function(`${bridgeSrc.slice(helperStart, fnEnd)}; return { classifyDirectReplyV2 };`);
+  const { classifyDirectReplyV2 } = factory();
+
+  assert.equal(classifyDirectReplyV2('[SILENT]').kind, 'silent');
+  assert.equal(classifyDirectReplyV2('  [silent] \n').kind, 'silent');
+  assert.equal(classifyDirectReplyV2('。').kind, 'internal');
+  assert.equal(classifyDirectReplyV2('...').kind, 'internal');
+  assert.equal(classifyDirectReplyV2('已收尾，进入潜水。').kind, 'internal');
+  assert.equal(classifyDirectReplyV2('Encountered error in step execution: 403').kind, 'internal');
+  assert.deepEqual(classifyDirectReplyV2('归来了。\n行了，回来上班了。'), {
+    kind: 'reply',
+    cleaned: '归来了。\n行了，回来上班了。',
+    messages: ['归来了。', '行了，回来上班了。'],
+  });
+  assert.deepEqual(classifyDirectReplyV2('1\n2\n3\n4\n5', 4).messages, ['1\n2\n3\n4\n5']);
+});

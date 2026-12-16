@@ -85,6 +85,7 @@ export function createSocialV2CoreRoutes(ctx) {
 
   const CUSTOM_PRESET_V2_KEYS = [
     'enabled',
+    'directReplyEnabled',
     'provideRecommendations',
     'autoReplyCheckMs',
     'tools',
@@ -461,6 +462,7 @@ export function createSocialV2CoreRoutes(ctx) {
         merged.silenceJudge = ctx.silenceJudge.updateConfig({ ...(current.silenceJudge ?? {}), ...body.silenceJudge });
       }
       if (merged.enabled !== undefined) merged.enabled = merged.enabled === true;
+      if (merged.directReplyEnabled !== undefined) merged.directReplyEnabled = merged.directReplyEnabled === true;
       if (merged.provideRecommendations !== undefined) merged.provideRecommendations = merged.provideRecommendations === true;
       if (merged.agentPreset !== undefined) merged.agentPreset = String(merged.agentPreset ?? '');
       if (body.customPreset === undefined) {

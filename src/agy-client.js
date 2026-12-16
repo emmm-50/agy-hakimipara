@@ -574,6 +574,7 @@ export class AgyApiClient {
         turnSeq: Number.isFinite(Number(rec.turnSeq)) ? Number(rec.turnSeq) : 0,
         convTurns: Number.isFinite(Number(rec.convTurns)) ? Number(rec.convTurns) : 0,
         lastPromptTokens: restoredPromptTokens,
+        failedTurnsSinceLastSuccess: Number.isFinite(Number(rec.failedTurnsSinceLastSuccess)) ? Number(rec.failedTurnsSinceLastSuccess) : 0,
         lastTurnEndedAt: Number.isFinite(Number(rec.lastTurnEndedAt)) ? Number(rec.lastTurnEndedAt) : 0,
         rotationCount: Number.isFinite(Number(rec.rotationCount)) ? Number(rec.rotationCount) : 0,
         lastRotationReason: typeof rec.lastRotationReason === 'string' ? rec.lastRotationReason : '',
@@ -601,6 +602,7 @@ export class AgyApiClient {
         turnSeq: s.turnSeq || 0,
         convTurns: s.convTurns || 0,
         lastPromptTokens: s.lastPromptTokens || 0,
+        failedTurnsSinceLastSuccess: s.failedTurnsSinceLastSuccess || 0,
         lastTurnEndedAt: s.lastTurnEndedAt || 0,
         rotationCount: s.rotationCount || 0,
         lastRotationReason: s.lastRotationReason || '',
@@ -744,6 +746,7 @@ export class AgyApiClient {
     s.conversationModel = null;
     s.convTurns = 0;
     s.lastPromptTokens = 0;
+    s.failedTurnsSinceLastSuccess = 0;
     s.rotationCount = (Number(s.rotationCount) || 0) + 1;
     s.lastRotationReason = String(reason || 'manual_compact');
     s.updatedAt = Date.now();
@@ -782,6 +785,14 @@ export class AgyApiClient {
     const lastEnd = Number(s.lastTurnEndedAt) || Number(s.updatedAt) || 0;
     const idleMin = lastEnd > 0 ? Math.max(0, (nowMs - lastEnd) / 60_000) : 0;
 
+    if (cg.idleResetMinutes > 0 && idleMin >= cg.idleResetMinutes && promptTokens < cg.idleMinTokens && !this._hasCustomSpawn) {
+      const probed = probeTranscriptLastPromptTokens(s.conversationId, this._homeDir);
+      if (probed > promptTokens) {
+        promptTokens = probed;
+        s.lastPromptTokens = probed;
+      }
+    }
+
     if (cg.maxContextTokens > 0 && promptTokens >= cg.maxContextTokens) {
       return this.rotateSessionConversation(sessionId, `上下文达 ${(promptTokens / 1000).toFixed(1)}k ≥ 上限 ${(cg.maxContextTokens / 1000).toFixed(0)}k`);
     }
@@ -790,6 +801,9 @@ export class AgyApiClient {
     }
     if (cg.idleResetMinutes > 0 && idleMin >= cg.idleResetMinutes && promptTokens >= cg.idleMinTokens) {
       return this.rotateSessionConversation(sessionId, `空闲 ${Math.round(idleMin)} 分钟防缓存过期全价重算 (${(promptTokens / 1000).toFixed(1)}k)`);
+    }
+    if (cg.idleResetMinutes > 0 && idleMin >= cg.idleResetMinutes && Number(s.failedTurnsSinceLastSuccess) > 0) {
+      return this.rotateSessionConversation(sessionId, `空闲 ${Math.round(idleMin)} 分钟且含 ${s.failedTurnsSinceLastSuccess} 次失败残骸，换新会话防冷重算`);
     }
     return { rotated: false };
   }
@@ -2263,9 +2277,12 @@ export class AgyApiClient {
             handleNdjsonLine(line);
             if (!settled) resetIdleTimer();
             if (finalResult) {
-              // 对常驻 stream-json 进程的累计 usage / duration_seconds 计算精确单轮差分（参考官方 headless.md 规范）
-              if (finalResult.usage && typeof finalResult.usage === 'object') {
-                const usage = normalizeAgyUsage(finalResult.usage);
+              const stCode = String(finalResult.status || 'SUCCESS').toUpperCase();
+              const failedTurn = stCode !== 'SUCCESS';
+              // 对常驻 stream-json 进程的累计 usage / duration_seconds 计算精确单轮差分（参考官方 headless.md 规范）；
+              // 失败/配额耗尽回合的 result.usage 往往带回历史累计值，必须忽略避免虚假重复记账。
+              if (!failedTurn && finalResult.usage && typeof finalResult.usage === 'object') {
+                const usage = normalizeAgyUsage(finalResult.usage, turnModel);
                 const delta = (field) => Math.max(0, usage[field] - entry.prevCumUsage[field]);
                 finalResult = {
                   ...finalResult,
@@ -2280,14 +2297,14 @@ export class AgyApiClient {
                   },
                 };
                 entry.prevCumUsage = usage;
+              } else if (failedTurn && finalResult.usage) {
+                finalResult = { ...finalResult, usage: undefined };
               }
               if (Number.isFinite(Number(finalResult.duration_seconds))) {
                 const curDur = Number(finalResult.duration_seconds);
                 turnDurationOverride = Math.max(0, Number((curDur - entry.prevCumDuration).toFixed(3)));
                 entry.prevCumDuration = curDur;
               }
-              const stCode = String(finalResult.status || 'SUCCESS').toUpperCase();
-              const failedTurn = stCode !== 'SUCCESS';
               if (failedTurn) stderrText = entry.stderrRing.join('\n');
               finishWarmTurn(failedTurn ? 1 : 0, failedTurn);
             }
@@ -2473,9 +2490,11 @@ export class AgyApiClient {
 
     const resultResponse = typeof finalResult?.response === 'string' ? finalResult.response : '';
     const normFinalUsage = normalizeAgyUsage(finalResult?.usage, turnModel);
+    const succeeded = !spawnError && !timedOut && !thinkingGuardReason && exitCode === 0 && (!resultStatus || resultStatus === 'SUCCESS');
 
     // Emit assistant/message from final result if not already emitted at step level (prevents duplicate text/usage)
-    if ((resultResponse && !emittedAnyAssistantText) || (normFinalUsage && !emittedAnyUsage)) {
+    // Only emit fallback usage when the turn succeeded; failed/quota turns often carry historical cumulative usage.
+    if ((resultResponse && !emittedAnyAssistantText) || (succeeded && normFinalUsage && !emittedAnyUsage)) {
       const content = (resultResponse && !emittedAnyAssistantText)
         ? [{ type: 'text', text: resultResponse }]
         : [];
@@ -2485,7 +2504,7 @@ export class AgyApiClient {
         step: finalStep,
         model: turnModel,
         provider: 'antigravity',
-        usage: !emittedAnyUsage ? normFinalUsage : undefined,
+        usage: (succeeded && !emittedAnyUsage) ? normFinalUsage : undefined,
         message: {
           role: 'assistant',
           content,
@@ -2493,12 +2512,11 @@ export class AgyApiClient {
       });
     }
 
-    const succeeded = !spawnError && !timedOut && !thinkingGuardReason && exitCode === 0 && (!resultStatus || resultStatus === 'SUCCESS');
-
     if (succeeded) {
       const finalCtx = lastCliPromptTokens || agyPromptTokens(normFinalUsage);
       if (finalCtx > 0) session.lastPromptTokens = finalCtx;
       session.convTurns = (Number(session.convTurns) || 0) + 1;
+      session.failedTurnsSinceLastSuccess = 0;
       session.lastTurnEndedAt = Date.now();
       this._saveState();
       this._emitLive({
@@ -2518,6 +2536,10 @@ export class AgyApiClient {
         reason: { kind: resultResponse || emittedAssistantSteps.size > 0 ? 'completed' : 'empty' },
       });
     } else {
+      if (session.conversationId) {
+        session.failedTurnsSinceLastSuccess = (Number(session.failedTurnsSinceLastSuccess) || 0) + 1;
+        this._saveState();
+      }
       const errMsg = thinkingGuardReason
         ? thinkingGuardReason
         : spawnError

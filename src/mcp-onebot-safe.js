@@ -914,16 +914,20 @@ server.tool(
 
 server.tool(
   'qq_mark_read',
-  '将会话中已查看的连续未读消息确认到 throughSeq。请传最近读取结果的 readThroughSeq；省略时按兼容行为清空当前未读。只有桥接启用了预睡观察（preSleepWaitEnabled）且提示还不能收尾时，才需要先按提示用 qq_wait_for_messages 的 messages 用途观察。',
+  '确认已读到 throughSeq（传入快照 readThroughSeq），不发言潜水时直接调此工具结束本轮。',
   {
-    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
-    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-    throughSeq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional().describe('本次确认已读的消息水位，使用已查看结果中的 readThroughSeq；不会清除更晚到达的消息')
+    key: z.string().describe('会话 key（group:群号 或 private:QQ号）'),
+    token: z.string().describe('会话令牌'),
+    throughSeq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional().describe('已读水位 readThroughSeq')
   },
   async ({ key, token, throughSeq }) => {
     try {
       const data = await agentApi('/api/socialV2/mark-read', { method: 'POST', body: JSON.stringify({ key, throughSeq }), headers: { 'x-agent-token': token } });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      const parts = ['ok'];
+      if (Number.isFinite(Number(data?.markedCount))) parts.push(`marked=${data.markedCount}`);
+      if (Number.isFinite(Number(data?.unreadCount))) parts.push(`unread=${data.unreadCount}`);
+      if (Number.isFinite(Number(data?.readThroughSeq)) && Number(data?.unreadCount) > 0) parts.push(`through=${data.readThroughSeq}`);
+      return { content: [{ type: 'text', text: parts.join(' ') }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `标记已读失败：${error?.message ?? error}` }], isError: true };
     }
@@ -1012,33 +1016,55 @@ server.tool(
   }
 );
 
-const qqSendStickerEnabled = cfg.socialV2?.sticker?.enabled !== false;
+const qqSendStickerEnabled = cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.sendSticker !== false;
 const qqSendAffectionEnabled = cfg.socialV2?.affection?.enabled !== false;
+const qqRecallEnabled = cfg.socialV2?.tools?.recallMessage !== false;
+
+function formatCompactSendResult(data) {
+  if (!data || typeof data !== 'object') return 'ok';
+  const parts = [`ok sent=${Number(data.sent) || 0}`];
+  if (Number(data.failed) > 0) parts.push(`failed=${Number(data.failed)}`);
+  if (data.markedRead) {
+    parts.push(`marked=${Number(data.markedCount) || 0}`);
+    parts.push(`unread=${Number(data.unreadCount) || 0}`);
+  }
+  if (qqRecallEnabled && Array.isArray(data.messageIds) && data.messageIds.length) {
+    parts.push(`ids=${data.messageIds.join(',')}`);
+  }
+  if (data.sticker?.id || data.sticker?.name) {
+    parts.push(`sticker=${data.sticker.id || data.sticker.name}`);
+  }
+  if (data.stickerSkippedByProbability) parts.push('sticker=skipped');
+  if (data.affection && Number.isFinite(Number(data.affection.afterScore))) {
+    parts.push(`aff=${data.affection.afterScore}${data.affection.stage ? `(${data.affection.stage})` : ''}`);
+  }
+  if (data.markReadSkipped) parts.push(`markReadSkipped=${data.markReadSkipped}`);
+  if (data.warn) parts.push(`warn=${data.warn}`);
+  if (data.splitWarn) parts.push(`splitWarn=${data.splitWarn}`);
+  return parts.join(' ');
+}
 
 server.tool(
   'qq_send_message',
-  `统一发送工具（一步到位）：可发一条或多条纯文本，并传 throughSeq（快照里的 readThroughSeq）一步完成已读收尾，免去再调 qq_mark_read。${qqSendStickerEnabled ? '可选传 stickerId 配发一张独立气泡表情包。' : ''}字符串=一条，数组=分多条；每个字符串内不要用空格分隔中文短句；仅指向非最新消息时传 replyToMessageId。`,
+  `统一发送工具：发一条或多条纯文本，并传 throughSeq（快照 readThroughSeq）一步标已读收尾，无需再调 qq_mark_read。${qqSendStickerEnabled ? '可选 stickerId 配发表情包。' : ''}字符串=单条，数组=分条；句内别用空格分短句；仅引用旧消息时传 replyToMessageId。`,
   {
-    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
-    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-    messages: z.union([z.string(), z.array(z.string()).min(1)]).describe('要发送的内容：字符串=一条；数组=分多条'),
-    throughSeq: z.union([z.number(), z.string()]).optional().describe('推荐必传：顺带确认已读的水位 readThroughSeq（见唤醒快照），发完即自动完成本轮已读收尾，免去再调 qq_mark_read'),
+    key: z.string().describe('会话 key（group:群号 或 private:QQ号）'),
+    token: z.string().describe('会话令牌'),
+    messages: z.union([z.string(), z.array(z.string()).min(1)]).describe('字符串=单条；数组=分多条'),
+    throughSeq: z.union([z.number(), z.string()]).optional().describe('快照 readThroughSeq，一步完成已读收尾'),
     ...(qqSendStickerEnabled ? {
-      stickerId: z.string().optional().describe('可选：发完文字后顺带作为单独气泡发出的表情包 ID（见唤醒提示中的常用表情列表），免去再调 qq_send_sticker'),
+      stickerId: z.string().optional().describe('可选：附发表情包 ID'),
     } : {}),
-    replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id（非零整数，可为负数，可选）'),
-    atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊中用于点名某个人；与引用二选一即可，不要滥用）'),
-    gapMode: z.enum(['auto', 'fixed', 'byLength']).optional().describe('auto=桥接随机；fixed=固定间隔；byLength=按字数计算'),
-    gapMs: z.number().optional().describe('fixed 模式下的统一间隔（毫秒）'),
-    gaps: z.array(z.number()).optional().describe('fixed 模式下逐条间隔（长度=条数-1）'),
+    replyToMessageId: z.union([z.number(), z.string()]).optional().describe('可选：要引用的消息 id'),
+    atUserId: z.union([z.number(), z.string()]).optional().describe('可选：要 @ 的群成员 QQ 号'),
     ...(qqSendAffectionEnabled ? {
-      affectionDelta: z.number().min(-10).max(10).optional().describe('可选：根据本轮互动质量对目标发言人动态加减好感度（-8~+6，普通日常不传或填0；暖心投缘+1~+5；熟人善意斗嘴0~-1；冒犯惹厌/骚扰-2~-8；后端自带高好感阻尼防崩）'),
-      affectionReason: z.string().max(100).optional().describe('可选：好感度变动简短原因（如“暖心安慰”“熟人互损斗嘴”“故意挑衅”）'),
-      affectionTarget: z.string().max(48).optional().describe('可选：群聊多人对话时指定目标群友昵称（私聊或已传 replyToMessageId/atUserId 时自动识别）'),
-      affectionFriendlyBanter: z.boolean().optional().describe('可选：若属于熟人之间善意玩梗/傲娇斗嘴设为 true，触发熟人斗嘴免伤保护'),
+      affectionDelta: z.number().min(-10).max(10).optional().describe('可选：对目标成员好感变动（-8~+6）'),
+      affectionReason: z.string().max(100).optional().describe('可选：好感变动原因'),
+      affectionTarget: z.string().max(48).optional().describe('可选：目标群友昵称'),
+      affectionFriendlyBanter: z.boolean().optional().describe('可选：熟人善意斗嘴免伤保护'),
     } : {}),
   },
-  async ({ key, token, messages, throughSeq, stickerId, replyToMessageId, atUserId, gapMode, gapMs, gaps, affectionDelta, affectionReason, affectionTarget, affectionFriendlyBanter }) => {
+  async ({ key, token, messages, throughSeq, stickerId, replyToMessageId, atUserId, affectionDelta, affectionReason, affectionTarget, affectionFriendlyBanter }) => {
     try {
       let finalMessages = messages;
       if (typeof finalMessages === 'string') {
@@ -1069,9 +1095,6 @@ server.tool(
           ...(stickerId ? { stickerId: String(stickerId).trim() } : {}),
           replyToMessageId,
           atUserId: atUserId ?? null,
-          gapMode,
-          gapMs,
-          gaps,
           ...(affectionDelta !== undefined ? { affectionDelta } : {}),
           ...(affectionReason ? { affectionReason: String(affectionReason).trim() } : {}),
           ...(affectionTarget ? { affectionTarget: String(affectionTarget).trim() } : {}),
@@ -1080,7 +1103,7 @@ server.tool(
         headers: { 'x-agent-token': token },
         timeoutMs: 300000
       });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      return { content: [{ type: 'text', text: formatCompactSendResult(data) }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `发送失败：${error?.message ?? error}` }], isError: true };
     }
