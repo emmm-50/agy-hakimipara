@@ -82,6 +82,22 @@ export function takeSpeakerWakeChance(st, probability, { now, waitMs, maxWaitMs,
   return random() < Math.min(1, probability);
 }
 
+const SILENCE_WINDOW_MS = 30 * 60_000;
+
+function activeSilenceStreak(activity, now) {
+  if (!activity?.silent) return 0;
+  // 单次潜水仍按上次唤醒过期。进入衰减后只认第二次潜水时确定的截止时间。
+  const until = activity.silent === 1 ? activity.wakeAt + SILENCE_WINDOW_MS : activity.decayUntil;
+  return now < until ? activity.silent : 0;
+}
+
+export function recordSpeakerSilence(activity, now = Date.now()) {
+  // 推理期间也可能跨过截止时间，完成时重新判断。
+  activity.silent = Math.min(3, activeSilenceStreak(activity, now) + 1);
+  if (activity.silent === 2) activity.decayUntil = now + SILENCE_WINDOW_MS;
+  if (activity.silent === 1) delete activity.decayUntil;
+}
+
 // 只对本人概率唤醒的明确潜水退避。别人提及、引用此人走独立的冷却。
 export function speakerWakePolicy(wake, speakerId, activity, lastSent, now = Date.now(), related = false) {
   const base = Number(wake.speakerProbabilities?.[speakerId]);
@@ -93,7 +109,7 @@ export function speakerWakePolicy(wake, speakerId, activity, lastSent, now = Dat
   let probability = Math.min(1, Number(useCold ? cold : base));
   let cooldownMs = useCold ? Number(wake.speakerColdCooldownMs ?? normalCooldown) : normalCooldown;
   const last = Number(related ? activity?.relatedAt : activity?.wakeAt) || 0;
-  const streak = !related && last > lastSent && now - last < 30 * 60000 ? activity?.silent || 0 : 0;
+  const streak = !related && last > lastSent ? activeSilenceStreak(activity, now) : 0;
   if (streak >= 2) {
     probability = Math.min(probability, streak >= 3 ? 0.10 : 0.25);
     cooldownMs = Math.max(cooldownMs, (streak >= 3 ? 10 : 5) * 60000);

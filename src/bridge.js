@@ -55,6 +55,7 @@ import { looksLikeUnfinished } from './v2-wait.js';
 import {
   computeMessageMergeDelay,
   normalizeMessageMergeConfig,
+  recordSpeakerSilence,
   shouldApplyMessageMerge,
   speakerWakePolicy,
   takeSpeakerWakeChance,
@@ -8980,6 +8981,7 @@ async function main() {
           const activity = wakeState.speakerActivity[focusId] ??= {};
           if (opts.wakeReason.startsWith('speakerProb:')) {
             activity.silent = resolveSpeakerWakePolicy(wakeState, focusId, false, now)?.streak ?? 0;
+            if (!activity.silent) delete activity.decayUntil;
             activity.wakeAt = now;
             wakeState.probabilitySpeaker = focusId;
           } else if (opts.wakeReason.startsWith('speakerRelated:')) {
@@ -12344,7 +12346,7 @@ async function main() {
                 if (directClass.kind === 'silent') {
                   const activity = st.speakerActivity?.[st.probabilitySpeaker];
                   if (activity && pendingWakeKeys.has(key) && st.lastWakeReason.startsWith('speakerProb:')) {
-                    activity.silent = Math.min(3, (activity.silent || 0) + 1);
+                    recordSpeakerSilence(activity);
                     log(`[reserved2] ${key} 概率唤醒后连续潜水 ${activity.silent} 次`);
                   }
                   const through = readThroughSeqV2(st);
@@ -12430,7 +12432,10 @@ async function main() {
                 const turnReplied = Boolean(sendToolHit || directReplied || (turnStart > 0 && st.lastAiReplyAt >= turnStart));
                 st.probabilitySpeaker = null;
                 if (turnReplied && Object.values(st.speakerActivity ?? {}).some((a) => a.silent)) {
-                  for (const activity of Object.values(st.speakerActivity)) activity.silent = 0;
+                  for (const activity of Object.values(st.speakerActivity)) {
+                    activity.silent = 0;
+                    delete activity.decayUntil;
+                  }
                   saveSocialV2State();
                 }
                 const turnLatencyMs = turnStart > 0 ? Math.max(0, Date.now() - turnStart) : 0;
