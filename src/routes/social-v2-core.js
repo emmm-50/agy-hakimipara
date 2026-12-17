@@ -12,7 +12,7 @@ import {
   normalizeLongForwardConfig,
   normalizeRepeatChainConfig,
 } from '../group-enhancements.js';
-import { truncateText } from '../md-to-plain.js';
+import { splitForQQ, truncateText } from '../md-to-plain.js';
 import { normalizeTtsConfig } from '../tts-engine.js';
 import { SENSITIVE_RE } from '../sensitive.js';
 import { buildSlangContext } from '../slang-learner.js';
@@ -23,6 +23,49 @@ import {
   filterStickerEntries,
   normalizeStickerSendProbability,
 } from '../sticker-lib.js';
+
+// 直出和 qq_send_message 共用同一份发送记录。检查、预占之间不能 await。
+export function reserveTextSendV2({ key, st, sendCfg, botPermissions, messages, atUserId, direct = false }) {
+  const now = Date.now();
+  const maxMsgs = sendCfg.burstEnabled === false ? 1 : Math.max(1, Number(sendCfg.burstMaxMessages) || 8);
+  const maxChars = Math.max(1, Number(sendCfg.maxMessageChars) || 500);
+  const remaining = (limit, windowMs) => limit > 0
+    ? limit - st.sendTimes.filter((t) => now - t < windowMs).length
+    : Infinity;
+  const available = Math.min(remaining(sendCfg.maxSendPerMinute, 60000), remaining(sendCfg.maxSendPerHour, 3600000));
+  if (direct) {
+    // 优先保留自然分条。额度不足或长句需要拆分时，按整段重新排，避免直接截断。
+    if (messages.length > Math.min(maxMsgs, available) || messages.some((m) => m.length > maxChars)) {
+      messages = splitForQQ(messages.join('\n'), maxChars);
+    }
+  }
+  if (!messages.length || messages.length > maxMsgs) return { status: 400, error: `最多发送 ${maxMsgs} 条` };
+  for (const msg of messages) {
+    if (msg.length > maxChars) return { status: 400, error: `单条消息不能超过 ${maxChars} 字` };
+    if (SENSITIVE_RE.test(msg)) return { status: 403, error: '消息含敏感信息，已阻止发送' };
+  }
+  if (messages.length > available) return { status: 429, error: '发送频率超限，请稍后再试' };
+  if (key.startsWith('group:')) {
+    const opts = { actorRole: 'autonomous', groupId: key.slice(6), sessionKey: key, commit: true };
+    const text = botPermissions.evaluate({ ...opts, action: 'sendText' });
+    if (!text.allowed) return { status: 403, error: text.reason };
+    if (atUserId) {
+      const at = botPermissions.evaluate({ ...opts, action: 'atMention', atCount: 1 });
+      if (!at.allowed) return { status: 403, error: at.reason };
+    }
+  }
+  for (const _ of messages) st.sendTimes.push(now);
+  if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
+  return {
+    now, messages,
+    rollback(sentCount = 0) {
+      for (let i = sentCount; i < messages.length; i++) {
+        const idx = st.sendTimes.indexOf(now);
+        if (idx >= 0) st.sendTimes.splice(idx, 1);
+      }
+    },
+  };
+}
 
 /**
  * 创建二代自主社交核心配置、读写、唤醒控制与交互路由处理器。
@@ -1563,64 +1606,30 @@ export function createSocialV2CoreRoutes(ctx) {
         return true;
       }
       const sendCfg = ctx.cfg.socialV2?.send ?? {};
-      const maxMsgs = Math.max(1, Number(sendCfg.burstMaxMessages) || 8);
-      const maxChars = Math.max(1, Number(sendCfg.maxMessageChars) || 500);
-      if (messages.length > maxMsgs) {
-        sendJson({ ok: false, error: `最多发送 ${maxMsgs} 条` }, 400);
-        return true;
-      }
-      for (const msg of messages) {
-        if (msg.length > maxChars) {
-          sendJson({ ok: false, error: `单条消息不能超过 ${maxChars} 字` }, 400);
-          return true;
-        }
-        if (SENSITIVE_RE.test(msg)) {
-          sendJson({ ok: false, error: '消息含敏感信息，已阻止发送' }, 403);
-          return true;
-        }
-      }
-      const delays = ctx.computeGapsV2(messages, gapMode, gapMs, gaps, sendCfg);
-      // 先做发送频率检查并预占额度，再解析引用目标，避免未限流的引用查询打爆 OneBot。
       const st = ctx.getSocialV2State(key);
-      const now = Date.now();
-      const maxPerMinute = Number(sendCfg.maxSendPerMinute) || 0;
-      const maxPerHour = Number(sendCfg.maxSendPerHour) || 0;
-      const recentMinute = (st.sendTimes || []).filter((t) => now - t < 60000).length;
-      const recentHour = (st.sendTimes || []).filter((t) => now - t < 3600000).length;
-      if ((maxPerMinute > 0 && recentMinute + messages.length > maxPerMinute) || (maxPerHour > 0 && recentHour + messages.length > maxPerHour)) {
-        sendJson({ ok: false, error: '发送频率超限，请稍后再试' }, 429);
+      const batch = reserveTextSendV2({ key, st, sendCfg, botPermissions: ctx.botPermissions, messages, atUserId });
+      if (batch.status) {
+        sendJson({ ok: false, error: batch.error }, batch.status);
         return true;
       }
-      // 先预占发送额度，避免并发绕过限频
-      for (let i = 0; i < messages.length; i++) st.sendTimes.push(now);
-      if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
-      if (kind === 'group') {
-        const pText = ctx.botPermissions.evaluate({ action: 'sendText', actorRole: 'autonomous', groupId: String(id), sessionKey: key, commit: true });
-        if (!pText.allowed) { sendJson({ ok: false, error: pText.reason }, 403); return true; }
-        if (atUserId) {
-          const pAt = ctx.botPermissions.evaluate({ action: 'atMention', actorRole: 'autonomous', groupId: String(id), atCount: 1, sessionKey: key, commit: true });
-          if (!pAt.allowed) { sendJson({ ok: false, error: pAt.reason }, 403); return true; }
-        }
-      }
-      let quotedInfo = null;
-      let actualReplyToMessageId = replyToMessageId;
-      if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
-        const resolved = await ctx.resolveReplyTargetV2(st, kind, id, String(replyToMessageId).trim());
-        if (!resolved) {
-          // 引用解析失败：回滚已预占的发送额度
-          for (let i = 0; i < messages.length; i++) {
-            const idx = st.sendTimes.indexOf(now);
-            if (idx >= 0) st.sendTimes.splice(idx, 1);
-          }
-          ctx.saveSocialV2State();
-          sendJson({ ok: false, error: '无法解析被引用消息，请确认 message id 正确且属于当前会话（可用 qq_get_message_detail 查看）' }, 400);
-          return true;
-        }
-        quotedInfo = resolved.info;
-        actualReplyToMessageId = resolved.messageId;
-      }
+      const { now } = batch;
+      let sentMessages;
       try {
-        const sentMessages = await ctx.sendMessagesV2(key, messages, delays, actualReplyToMessageId, atUserId);
+        let quotedInfo = null;
+        let actualReplyToMessageId = replyToMessageId;
+        if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
+          const resolved = await ctx.resolveReplyTargetV2(st, kind, id, String(replyToMessageId).trim());
+          if (!resolved) {
+            batch.rollback();
+            ctx.saveSocialV2State();
+            sendJson({ ok: false, error: '无法解析被引用消息，请确认 message id 正确且属于当前会话（可用 qq_get_message_detail 查看）' }, 400);
+            return true;
+          }
+          quotedInfo = resolved.info;
+          actualReplyToMessageId = resolved.messageId;
+        }
+        const delays = ctx.computeGapsV2(messages, gapMode, gapMs, gaps, sendCfg);
+        sentMessages = await ctx.sendMessagesV2(key, messages, delays, actualReplyToMessageId, atUserId);
         ctx.recordSentMessagesV2(key, sentMessages);
         let sentStickerEntry = null;
         let stickerSkippedByProbability = false;
@@ -1781,13 +1790,7 @@ export function createSocialV2CoreRoutes(ctx) {
           ctx.log(`[reserved2] 工具统一发送部分成功 ${error.sent.length}/${messages.length} 条，已记录已发消息`);
         }
         // 失败/未发出的消息回滚预占的发送额度，避免假 429。
-        const sentCount = Array.isArray(error?.sent) ? error.sent.length : 0;
-        const failedCount = Math.max(0, messages.length - sentCount);
-        for (let i = 0; i < failedCount; i++) {
-          const idx = st.sendTimes.indexOf(now);
-          if (idx >= 0) st.sendTimes.splice(idx, 1);
-        }
-        if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
+        batch.rollback(sentMessages?.length ?? error?.sent?.length ?? 0);
         ctx.saveSocialV2State();
         sendJson({ ok: false, error: error?.message ?? String(error) }, 500);
       }

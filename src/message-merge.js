@@ -82,7 +82,22 @@ export function takeSpeakerWakeChance(st, probability, { now, waitMs, maxWaitMs,
   return random() < Math.min(1, probability);
 }
 
-export function speakerWakeCoolingDown(st, speakerId, cooldownMs, now = Date.now()) {
-  const last = st.speakerWakeTimes?.get(speakerId);
-  return Number.isFinite(last) && now - last < cooldownMs;
+// 只对本人概率唤醒的明确潜水退避。别人提及、引用此人走独立的冷却。
+export function speakerWakePolicy(wake, speakerId, activity, lastSent, now = Date.now(), related = false) {
+  const base = Number(wake.speakerProbabilities?.[speakerId]);
+  if (!Number.isFinite(base) || base <= 0) return null;
+  const warm = lastSent > 0 && now - lastSent < Number(wake.speakerWarmWindowMs);
+  const normalCooldown = Math.max(0, Number(wake.speakerCooldownMs ?? 90000));
+  const cold = wake.speakerColdProbabilities?.[speakerId] ?? wake.speakerColdProbability ?? base;
+  const useCold = !warm && Number(wake.speakerWarmWindowMs) > 0;
+  let probability = Math.min(1, Number(useCold ? cold : base));
+  let cooldownMs = useCold ? Number(wake.speakerColdCooldownMs ?? normalCooldown) : normalCooldown;
+  const last = Number(related ? activity?.relatedAt : activity?.wakeAt) || 0;
+  const streak = !related && last > lastSent && now - last < 30 * 60000 ? activity?.silent || 0 : 0;
+  if (streak >= 2) {
+    probability = Math.min(probability, streak >= 3 ? 0.10 : 0.25);
+    cooldownMs = Math.max(cooldownMs, (streak >= 3 ? 10 : 5) * 60000);
+  }
+  if (!(probability > 0) || (last && now - last < cooldownMs)) return null;
+  return { probability, streak, warm };
 }

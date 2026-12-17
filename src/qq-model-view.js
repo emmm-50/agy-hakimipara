@@ -115,6 +115,10 @@ export function compactModelMessage(message, opts = {}) {
   if (typeof message === 'string') return sanitizeUntrustedText(message);
   if (!isRecord(message)) return message;
   const result = { ...message };
+  delete result.relatedSpeaker;
+  if (isRecord(result.quote)) {
+    result.quote = { sender: sanitizeUntrustedText(result.quote.sender), text: sanitizeUntrustedText(result.quote.text) };
+  }
   // 群友可控的字段先净化：sender（群名片/昵称）、text/plain/tail（正文）都能被群友改。
   // 必须在下面的去重之前做 —— 否则两条原文不同、净化后相同的文本会被当成两条。
   for (const key of ['sender', 'text', 'plain', 'tail']) {

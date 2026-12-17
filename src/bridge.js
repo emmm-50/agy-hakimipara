@@ -56,7 +56,7 @@ import {
   computeMessageMergeDelay,
   normalizeMessageMergeConfig,
   shouldApplyMessageMerge,
-  speakerWakeCoolingDown,
+  speakerWakePolicy,
   takeSpeakerWakeChance,
 } from './message-merge.js';
 import { compactModelMessage, describeAge, sanitizeUntrustedText } from './qq-model-view.js';
@@ -87,6 +87,7 @@ import {
 import { createReminderStore } from './reminders.js';
 import { hardenDir, manualDirCommand } from './state-acl.mjs';
 import { createBridgeRouter } from './routes/index.js';
+import { reserveTextSendV2 } from './routes/social-v2-core.js';
 import { attachOneBotEventDispatch } from './events/onebot-dispatch.js';
 import { createExtensionManager } from './extensions-loader.js';
 import { createSemanticAuxClient, maskSemanticAuxConfig, normalizeSemanticAuxConfig } from './semantic-backend.js';
@@ -4887,8 +4888,8 @@ async function main() {
     let restored = 0;
     for (const entry of records) {
       const event = eventOf(entry);
-      // 只回放未结束回合的文本来源：turn/start 建立回合，assistant/message 累积文本。
-      if (event?.type !== 'turn/start' && event?.type !== 'assistant/message') continue;
+      // 重连也要回放工具边界，避免把工具前的过渡语当成直出正文。
+      if (!['turn/start', 'assistant/message', 'tool/call', 'tool/result'].includes(event?.type)) continue;
       if (!open.has(event.data?.turn)) continue;
       collector.push(event);
       restored += 1;
@@ -5182,6 +5183,8 @@ async function main() {
       rememberAgentToken(key, st.agentToken);
       st.bootstrapSent = false;
       st.modelSeenSeqs = new Set();
+      st.shownContextSeqs = new Set();
+      st.probabilitySpeaker = null;
     }
     saveState();
     saveSocialV2State();
@@ -8047,6 +8050,8 @@ async function main() {
             recentMessages: restoreMessages(val.recentMessages),
             unread: restoreMessages(val.unread),
             lastWakeReason: String(val.lastWakeReason ?? ''),
+            speakerActivity: Object.fromEntries(Object.keys(cfg.socialV2?.wake?.speakerProbabilities ?? {})
+              .filter((id) => val.speakerActivity?.[id]).map((id) => [id, val.speakerActivity[id]])),
             lastAiReplyAt: Number(val.lastAiReplyAt) || 0,
             lastActionAt: Number(val.lastActionAt) || 0,
             agentToken,
@@ -8067,6 +8072,7 @@ async function main() {
             lastReadThroughSeq: Number.isSafeInteger(val.lastReadThroughSeq) && val.lastReadThroughSeq >= 0
               ? Math.min(val.lastReadThroughSeq, Number(val.lastUnreadSeq) || 0) : 0,
             modelSeenSeqs: new Set(),
+            shownContextSeqs: new Set(Array.isArray(val.shownContextSeqs) ? val.shownContextSeqs.filter(Number.isSafeInteger) : []),
             activeTopics: Array.isArray(val.activeTopics) ? val.activeTopics : [],
             pendingThoughts: Array.isArray(val.pendingThoughts) ? val.pendingThoughts : [],
             mutedUntil: Number(val.mutedUntil) > Date.now() ? Number(val.mutedUntil) : 0,
@@ -8154,6 +8160,7 @@ async function main() {
           recentMessages: st.recentMessages.slice(-200),
           unread: st.unread.slice(-100),
           lastWakeReason: st.lastWakeReason,
+          speakerActivity: st.speakerActivity,
           lastAiReplyAt: st.lastAiReplyAt,
           lastActionAt: st.lastActionAt,
           agentToken: st.agentToken,
@@ -8167,6 +8174,7 @@ async function main() {
           preSleepWaitAccumMs: st.preSleepWaitAccumMs || 0,
           lastUnreadSeq: st.lastUnreadSeq || 0,
           lastReadThroughSeq: st.lastReadThroughSeq || 0,
+          shownContextSeqs: [...(st.shownContextSeqs ?? [])].slice(-200),
           activeTopics: Array.isArray(st.activeTopics) ? st.activeTopics.slice(-50) : [],
           pendingThoughts: Array.isArray(st.pendingThoughts) ? st.pendingThoughts.slice(-50) : [],
           mutedUntil: st.mutedUntil > Date.now() ? st.mutedUntil : 0,
@@ -8818,6 +8826,7 @@ async function main() {
     let wakeState;
     let wakeToken;
     let wakeSnapshot;
+    let focusId;
     let wakeMemAdded = null;
     let rolePick;
     let rotatedReason = pendingCarryoverReasons.get(key) || '';
@@ -8866,19 +8875,23 @@ async function main() {
       if (wakeBlocked()) return skipWake();
       if (rotatedReason) {
         wakeState.modelSeenSeqs = new Set();
+        wakeState.shownContextSeqs = new Set();
         wakeState.injectedMemoryLines = new Set();
       }
       const isFirstWake = Boolean(rotatedReason || opts.wakeReason === 'bootstrap' || !wakeState.bootstrapSent);
       const includeRecentInSnap = isFirstWake && !rotatedReason;
       rolePick = roleForWake(key, { forceFull: Boolean(rotatedReason) });
-      wakeSnapshot = buildWakeSnapshotV2(key, opts.wakeSeq, { includeRecent: includeRecentInSnap });
+      const source = findV2MessageBySeq(wakeState, opts.wakeSeq);
+      focusId = source?.relatedSpeaker?.id ?? source?.userId;
+      if (!key.startsWith('group:') || !(configuredSpeakerProbability(focusId) > 0)) focusId = null;
+      wakeSnapshot = buildWakeSnapshotV2(key, opts.wakeSeq, { includeRecent: includeRecentInSnap, focusId });
       wakeMemAdded = [];
       promptText = buildWakePromptV2(key, opts.wakeReason, {
         rotatedReason, auditSections, precomputedFacts, rolePick, snapshot: wakeSnapshot, triggerSeq: opts.wakeSeq,
         memAddedOut: wakeMemAdded,
       });
       if (wakeSnapshot) {
-        const snapText = formatWakeSnapshotCompactV2(wakeSnapshot, { includeRecent: includeRecentInSnap });
+        const snapText = formatWakeSnapshotCompactV2(wakeSnapshot);
         if (snapText) {
           const snapBlock = `\n${snapText}`;
           auditSections.snapshot = snapBlock;
@@ -8929,9 +8942,6 @@ async function main() {
     // 媒体解析成功后再标记退场，避免解析异常时残留退场标记。
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
     if (wakeBlocked()) return skipWake();
-    const wakingSpeaker = opts.wakeReason?.startsWith('speakerProb:')
-      ? findV2MessageBySeq(wakeState, opts.wakeSeq)?.userId
-      : null;
     if (opts.farewell) social.exitingSessions.add(sessionId);
     let accepted;
     try {
@@ -8963,11 +8973,25 @@ async function main() {
           wakeState.injectedMemoryLines ??= new Set();
           for (const line of wakeMemAdded) wakeState.injectedMemoryLines.add(line);
         }
-        if (wakingSpeaker) {
-          wakeState.speakerWakeTimes ??= new Map();
-          wakeState.speakerWakeTimes.set(wakingSpeaker, Date.now());
+        wakeState.probabilitySpeaker = null;
+        if (focusId) {
+          const now = Date.now();
+          wakeState.speakerActivity ??= {};
+          const activity = wakeState.speakerActivity[focusId] ??= {};
+          if (opts.wakeReason.startsWith('speakerProb:')) {
+            activity.silent = resolveSpeakerWakePolicy(wakeState, focusId, false, now)?.streak ?? 0;
+            activity.wakeAt = now;
+            wakeState.probabilitySpeaker = focusId;
+          } else if (opts.wakeReason.startsWith('speakerRelated:')) {
+            activity.relatedAt = now;
+          }
+          activity.focusAt = now;
         }
-        if (wakeSnapshot) noteModelMessagesV2(wakeState, snapshotVisibleMessagesV2(wakeSnapshot));
+        if (wakeSnapshot) {
+          noteModelMessagesV2(wakeState, snapshotVisibleMessagesV2(wakeSnapshot));
+          for (const seq of wakeSnapshot.carryoverSeqs ?? []) wakeState.shownContextSeqs.add(seq);
+        }
+        if (focusId) saveSocialV2State();
       }
     }
     if (accepted.result.value.command?.text && !opts.silent && currentMode !== 'reserved2') {
@@ -9600,7 +9624,7 @@ async function main() {
       }
       const info = {
         sender: String(sender ?? ''),
-        text: String(text ?? '').slice(0, 200),
+        text: truncateText(text ?? '', 200),
         userId: senderUserId != null ? String(senderUserId) : null,
         forwardIds: replyForwardIds,
         media: replyMedia
@@ -9666,7 +9690,7 @@ async function main() {
   }
 
   // ── 二代仿真模式（reserved2）唤醒调度 ──────────────────────────────────
-  function appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, messageId, media = [], userId = null, forwardIds = []) {
+  function appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, messageId, media = [], userId = null, forwardIds = [], quote = null, relatedSpeaker = null) {
     sender = sanitizeDisplayName(sender) || String(userId ?? '未知');
     const st = getSocialV2State(key);
     const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
@@ -9719,7 +9743,10 @@ async function main() {
       messageId: msgId,
       sender,
       userId: userId != null ? String(userId) : null,
-      text: truncateText(String(textContent), 200),
+      // 引文不占正文的 200 字预算。保留目标 id 供同群快照去重。
+      text: truncateText(String(quote ? plainContent || '[引用]' : textContent), 200),
+      ...(quote ? { replyToMessageId: quote.messageId, quote: { sender: quote.sender, text: quote.text } } : {}),
+      ...(relatedSpeaker ? { relatedSpeaker } : {}),
       plain: truncateText(String(plainContent ?? textContent), 200),
       tail: truncateTextTail(String(plainContent ?? textContent), 200),
       quoteTargetIsSelf: !!quoteTargetIsSelf,
@@ -10188,13 +10215,9 @@ async function main() {
     return Number.isFinite(value) ? value : null;
   }
 
-  function speakerCooldownMs() {
-    const value = Number(cfg.socialV2?.wake?.speakerCooldownMs ?? 90000);
-    return Number.isFinite(value) ? Math.max(0, value) : 90000;
-  }
-
   function lastSelfSentAtMs(st) {
-    if (Number.isFinite(st?.lastSelfSentAt) && st.lastSelfSentAt > 0) return st.lastSelfSentAt;
+    const last = Math.max(st.lastSelfSentAt || 0, st.lastAiReplyAt || 0);
+    if (last > 0) return last;
     const list = Array.isArray(st?.recentMessages) ? st.recentMessages : [];
     for (let i = list.length - 1; i >= 0; i--) {
       const m = list[i];
@@ -10203,31 +10226,25 @@ async function main() {
     return 0;
   }
 
-  function resolveSpeakerWakePolicy(st, speakerId, now = Date.now()) {
-    const baseProb = configuredSpeakerProbability(speakerId);
-    if (baseProb == null) return null;
-    const wake = cfg.socialV2?.wake ?? {};
-    const warmWindowMs = Number(wake.speakerWarmWindowMs);
-    const coldProbRaw = wake.speakerColdProbabilities?.[speakerId] ?? wake.speakerColdProbability;
-    const coldCooldownRaw = wake.speakerColdCooldownMs;
-    const hasColdOverride = Number.isFinite(warmWindowMs) && warmWindowMs > 0
-      && (coldProbRaw != null && Number.isFinite(Number(coldProbRaw))
-        || coldCooldownRaw != null && Number.isFinite(Number(coldCooldownRaw)));
-    if (!hasColdOverride) {
-      return { probability: baseProb, cooldownMs: speakerCooldownMs(), warm: true };
-    }
-    const lastSent = lastSelfSentAtMs(st);
-    const warm = lastSent > 0 && (now - lastSent) < warmWindowMs;
-    if (warm) {
-      return { probability: baseProb, cooldownMs: speakerCooldownMs(), warm: true };
-    }
-    const coldProb = coldProbRaw != null && Number.isFinite(Number(coldProbRaw))
-      ? Math.max(0, Math.min(1, Number(coldProbRaw)))
-      : baseProb;
-    const coldCd = coldCooldownRaw != null && Number.isFinite(Number(coldCooldownRaw))
-      ? Math.max(0, Number(coldCooldownRaw))
-      : speakerCooldownMs();
-    return { probability: coldProb, cooldownMs: coldCd, warm: false };
+  function resolveSpeakerWakePolicy(st, id, related = false, now = Date.now()) {
+    return speakerWakePolicy(cfg.socialV2?.wake ?? {}, id, st.speakerActivity?.[id], lastSelfSentAtMs(st), now, related);
+  }
+
+  // 只用同群校验过的引用作者和实际 @ 段识别指向。名字仅从本条正文匹配。
+  function relatedSpeakerV2(event, quotedUserId) {
+    const aliases = cfg.socialV2?.wake?.speakerAliases;
+    if (!aliases) return null;
+    const author = String(event.user_id ?? event.sender?.user_id ?? '');
+    const parts = Array.isArray(event.message) ? event.message : [];
+    const ids = Object.keys(aliases).filter((id) => id !== author && configuredSpeakerProbability(id) > 0);
+    const target = ids.find((id) => id === quotedUserId || parts.some((s) => s.type === 'at' && String(s.data?.qq) === id));
+    if (target) return { id: target, directed: true };
+    const text = typeof event.message === 'string' ? event.message
+      : parts.filter((s) => s.type === 'text').map((s) => s.data?.text || '').join(' ');
+    const words = text.toLowerCase().match(/[a-z0-9_]+/g) ?? [];
+    const id = ids.find((id) => Array.isArray(aliases[id]) && aliases[id].some((name) =>
+      typeof name === 'string' && name && (/^[a-z0-9_]+$/i.test(name) ? words.includes(name.toLowerCase()) : text.includes(name))));
+    return id ? { id, directed: false } : null;
   }
 
   function normalWakeBatchMs(st) {
@@ -10238,13 +10255,11 @@ async function main() {
     if (isTimerWakeReason(reason)) return true;
     const source = seq ? st.unread.find((m) => m.seq === seq) : st.unread.at(-1);
     if (!source) return reason === 'poke' && !seq;
-    if (!reason.startsWith('speakerProb:')) return true;
-    const policy = resolveSpeakerWakePolicy(st, source.userId);
-    return !!policy && policy.probability > 0
-      && !speakerWakeCoolingDown(st, source.userId, policy.cooldownMs);
+    if (reason.startsWith('speakerRelated:')) return !!resolveSpeakerWakePolicy(st, source.relatedSpeaker?.id, true);
+    return !reason.startsWith('speakerProb:') || !!resolveSpeakerWakePolicy(st, source.userId);
   }
 
-  function evaluateWakeTriggerV2(key, st, event, kind, plainContent, quoteTargetIsSelf) {
+  function evaluateWakeTriggerV2(key, st, event, kind, plainContent, quoteTargetIsSelf, related) {
     if (kind === 'private') return 'private';
     if (isGroupMutedNow(key)) return null;
     const effectiveSelfId = String(event?.self_id ?? selfUserId ?? '');
@@ -10290,16 +10305,19 @@ async function main() {
     // [local-speaker-prob]
     const speakerId = String(event?.user_id ?? event?.sender?.user_id ?? '');
     const now = Date.now();
-    const speakerPolicy = resolveSpeakerWakePolicy(st, speakerId, now);
-    if (speakerPolicy != null) {
-      if (speakerPolicy.probability <= 0 || speakerWakeCoolingDown(st, speakerId, speakerPolicy.cooldownMs, now)) return null;
+    const id = related?.id ?? speakerId;
+    if (configuredSpeakerProbability(id) != null) {
+      const policy = resolveSpeakerWakePolicy(st, id, !!related, now);
+      if (!policy) return null;
+      const label = cfg.socialV2?.wake?.speakerAliases?.[id]?.[0] || event?.sender?.card || event?.sender?.nickname;
+      const reason = (related ? 'speakerRelated:' : 'speakerProb:') + (sanitizeDisplayName(label) || id);
+      // 结构化引用或 @ 可提升一个正在合并的普通唤醒，不依赖前一次随机抽取。
+      if (related?.directed) return reason;
       const merge = normalizeMessageMergeConfig(cfg.socialV2?.wake);
       const waitMs = merge.enabled ? merge.waitMs : normalWakeBatchMs(st);
-      return takeSpeakerWakeChance(st, speakerPolicy.probability, {
-        now,
-        waitMs,
-        maxWaitMs: merge.enabled ? merge.maxWaitMs : waitMs,
-      }) ? `speakerProb:${sanitizeDisplayName(event?.sender?.card || event?.sender?.nickname) || speakerId}` : null;
+      return takeSpeakerWakeChance(st, policy.probability, {
+        now, waitMs, maxWaitMs: merge.enabled ? merge.maxWaitMs : waitMs,
+      }) ? reason : null;
     }
     if (tr.anyMessage) return 'anyMessage';
     if (tr.question && isDirectedAtAi(plainContent)) return 'question';
@@ -10329,6 +10347,16 @@ async function main() {
   }
 
   function noteModelMessagesV2(st, messages) {
+    // 历史去重与已读回执分开，补充前情永远不会授权跳过未读。
+    const recent = new Set(st.recentMessages.map((m) => m.seq).filter(Number.isSafeInteger));
+    st.shownContextSeqs = new Set([...(st.shownContextSeqs ?? [])].filter((seq) => recent.has(seq)));
+    for (const msg of messages) if (recent.has(msg?.seq)) st.shownContextSeqs.add(msg.seq);
+    const quoted = new Set(messages.map((m) => m?.replyToMessageId).filter(Boolean));
+    if (quoted.size) {
+      for (const m of st.recentMessages) {
+        if (quoted.has(m.messageId) && recent.has(m.seq)) st.shownContextSeqs.add(m.seq);
+      }
+    }
     // Bound receipts by the actual unread buffer; historical/self messages need no receipt.
     const unread = new Set(st.unread.map((m) => m.seq));
     st.modelSeenSeqs = new Set([...st.modelSeenSeqs || []].filter((seq) => unread.has(seq)));
@@ -10421,7 +10449,7 @@ async function main() {
     return [...packet.messages, ...packet.recent, ...(packet.trigger && !packet.trigger.preview ? [packet.trigger] : [])];
   }
 
-  function formatCompactChatLineV2(msg) {
+  function formatCompactChatLineV2(msg, visibleIds) {
     if (!msg) return '';
     if (typeof msg === 'string') return msg;
     const at = msg.at ? `${msg.at} ` : '';
@@ -10443,16 +10471,23 @@ async function main() {
     if (Array.isArray(msg.forwardIds) && msg.forwardIds.length) {
       body = `${body ? `${body} ` : ''}[forwardId=${msg.forwardIds.join(',')}]`;
     }
+    if (msg.quote) {
+      const ref = msg.replyToMessageId;
+      const excerpt = visibleIds.has(ref) ? '' : truncateText(msg.quote.text, 140);
+      if (ref) visibleIds.add(ref);
+      return `${at}${who} → ${msg.quote.sender || '群友'}${excerpt ? `「${excerpt}」` : ''}: ${body || '(空消息)'}`;
+    }
     return `${at}${who}: ${body || '(空消息)'}`;
   }
 
-  function formatWakeSnapshotCompactV2(snapshot, { includeRecent = false } = {}) {
+  function formatWakeSnapshotCompactV2(snapshot) {
     if (!snapshot) return '';
     const lines = [];
-    if (includeRecent && Array.isArray(snapshot.recent) && snapshot.recent.length > 0) {
-      lines.push('【近期参考】');
+    const visibleIds = new Set(snapshotVisibleMessagesV2(snapshot).map((m) => m.messageId).filter(Boolean));
+    if (snapshot.recent.length > 0) {
+      lines.push(snapshot.focused ? '【相关前情】' : '【近期参考】');
       for (const msg of snapshot.recent) {
-        const line = formatCompactChatLineV2(msg);
+        const line = formatCompactChatLineV2(msg, visibleIds);
         if (line) lines.push(line);
       }
       if (Array.isArray(snapshot.messages) && snapshot.messages.length > 0) {
@@ -10461,12 +10496,12 @@ async function main() {
     }
     if (Array.isArray(snapshot.messages)) {
       for (const msg of snapshot.messages) {
-        const line = formatCompactChatLineV2(msg);
+        const line = formatCompactChatLineV2(msg, visibleIds);
         if (line) lines.push(line);
       }
     }
     if (snapshot.trigger) {
-      const tLine = formatCompactChatLineV2(snapshot.trigger);
+      const tLine = formatCompactChatLineV2(snapshot.trigger, visibleIds);
       if (tLine) lines.push(`[触发] ${tLine}`);
     }
     return lines.join('\n');
@@ -10502,7 +10537,7 @@ async function main() {
     return { text: kept.join('\n'), addedLines };
   }
 
-  function buildWakeSnapshotV2(key, triggerSeq = 0, { includeRecent = true } = {}) {
+  function buildWakeSnapshotV2(key, triggerSeq = 0, { includeRecent = true, focusId = null } = {}) {
     const context = cfg.socialV2?.context ?? {};
     const canReadUnread = v2ToolEnabled('getUnread');
     const canReadRecent = v2ToolEnabled('getRecent');
@@ -10531,7 +10566,7 @@ async function main() {
       readThroughSeq: readThroughSeqV2(st),
       partial: st.unread.length > 0
     };
-    const packetRenderedLength = () => formatWakeSnapshotCompactV2(packet, { includeRecent }).length;
+    const packetRenderedLength = () => formatWakeSnapshotCompactV2(packet).length;
     const tryAdd = (field, msg) => {
       const previousThrough = packet.readThroughSeq;
       packet[field].push(compactModelMessage(msg, { now }));
@@ -10577,12 +10612,20 @@ async function main() {
       packet.partial = packet.messages.length < st.unread.length;
       packet.readThroughSeq = readThroughSeqV2(st, snapshotVisibleMessagesV2(packet));
     }
-    if (canReadRecent && maxRecent > 0) {
+    // 先满足新增消息预算，再从本群的滚动缓存补齐冷场后的对话，最多六条。
+    const lastFocus = Math.max(lastSelfSentAtMs(st), st.speakerActivity?.[focusId]?.focusAt || 0);
+    const cold = focusId && now - lastFocus >= Number(cfg.socialV2?.wake?.speakerWarmWindowMs ?? 300000);
+    if (canReadRecent && (cold || maxRecent > 0)) {
       const unread = new Set(st.unread.map((m) => m.seq));
-      const recent = st.recentMessages
-        .filter((m) => (!packet.trigger || m.seq !== packet.trigger.seq) && (!Number.isSafeInteger(m.seq) || !unread.has(m.seq)))
-        .slice(-maxRecent);
-      for (const msg of recent.reverse()) if (!tryAdd('recent', msg)) break;
+      const cited = new Set(snapshotVisibleMessagesV2(packet).map((m) => m.replyToMessageId).filter(Boolean));
+      packet.focused = !!cold;
+      for (let i = st.recentMessages.length - 1; i >= 0 && packet.recent.length < (cold ? 6 : maxRecent); i--) {
+        const m = st.recentMessages[i];
+        if (unread.has(m.seq) || (packet.trigger && m.seq === packet.trigger.seq) || st.shownContextSeqs?.has(m.seq)) continue;
+        if (cold && m.userId !== focusId && m.relatedSpeaker?.id !== focusId) continue;
+        if (cited.has(m.messageId)) continue;
+        if (tryAdd('recent', m) && m.replyToMessageId) cited.add(m.replyToMessageId);
+      }
       packet.recent.reverse();
     }
     return packet;
@@ -10632,22 +10675,30 @@ async function main() {
     const excluded = new Set([
       ...(st.unread ?? []), ...(snapshot?.messages ?? []), ...(snapshot?.recent ?? []), snapshot?.trigger,
     ].map((m) => m?.seq).filter(Number.isSafeInteger));
+    const cited = new Set(snapshot ? snapshotVisibleMessagesV2(snapshot).map((m) => m.replyToMessageId).filter(Boolean) : []);
     const slice = [];
     for (let i = st.recentMessages.length - 1; i >= 0 && slice.length < count; i--) {
       const msg = st.recentMessages[i];
-      if (!msg || excluded.has(msg.seq)) continue;
+      if (!msg || excluded.has(msg.seq) || cited.has(msg.messageId)) continue;
       if (Number.isSafeInteger(msg.seq)) excluded.add(msg.seq);
       slice.unshift(msg);
     }
     if (!slice.length) return '';
     const lines = [];
-    for (const m of slice) {
+    let remaining = 2200;
+    for (const m of slice.reverse()) {
       const who = m.isSelf ? '【你】' : `${m.isOwner ? '[管理员]' : ''}${sanitizeUntrustedText(m.sender || '群友')}`;
       const body = sanitizeUntrustedText(String(m.plain || m.text || '')).slice(0, 140);
-      if (body) lines.push(`- ${who}：${body}`);
+      if (body) {
+        const line = `- ${who}：${body}`;
+        if (line.length > remaining) break;
+        lines.unshift(line);
+        remaining -= line.length + 1;
+        if (snapshot && Number.isSafeInteger(m.seq)) (snapshot.carryoverSeqs ??= []).push(m.seq);
+      }
     }
     if (!lines.length) return '';
-    return `【前情对话接力（上一段超长上下文已自动归档瘦身，以下是最近 ${lines.length} 条已读对话供承接语境）】\n${lines.join('\n').slice(0, 2200)}\n\n`;
+    return `【前情对话接力（上一段超长上下文已自动归档瘦身，以下是最近 ${lines.length} 条已读对话供承接语境）】\n${lines.join('\n')}\n\n`;
   }
 
   function buildWakePromptV2(key, reason, {
@@ -10680,9 +10731,9 @@ async function main() {
       `【唤醒】${wakeParts.join(' | ')}`,
     ];
     if (first && cfg.socialV2?.directReplyEnabled === true) {
-      guide.push('【直出省流】普通纯文本回复直接输出正文（系统自动发送并标已读，换行分条，禁用 Markdown）；潜水直接输出 [SILENT]；仅需引用旧消息、@ 特定群友或发图时再调工具，调工具收尾后只输出「。」。');
+      guide.push('【直出】普通回复只写正文，潜水只写 [SILENT]。');
     } else if (first) {
-      guide.push('【工具发送】文字回复请调用 qq_send_message(throughSeq=readThroughSeq)，潜水请调用 qq_mark_read(throughSeq=readThroughSeq)，工具收尾后只输出「。」。');
+      guide.push('【工具发送】回复用 qq_send_message，潜水用 qq_mark_read。');
     }
     if (!snapshot && v2ToolEnabled('getUnread')) {
       guide.push('请用 qq_get_unread_messages 获取本次未读。');
@@ -10888,7 +10939,7 @@ async function main() {
       }
       // 每次只等一小段（最长 60s）：小时级限频不会一次性睡满一小时而错过中途可用的窗口。
       const waitMs = Math.min(60000, Math.max(1000, Math.round(retryAfterMs) || 5000));
-      if (reason.startsWith('speakerProb:')) return;
+      if (reason.startsWith('speakerProb:') || reason.startsWith('speakerRelated:')) return;
       if (!st.rateLimitRetryTimer) {
         st.rateLimitRetryTimer = setTimeout(() => {
           st.rateLimitRetryTimer = null;
@@ -10923,6 +10974,7 @@ async function main() {
     st.wakeConfig.lastWakeAt = now;
     st.wakeConfig.wakeCount = (st.wakeConfig.wakeCount || 0) + 1;
     st.lastWakeReason = reason;
+    st.probabilitySpeaker = null;
     saveSocialV2State();
     // deliverPrompt 在检测到 opts.wakeReason 时会在完成会话创建与定量换新瘦身判断后唯一构建最新唤醒提示词，
     // 避免提前预构建消耗角色卡注入去重窗口与重复查库/打日志。
@@ -11059,6 +11111,7 @@ async function main() {
     replyCheck: 40,
     timeout: 30,
     proactiveCheck: 20,
+    speakerRelated: 55,
     speakerProb: 10,
     probability: 5,
   };
@@ -11343,8 +11396,14 @@ async function main() {
     };
     const quotedForwardIds = [];
     const quotedMediaList = [];
+    let quote = null;
     const resolveReply = async (messageId) => {
       const info = await resolveReplyInfo(kind, id, messageId, event.self_id);
+      if (info && !quote) quote = { messageId, sender: info.sender, text: info.text, userId: info.userId };
+      if (!info && !quote && kind === 'group' && currentMode === 'reserved2' && /^-?[1-9]\d*$/.test(messageId)) {
+        const local = socialV2.conversations.get(key)?.recentMessages.find((m) => m.messageId === messageId);
+        if (local) quote = { messageId, sender: local.sender, text: local.plain || local.text, userId: local.userId };
+      }
       if (info?.forwardIds?.length) {
         for (const fid of info.forwardIds) {
           if (!quotedForwardIds.includes(fid)) quotedForwardIds.push(fid);
@@ -11383,7 +11442,7 @@ async function main() {
     // 因此必须先解析 quoteTargetIsSelf 再做空文本过滤，避免“只引用不附文”被漏掉。
     const quoteTargetIsSelf = await isQuoteTargetSelf(event.message ?? [], kind, id, event.self_id);
     if (!isSessionAllowedInCurrentMode(key)) return;
-    if (!plainContent && !quoteTargetIsSelf) return;
+    if (!plainContent && !quoteTargetIsSelf && !(kind === 'group' && currentMode === 'reserved2' && configuredSpeakerProbability(quote?.userId) > 0)) return;
     const eventMessageId = event.message_id ?? event.msg_id;
     if (currentMode === 'reserved2' && eventMessageId != null
       && seenMessageIds.has(`${key}:${eventMessageId}`)) return;
@@ -11585,7 +11644,8 @@ async function main() {
         ? (sanitizeDisplayName(event.sender?.card || event.sender?.nickname) || String(event.user_id))
         : (sanitizeDisplayName(event.sender?.nickname || event.sender?.card) || '私聊');
       const allForwardIds = [...new Set([...extractForwardIds(event.message ?? []), ...quotedForwardIds])];
-      const stored = appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? event.sender?.user_id ?? null, allForwardIds);
+      const related = kind === 'group' ? relatedSpeakerV2(event, quote?.userId) : null;
+      const stored = appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? event.sender?.user_id ?? null, allForwardIds, quote, related);
       if (!stored) return;
       if (trpgCritEvent) {
         const critSummary = `[骰娘刚播报结果] ${trpgCritEvent.publicReply}（玩家刚刚触发了大成功/大失败，你可以用自己的角色口吻简短吐槽或接茬一句）`;
@@ -11608,7 +11668,7 @@ async function main() {
         return;
       }
       const st = getSocialV2State(key);
-      const configuredSpeaker = configuredSpeakerProbability(stored.userId) != null;
+      const configuredSpeaker = !!related || configuredSpeakerProbability(stored.userId) != null;
 
       // 🔍 基米求真：主动召唤（基米求真/求真）与可选自动嗅探转发新闻/疑似谣言
       const fcCfg = cfg.socialV2?.factCheck ?? {};
@@ -11669,7 +11729,7 @@ async function main() {
         }
       }
       const reason = st.bootstrapSent || configuredSpeaker
-        ? evaluateWakeTriggerV2(key, st, event, kind, plainContent, quoteTargetIsSelf)
+        ? evaluateWakeTriggerV2(key, st, event, kind, plainContent, quoteTargetIsSelf, related)
         : null;
       // 0 Token 网关层跟风复读（repeat_chain）：群友连续刷相同短句时直接复读，零大模型开销
       const effectiveSelfIdForRepeat = String(event?.self_id ?? selfUserId ?? '').trim();
@@ -12265,22 +12325,28 @@ async function main() {
               const hadExplicitWakeConfig = wakeConfigUpdatedKeys.has(key);
               let directHandled = false;
               let directReplied = false;
+              const directTurn = currentMode === 'reserved2' && cfg.socialV2?.directReplyEnabled === true
+                && ended.reason.kind === 'completed';
               if (
-                currentMode === 'reserved2'
+                directTurn
                 && key
                 && !isSilentTurn
-                && cfg.socialV2?.directReplyEnabled === true
-                && ended.reason.kind === 'completed'
                 && !sendToolSucceeded
                 && !hadExplicitMarkRead
                 && !hadExplicitWakeConfig
-                && ended.text.trim()
+                && ended.finalText.trim()
               ) {
                 const st = getSocialV2State(key);
-                const directPlain = mdToPlain(ended.text);
-                const maxBubbles = Math.max(1, Math.min(6, Number(cfg.socialV2?.send?.maxMessagesPerBurst) || 4));
+                const directPlain = mdToPlain(ended.finalText);
+                const sendCfg = cfg.socialV2?.send ?? {};
+                const maxBubbles = sendCfg.burstEnabled === false ? 1 : Math.max(1, Number(sendCfg.burstMaxMessages) || 8);
                 const directClass = classifyDirectReplyV2(directPlain, maxBubbles);
                 if (directClass.kind === 'silent') {
+                  const activity = st.speakerActivity?.[st.probabilitySpeaker];
+                  if (activity && pendingWakeKeys.has(key) && st.lastWakeReason.startsWith('speakerProb:')) {
+                    activity.silent = Math.min(3, (activity.silent || 0) + 1);
+                    log(`[reserved2] ${key} 概率唤醒后连续潜水 ${activity.silent} 次`);
+                  }
                   const through = readThroughSeqV2(st);
                   const markedCount = acknowledgeMessagesV2(st, through);
                   st.lastActionAt = Date.now();
@@ -12305,19 +12371,26 @@ async function main() {
                     saveSocialV2State();
                     directHandled = true;
                   } else if (!shouldBlockSilentReply(key) && !socialV2.paused && cfg.socialV2?.enabled !== false && !isGroupMutedNow(key)) {
-                    const sendCfg = cfg.socialV2?.send ?? {};
-                    const maxChars = Math.max(100, Number(sendCfg.maxReplyChars) || 500);
-                    const msgs = directClass.messages.map((m) => (m.length > maxChars ? m.slice(0, maxChars) : m));
-                    const through = readThroughSeqV2(st);
-                    const delays = computeGapsV2(msgs, 'auto', undefined, undefined, sendCfg);
-                    try {
-                      const sentMessages = await sendMessagesV2(key, msgs, delays, null, null);
+                    const batch = reserveTextSendV2({ key, st, sendCfg, botPermissions, messages: directClass.messages, direct: true });
+                    if (batch.status) {
+                      log(`[reserved2] 直出回复未发送 ${key}: ${batch.error}`);
+                    } else {
+                      const msgs = batch.messages;
+                      const through = readThroughSeqV2(st);
+                      let sentMessages;
+                      try {
+                        const delays = computeGapsV2(msgs, 'auto', undefined, undefined, sendCfg);
+                        sentMessages = await sendMessagesV2(key, msgs, delays, null, null);
+                      } catch (sendErr) {
+                        sentMessages = sendErr?.sent ?? [];
+                        batch.rollback(sentMessages.length);
+                        if (!sentMessages.length) saveSocialV2State();
+                        log(`[reserved2] 直出回复发送异常 ${key}: 已发 ${sentMessages.length}/${msgs.length} 条，${sendErr?.message ?? sendErr}`);
+                      }
                       if (sentMessages.length > 0) {
                         recordSentMessagesV2(key, sentMessages);
                         const markedCount = acknowledgeMessagesV2(st, through);
-                        const nowSend = Date.now();
-                        st.lastAiReplyAt = nowSend;
-                        st.lastActionAt = nowSend;
+                        st.lastAiReplyAt = st.lastActionAt = Date.now();
                         st.wakeConfig.noActionCount = 0;
                         ensureWakeableV2(st, { key });
                         saveSocialV2State();
@@ -12325,22 +12398,6 @@ async function main() {
                         directReplied = true;
                         log(`[reserved2] 直出回复 ${key}: 成功 ${sentMessages.length}/${msgs.length} 条 (自动标已读 ${markedCount} 条)`);
                         appendActivity(`${key} [reserved2] 直出回复：${sentMessages[0].slice(0, 80)}${sentMessages.length > 1 ? '（分' + sentMessages.length + '条）' : ''}${sentMessages[0].length > 80 ? '…' : ''}`);
-                      }
-                    } catch (sendErr) {
-                      if (sendErr?.sent?.length) {
-                        recordSentMessagesV2(key, sendErr.sent);
-                        const markedCount = acknowledgeMessagesV2(st, through);
-                        const nowSend = Date.now();
-                        st.lastAiReplyAt = nowSend;
-                        st.lastActionAt = nowSend;
-                        st.wakeConfig.noActionCount = 0;
-                        ensureWakeableV2(st, { key });
-                        saveSocialV2State();
-                        directHandled = true;
-                        directReplied = true;
-                        log(`[reserved2] 直出回复部分成功 ${key}: ${sendErr.sent.length}/${msgs.length} 条 (标已读 ${markedCount} 条): ${sendErr?.message ?? sendErr}`);
-                      } else {
-                        log(`[reserved2] 直出回复发送失败 ${key}: ${sendErr?.message ?? sendErr}`);
                       }
                     }
                   }
@@ -12371,6 +12428,11 @@ async function main() {
                   log(`[reserved2] ${key} 回合结束但缺少 turn/start（重连补发），跳过无行动计数`);
                 }
                 const turnReplied = Boolean(sendToolHit || directReplied || (turnStart > 0 && st.lastAiReplyAt >= turnStart));
+                st.probabilitySpeaker = null;
+                if (turnReplied && Object.values(st.speakerActivity ?? {}).some((a) => a.silent)) {
+                  for (const activity of Object.values(st.speakerActivity)) activity.silent = 0;
+                  saveSocialV2State();
+                }
                 const turnLatencyMs = turnStart > 0 ? Math.max(0, Date.now() - turnStart) : 0;
                 runtimeMetrics.recordTurnOutcome({ replied: turnReplied, latencyMs: turnLatencyMs, key });
               }
@@ -12442,7 +12504,8 @@ async function main() {
               // 繁忙期间被暂存的唤醒原因：当前 turn 结束后补一次（定时器类与消息类语义不同，
               // 详见 replayPendingWakeReasonsV2 的注释）。
               replayPendingWakeReasonsV2(key);
-              if (directHandled) continue;
+              // 直出已完成判定。拦截、限流、失败或无最终正文时也不能再走旧私聊兜底。
+              if (directTurn) continue;
               if (ended.reason.kind === 'completed' && ended.text.trim()) {
                 const plain = mdToPlain(ended.text);
                 // 纯 Markdown/空白输出按“无文本”处理，避免后续 planSocialTimeline 拿空串崩溃。

@@ -14,25 +14,28 @@ export function createTurnCollector() {
   return {
     push(event) {
       if (event.type === 'turn/start') {
-        turns.set(event.data.turn, { text: '' });
+        turns.set(event.data.turn, { text: '', finalText: '' });
         return null;
       }
-      if (event.type === 'assistant/chunk') {
+      if (event.type === 'tool/call' || event.type === 'tool/result') {
+        // 工具前的过渡语不能当成最终答复，即便工具后没有正文。
+        const t = turns.get(event.data.turn);
+        if (t) t.finalText = '';
         return null;
       }
       if (event.type === 'assistant/message') {
         const t = turns.get(event.data.turn);
         if (!t) return null;
-        for (const block of event.data.message?.content ?? []) {
-          if (block?.type === 'text' && typeof block.text === 'string') t.text += block.text;
-        }
+        const text = blocksToText(event.data.message?.content);
+        t.text += text;
+        if (text.trim()) t.finalText = text;
         return null;
       }
       if (event.type === 'turn/end') {
         const t = turns.get(event.data.turn);
         turns.delete(event.data.turn);
         if (!t) return null;
-        return { turn: event.data.turn, reason: event.data.reason, text: t.text };
+        return { turn: event.data.turn, reason: event.data.reason, text: t.text, finalText: t.finalText };
       }
       return null;
     },

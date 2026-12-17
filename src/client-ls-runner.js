@@ -908,7 +908,7 @@ export function buildFirstTurnSystemEnvelope(_workspaceDir, userPrompt, {
   } catch {}
   const toolQuickRef = isQqPrompt(userPrompt) ? [
     `【MCP ServerName="${safeServer}"】`,
-    '以下均带 key、token。发言 qq_send_message(messages,throughSeq)；潜水 qq_mark_read(throughSeq)。',
+    '调用 QQ 工具时带当前 key、token。',
     '看图 qq_get_message_images(messageId)；转发 qq_get_forward_msg(id)；补拉 qq_get_unread_messages(afterSeq,limit)。',
   ].join('\n') : '';
   return [
