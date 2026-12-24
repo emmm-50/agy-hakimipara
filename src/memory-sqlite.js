@@ -489,6 +489,7 @@ export function createSqliteMemoryEngine({
   affectionConfig = DEFAULT_AFFECTION_CONFIG,
   log = () => {},
   ranker = rankByBm25,
+  fuse = fuseRrfAndMmr,
 } = {}) {
   fs.mkdirSync(stateDir, { recursive: true });
   const dbPath = path.join(stateDir, 'memory-v2.sqlite');
@@ -2012,7 +2013,7 @@ export function createSqliteMemoryEngine({
           { items: recencyRanked, weight: 0.65 },
         ]
       : [{ items: recencyRanked, weight: 1.0 }];
-    return fuseRrfAndMmr(
+    return fuse(
       rrfChannels,
       {
         limit: lim,
@@ -2108,7 +2109,7 @@ export function createSqliteMemoryEngine({
       .filter((r) => Number(r.importance) >= 5)
       .sort((a, b) => (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0));
 
-    return fuseRrfAndMmr(
+    return fuse(
       [
         { items: textHits, weight: tw * 2.2 },
         { items: vecRanked, weight: vw * 2.2 },

@@ -89,7 +89,7 @@ const store = createSharedMemoryStore({ filePath, ranker: rankByBm25 });
 
 同一临时 SQLite 库的 6 组历史搜索、8 组召回及对应提示词在两端一致，含分页、跨群和私聊隔离。原用例仅更换编号的夜宵记录会合并，另用不同城市与餐点确认写入 65 个不同的新 ID。原键盘事实仍排第一，观察到扩展接收 61 个候选，阈值 0.05。
 
-`scripts/test-second-batch.mjs` 整体导入缺少 `@modelcontextprotocol/sdk`。仅将两段原用例及所需导入经标准输入执行，L0 历史与 Issue #8 隔离均通过。未测异步向量召回及生产入口。
+阶段五曾因缺少 `@modelcontextprotocol/sdk` 仅单独运行两段原用例，阶段七已从原测试文件补跑。
 
 ## 第六阶段 · RRF 融合与 MMR 去重
 
@@ -97,4 +97,10 @@ const store = createSharedMemoryStore({ filePath, ranker: rankByBm25 });
 
 核心和扩展均通过离线 release 构建。原 `scripts/test-group-style-and-rrf.mjs` 的 BM25 子项通过。Node 22 直接对照两端，咖啡样例均返回原对象 1、3。另含重复 ID、排名空洞、同分、空输入、衰减、孤立代理码元 ID、缺省 ID 等共八组，返回对象与顺序一致。前七组同时核对了回调顺序。
 
-尚未在 SQLite 选择 Rust 融合。续接从 `src/memory-sqlite.js` 的 `recall` 与 `recallAsync` 核对调用关系，保持默认 JS。
+## 第七阶段 · SQLite 同步和异步融合
+
+`createSqliteMemoryEngine({ stateDir, ranker: rankByBm25, fuse: fuseRrfAndMmr })` 可选择第二、六阶段的 Rust 适配器。默认仍走 JS。同步召回融合 BM25 与近期候选，异步召回先调用同步召回，再融合文本、向量与置顶候选。
+
+Node 22 通过 `computeLocalSemanticVector` 与 `upsertFactEmbedding` 写入 7 条本地 256 维向量。同库两群、两私聊的同步和异步输出分别与 JS 一致。甲群三路候选 ID 为 [3, 1]、[1, 3, 2, 4]、[1]。48 小时前的短期状态 2 被剔除。同步返回 [3, 1]，异步返回 [1, 3, 4]，其中 4 是同群其他成员的公开事实，两端均可由向量命中。本次群聊未出现其他群或私聊事实，私聊可召回本人跨群事实。
+
+独立副本依锁文件安装普通项目依赖，禁用生命周期脚本。临时数据目录指向隔离区。原文件 `test-group-style-and-rrf.mjs` 的 BM25 和 SQLite 子项、`test-second-batch.mjs` 的 L0 历史和 Issue #8 子项均通过。未接入生产入口或外部嵌入服务。
