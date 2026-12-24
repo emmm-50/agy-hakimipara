@@ -1,7 +1,11 @@
 //! Pure text ranking counterpart of src/bm25-search.js.
 use std::collections::HashMap;
 
-const STOP_CHARS: &str = "的了是在我你他她它们这那和与或就都也很啊呢吧吗哦哈呀啦呗嘛噢嗯唉喂嘿有没不要去来说看把被给让个人";
+const STOP_CHARS: &[char] = &[
+    '的', '了', '是', '在', '我', '你', '他', '她', '它', '们', '这', '那', '和', '与', '或', '就',
+    '都', '也', '很', '啊', '呢', '吧', '吗', '哦', '哈', '呀', '啦', '呗', '嘛', '噢', '嗯', '唉',
+    '喂', '嘿', '有', '没', '不', '要', '去', '来', '说', '看', '把', '被', '给', '让', '个', '人',
+];
 const STOP_WORDS: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "have", "not", "you",
 ];
@@ -10,30 +14,37 @@ fn is_cjk(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}')
 }
 
-pub fn tokenize_multilingual(text: &str) -> Vec<String> {
-    let low = text.to_lowercase();
+fn visit_tokens<'a>(low: &'a str, mut emit: impl FnMut(&'a str)) {
     // ASCII tokens precede all CJK tokens, including at the query cutoff.
-    let mut tokens: Vec<_> = low
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|w| w.len() >= 2 && !STOP_WORDS.contains(w))
-        .map(str::to_owned)
-        .collect();
-    for run in low.split(|c| !is_cjk(c)).filter(|s| !s.is_empty()) {
-        // Only BMP ranges match, so each character spans one JS code unit.
-        let chars: Vec<_> = run.chars().collect();
-        for pair in chars.windows(2) {
-            if !pair.iter().all(|&c| STOP_CHARS.contains(c)) {
-                tokens.push(pair.iter().collect());
-            }
+    for word in low.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if word.len() >= 2 && !STOP_WORDS.contains(&word) {
+            emit(word);
         }
-        if chars.len() <= 4 {
-            for c in chars {
-                if !STOP_CHARS.contains(c) {
-                    tokens.push(c.to_string());
+    }
+    // Every character matched by is_cjk occupies three UTF-8 bytes and one JS code unit.
+    const CJK_BYTES: usize = 3;
+    for run in low.split(|c| !is_cjk(c)).filter(|s| !s.is_empty()) {
+        let mut prev_stop = false;
+        for (i, c) in run.char_indices() {
+            let stop = STOP_CHARS.contains(&c);
+            if i > 0 && !(prev_stop && stop) {
+                emit(&run[i - CJK_BYTES..i + CJK_BYTES]);
+            }
+            prev_stop = stop;
+        }
+        if run.len() <= 4 * CJK_BYTES {
+            for (i, c) in run.char_indices() {
+                if !STOP_CHARS.contains(&c) {
+                    emit(&run[i..i + CJK_BYTES]);
                 }
             }
         }
     }
+}
+
+pub fn tokenize_multilingual(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    visit_tokens(&text.to_lowercase(), |t| tokens.push(t.to_owned()));
     tokens
 }
 
@@ -81,38 +92,40 @@ pub fn rank_by_bm25(docs: &[&str], query: &str, options: Options) -> Vec<Hit> {
 
     // Assign columns in first-seen order so floating point sums follow JS Map order.
     let mut columns = HashMap::new();
-    for token in tokenize_multilingual(query) {
+    let query = query.to_lowercase();
+    visit_tokens(&query, |token| {
         let next = columns.len();
-        columns.entry(token).or_insert(next);
-        if columns.len() == 64 {
-            break;
+        if next < 64 {
+            columns.entry(token).or_insert(next);
         }
-    }
-    if columns.is_empty() {
+    });
+    let width = columns.len();
+    if width == 0 {
         return vec![];
     }
 
-    let mut df = vec![0usize; columns.len()];
-    let mut rows = Vec::with_capacity(docs.len());
-    let mut total = 0;
-    for doc in docs {
-        let tokens = tokenize_multilingual(doc);
-        let mut counts = vec![0usize; columns.len()];
-        for token in &tokens {
+    let mut df = vec![0usize; width];
+    let mut counts = vec![0usize; docs.len() * width];
+    let mut lengths = Vec::with_capacity(docs.len());
+    let mut total = 0usize;
+    for (doc, row) in docs.iter().zip(counts.chunks_exact_mut(width)) {
+        let mut len = 0usize;
+        visit_tokens(&doc.to_lowercase(), |token| {
+            len += 1;
             if let Some(&i) = columns.get(token) {
-                if counts[i] == 0 {
+                if row[i] == 0 {
                     df[i] += 1;
                 }
-                counts[i] += 1;
+                row[i] += 1;
             }
-        }
-        total += tokens.len();
-        rows.push((tokens.len(), counts));
+        });
+        total += len;
+        lengths.push(len);
     }
 
     let n = docs.len() as f64;
     let avg = (total as f64 / n).max(1.0);
-    let norm = (columns.len() as f64).sqrt();
+    let norm = (width as f64).sqrt();
     let idf: Vec<_> = df
         .into_iter()
         .map(|freq| {
@@ -121,10 +134,14 @@ pub fn rank_by_bm25(docs: &[&str], query: &str, options: Options) -> Vec<Hit> {
         })
         .collect();
     let mut hits = Vec::new();
-    for (index, (len, counts)) in rows.into_iter().enumerate() {
+    for (index, (len, row)) in lengths
+        .into_iter()
+        .zip(counts.chunks_exact(width))
+        .enumerate()
+    {
         let dl = len.max(1) as f64;
         let mut raw = 0.0;
-        for (count, weight) in counts.into_iter().zip(&idf) {
+        for (&count, weight) in row.iter().zip(&idf) {
             if count > 0 {
                 let tf = count as f64;
                 let denom = tf + k1 * (1.0 - b + b * (dl / avg));
