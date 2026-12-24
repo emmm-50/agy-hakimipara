@@ -82,7 +82,11 @@ function normalizeEntry(raw) {
   };
 }
 
-export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SHARED_MEMORY_CONFIG } = {}) {
+export function createSharedMemoryStore({
+  filePath,
+  getConfig = () => DEFAULT_SHARED_MEMORY_CONFIG,
+  ranker = rankByBm25,
+} = {}) {
   if (!filePath) throw new Error('shared-memory filePath is required');
 
   let cache = null;
@@ -197,7 +201,7 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
     exactHits.sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (b.updatedAt - a.updatedAt));
 
     const bm25Candidates = scopeFiltered.filter((item) => !exactIds.has(item.id));
-    const bm25Hits = rankByBm25(bm25Candidates, rawKw, {
+    const bm25Hits = ranker(bm25Candidates, rawKw, {
       getText: (it) => `${it.content} ${it.category} ${it.source}`,
       minScore: 0.12,
     }).map((r) => r.item);
@@ -390,7 +394,7 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
       getText: (it) => it.content,
       isPinned: (it) => Boolean(it.pinned),
       getTime: (it) => Number(it.updatedAt) || 0,
-    });
+    }, ranker);
     if (!items.length) return '';
 
     const catLabel = {

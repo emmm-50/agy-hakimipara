@@ -143,9 +143,10 @@ export function rankByBm25(items, queryText, opts = {}) {
  *   isPinned?: (item: T) => boolean,
  *   getTime?: (item: T) => number,
  * }} [opts]
+ * @param {typeof rankByBm25} [ranker]
  * @returns {T[]}
  */
-export function selectHybridMemories(allItems, opts = {}) {
+export function selectHybridMemories(allItems, opts = {}, ranker = rankByBm25) {
   const list = Array.isArray(allItems) ? allItems : [];
   const limit = Math.max(0, Number(opts.limit) || 12);
   if (limit <= 0 || list.length === 0) return [];
@@ -160,7 +161,7 @@ export function selectHybridMemories(allItems, opts = {}) {
   }
 
   if (queryText && list.length <= limit) {
-    const ranked = rankByBm25(list, queryText, { getText, minScore: 0.05 });
+    const ranked = ranker(list, queryText, { getText, minScore: 0.05 });
     const scoreMap = new Map(ranked.map((r) => [r.item, r.score]));
     return [...list].sort((a, b) => {
       const sa = scoreMap.get(a) || 0;
@@ -193,7 +194,7 @@ export function selectHybridMemories(allItems, opts = {}) {
   // 2. BM25 话题高相关召回（最多占剩余槽位的 65%，保底至少留 2~4 个近期槽位防近因遗忘）
   if (queryText) {
     const bm25Quota = Math.max(1, Math.ceil(remainingSlots * 0.65));
-    const ranked = rankByBm25(restPool, queryText, { getText, minScore: 0.08 });
+    const ranked = ranker(restPool, queryText, { getText, minScore: 0.08 });
     let pickedBm25 = 0;
     for (const r of ranked) {
       if (pickedBm25 >= bm25Quota || chosen.length >= limit) break;
