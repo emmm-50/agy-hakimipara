@@ -484,7 +484,12 @@ function normalizeProfileGroupId(v) {
   return s.replace(/\D/g, '');
 }
 
-export function createSqliteMemoryEngine({ stateDir = '', affectionConfig = DEFAULT_AFFECTION_CONFIG, log = () => {} } = {}) {
+export function createSqliteMemoryEngine({
+  stateDir = '',
+  affectionConfig = DEFAULT_AFFECTION_CONFIG,
+  log = () => {},
+  ranker = rankByBm25,
+} = {}) {
   fs.mkdirSync(stateDir, { recursive: true });
   const dbPath = path.join(stateDir, 'memory-v2.sqlite');
   const db = new DatabaseSync(dbPath);
@@ -953,7 +958,7 @@ export function createSqliteMemoryEngine({ stateDir = '', affectionConfig = DEFA
       limit: allMatched.length,
       getText: (r) => `${r.nickname ? r.nickname + ' ' : ''}${r.text || ''}`,
       getTime: (r) => Number(r.created_at) || 0,
-    });
+    }, ranker);
     const sliced = ranked.slice(off, off + lim);
     return {
       ok: true,
@@ -1991,7 +1996,7 @@ export function createSqliteMemoryEngine({ stateDir = '', affectionConfig = DEFA
     if (!aliveCandidates.length) return [];
 
     const bm25Hits = q
-      ? rankByBm25(aliveCandidates, q, { getText: (r) => r.content, minScore: 0.05 }).map((x) => x.item)
+      ? ranker(aliveCandidates, q, { getText: (r) => r.content, minScore: 0.05 }).map((x) => x.item)
       : [];
     // 若无 BM25 关键词命中且指定了说话人，过滤掉可能仅因单字擦边混入的非本人事实
     const recencyPool = (!isPrivate && cleanOwner)

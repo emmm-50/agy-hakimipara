@@ -82,3 +82,11 @@ const store = createSharedMemoryStore({ filePath, ranker: rankByBm25 });
 | 长查询提示词 | 564.4 / 734.3 | 174.2 / 184.6 | 169.0 / 178.2 |
 
 三路输出一致。再次复测，普通查询和提示词的中位耗时较第一轮下降约 13% 和 15%，长查询对应收益约 4% 和 3%。尾延迟有波动，普通提示词第二次复测 P95 从 162.2 升至 194.2 微秒，不能据此保证尾延迟改善。
+
+## 第五阶段 · SQLite 历史与事实
+
+`createSqliteMemoryEngine({ stateDir, ranker: rankByBm25 })` 可显式传入第二阶段的 Rust 适配器。省略 `ranker` 仍走 JS。仅替换 `searchHistory` 的混合排序与 `recall` 的 BM25 评分，SQL 预筛、权限、衰减、融合及异步逻辑保持原样。
+
+同一临时 SQLite 库的 6 组历史搜索、8 组召回及对应提示词在两端一致，含分页、跨群和私聊隔离。原用例仅更换编号的夜宵记录会合并，另用不同城市与餐点确认写入 65 个不同的新 ID。原键盘事实仍排第一，观察到扩展接收 61 个候选，阈值 0.05。
+
+`scripts/test-second-batch.mjs` 整体导入缺少 `@modelcontextprotocol/sdk`。仅将两段原用例及所需导入经标准输入执行，L0 历史与 Issue #8 隔离均通过。未测异步向量召回及生产入口。续接可先核对 `recallAsync` 与同步召回的复用关系。
