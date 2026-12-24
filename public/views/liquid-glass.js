@@ -354,7 +354,6 @@
     if (!btn || isCardEaseElement(btn)) return;
     if (
       btn.classList.contains('primary')
-      || btn.id === 'openUpdaterBtn'
       || (btn.matches && btn.matches('.mode-row > button, .ms-model-card, .ob-preset-card'))
     ) {
       emitVolumetricLight(btn);

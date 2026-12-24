@@ -354,116 +354,6 @@ button.planned {
   border-radius:9px;
   color:var(--icon)
 }
-.update-pill-btn {
-  display:inline-flex;
-  align-items:center;
-  gap:6px;
-  height:34px;
-  padding:0 12px;
-  font-size:12px;
-  font-weight:500;
-  border-radius:9px;
-  border:1px solid var(--card-border);
-  background:var(--surface);
-  color:var(--text-secondary);
-  cursor:pointer;
-  transition:all .16s ease
-}
-.update-pill-btn:hover {
-  border-color:var(--border-strong);
-  color:var(--text-strong)
-}
-.update-pill-btn.has-update {
-  border-color:#4d6bfe88;
-  background:#4d6bfe18;
-  color:#3c59eb;
-  font-weight:600;
-  animation:updatePillPulse 2.4s ease-in-out infinite
-}
-[data-theme="dark"] .update-pill-btn.has-update {
-  color:#8da2ff;
-  background:#4d6bfe28;
-  border-color:#6982ff88
-}
-@keyframes updatePillPulse {
-  0%, 100% { box-shadow:0 0 0 0 rgba(77,107,254,0.32); }
-  50% { box-shadow:0 0 0 6px rgba(77,107,254,0); }
-}
-.update-alert-banner {
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  gap:14px;
-  flex-wrap:wrap;
-  padding:12px 16px;
-  margin-bottom:16px;
-  border-radius:14px;
-  border:1px solid rgba(77,107,254,0.42);
-  background:linear-gradient(135deg,rgba(77,107,254,0.14),rgba(16,185,129,0.08));
-  backdrop-filter:blur(12px);
-  -webkit-backdrop-filter:blur(12px);
-  box-shadow:0 8px 24px rgba(77,107,254,0.10)
-}
-[data-theme="dark"] .update-alert-banner {
-  border-color:rgba(129,140,248,0.45);
-  background:linear-gradient(135deg,rgba(77,107,254,0.22),rgba(16,185,129,0.12))
-}
-.update-alert-banner[hidden] { display:none !important }
-.update-alert-banner-main { min-width:0; flex:1 }
-.update-alert-banner-title {
-  display:flex;
-  align-items:center;
-  gap:8px;
-  font-size:14px;
-  font-weight:700;
-  color:var(--text-strong)
-}
-.update-alert-banner-desc {
-  margin:3px 0 0;
-  font-size:12.5px;
-  color:var(--text-secondary);
-  line-height:1.5
-}
-.update-alert-banner-actions {
-  display:flex;
-  align-items:center;
-  gap:8px;
-  flex-wrap:wrap;
-  flex-shrink:0
-}
-.update-dot {
-  width:7px;
-  height:7px;
-  border-radius:50%;
-  background:#3b82f6;
-  box-shadow:0 0 0 3px #3b82f633
-}
-.update-info-grid {
-  display:grid;
-  grid-template-columns:1fr 1fr;
-  gap:12px;
-  margin:14px 0
-}
-.update-info-box {
-  padding:14px;
-  border-radius:12px;
-  border:1px solid var(--border);
-  background:var(--surface-open)
-}
-.update-info-box h4 {
-  margin:0 0 6px;
-  font-size:12px;
-  color:var(--muted)
-}
-.update-info-box .ver-main {
-  font-size:15px;
-  font-weight:600;
-  color:var(--text-strong);
-  margin-bottom:4px
-}
-@media (max-width:640px) {
-  .update-info-grid { grid-template-columns:1fr }
-}
 main {
   padding:38px 40px 20px;
   max-width:1514px;
@@ -3520,7 +3410,6 @@ button:active:not(:disabled) {
 
   /* 液态冰晶果冻药丸按钮 */
   button,
-  .update-pill-btn,
   .icon-button {
     border-radius: 999px;
     background: var(--surface-chip-strong);
@@ -3533,7 +3422,6 @@ button:active:not(:disabled) {
     transition: background 0.18s ease, box-shadow 0.18s ease, color 0.18s ease;
   }
   button:hover:not(:disabled),
-  .update-pill-btn:hover:not(:disabled),
   .icon-button:hover:not(:disabled) {
     background: var(--surface-hover);
   }
@@ -4174,8 +4062,7 @@ button:active:not(:disabled) {
   .card,
   .overview-summary .metric:not(.metric-link),
   button.ms-effort-pill,
-  .v2-tool-item,
-  .update-info-box {
+  .v2-tool-item {
     transition:
       transform 0.32s cubic-bezier(0.16, 1, 0.3, 1),
       box-shadow 0.32s cubic-bezier(0.16, 1, 0.3, 1),
@@ -4188,7 +4075,6 @@ button:active:not(:disabled) {
   html:not(.spring-reduced-motion) button:not(.ms-effort-pill),
   html:not(.spring-reduced-motion) .metric-link,
   html:not(.spring-reduced-motion) .persona-item,
-  html:not(.spring-reduced-motion) .update-pill-btn,
   html:not(.spring-reduced-motion) .icon-button,
   html:not(.spring-reduced-motion) .nav-item,
   html:not(.spring-reduced-motion) .sidebar .nav-item:not(.active),
@@ -4215,7 +4101,6 @@ button:active:not(:disabled) {
 
   /* 弹簧按压触底时的景深阴影收紧与内凹高光反馈 */
   button[data-spring-pressed="1"]:not(:disabled),
-  .update-pill-btn[data-spring-pressed="1"]:not(:disabled),
   .icon-button[data-spring-pressed="1"]:not(:disabled),
   .tag[data-spring-pressed="1"] {
     box-shadow:
@@ -6639,188 +6524,6 @@ button:active:not(:disabled) {
   .v2-oh-stat-val b { font-size: 15px; color: var(--text-strong); font-weight: 700; }
   .wake-monitor-top .wm-key { font-size:11px; color:var(--muted-soft); font-weight:400; margin-left:6px; }
 
-  /* ── 在线更新：液态玻璃进度条 ── */
-  .lg-upd-progress {
-    margin: 0 0 12px;
-    padding: 12px 14px;
-    border-radius: 16px;
-    background: rgba(255, 255, 255, 0.32);
-    border: 1px solid var(--card-border);
-    backdrop-filter: blur(14px) saturate(165%);
-    -webkit-backdrop-filter: blur(14px) saturate(165%);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 6px 18px -8px rgba(15, 23, 42, 0.14);
-  }
-  [data-theme="dark"] .lg-upd-progress {
-    background: rgba(15, 23, 42, 0.42);
-    border-color: rgba(148, 163, 184, 0.22);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 10px 24px -10px rgba(0, 0, 0, 0.5);
-  }
-  .lg-upd-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    margin-bottom: 8px;
-    font-size: 12.5px;
-  }
-  .lg-upd-head-right {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-  .lg-upd-speed {
-    font-size: 11px;
-    font-variant-numeric: tabular-nums;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: rgba(59, 130, 246, 0.14);
-    border: 1px solid rgba(96, 165, 250, 0.28);
-    color: var(--text);
-    white-space: nowrap;
-  }
-  .lg-upd-speed.is-stalled {
-    background: rgba(245, 158, 11, 0.16);
-    border-color: rgba(245, 158, 11, 0.45);
-    color: #fbbf24;
-  }
-  :root:not([data-theme="dark"]) .lg-upd-speed.is-stalled {
-    color: #b45309;
-  }
-  .lg-upd-stage {
-    color: var(--text);
-    font-weight: 550;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .persona-tab-hidden { display: none !important; }
-  .lg-upd-pct {
-    font-size: 13px;
-    font-variant-numeric: tabular-nums;
-    color: var(--accent);
-    flex-shrink: 0;
-  }
-  .lg-upd-track {
-    position: relative;
-    height: 14px;
-    border-radius: 999px;
-    padding: 2px;
-    overflow: hidden;
-    background: rgba(148, 163, 184, 0.18);
-    border: 1px solid rgba(255, 255, 255, 0.45);
-    backdrop-filter: blur(14px) saturate(165%);
-    -webkit-backdrop-filter: blur(14px) saturate(165%);
-    box-shadow: inset 0 2px 5px rgba(15, 23, 42, 0.16), 0 1px 0 rgba(255, 255, 255, 0.5);
-  }
-  [data-theme="dark"] .lg-upd-track {
-    background: rgba(15, 23, 42, 0.65);
-    border-color: rgba(148, 163, 184, 0.22);
-    box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.08);
-  }
-  .lg-upd-fill {
-    position: relative;
-    height: 100%;
-    min-width: 10px;
-    border-radius: 999px;
-    overflow: hidden;
-    background: linear-gradient(90deg, rgba(59, 130, 246, 0.92) 0%, rgba(99, 102, 241, 0.94) 55%, rgba(56, 189, 248, 0.96) 100%);
-    box-shadow:
-      inset 0 1.5px 1px rgba(255, 255, 255, 0.72),
-      inset 0 -1px 2px rgba(30, 58, 138, 0.35),
-      0 0 14px rgba(59, 130, 246, 0.45);
-    transition: width 0.38s cubic-bezier(0.16, 1, 0.3, 1), background 0.3s ease;
-  }
-  .lg-upd-fill::before {
-    content: '';
-    position: absolute;
-    right: 2px;
-    top: 1px;
-    bottom: 1px;
-    width: 14px;
-    border-radius: 999px;
-    background: radial-gradient(circle at 70% 50%, rgba(255, 255, 255, 0.88), rgba(255, 255, 255, 0));
-    pointer-events: none;
-  }
-  .lg-upd-fill::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(110deg, transparent 20%, rgba(255, 255, 255, 0.48) 48%, transparent 76%);
-    transform: translateX(-100%);
-    animation: lgUpdShimmer 1.7s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-    pointer-events: none;
-  }
-  .lg-upd-fill.is-done {
-    background: linear-gradient(90deg, rgba(16, 185, 129, 0.92) 0%, rgba(52, 211, 153, 0.96) 100%);
-    box-shadow: inset 0 1.5px 1px rgba(255, 255, 255, 0.74), 0 0 14px rgba(16, 185, 129, 0.45);
-  }
-  .lg-upd-fill.is-error {
-    background: linear-gradient(90deg, rgba(239, 68, 68, 0.92) 0%, rgba(248, 113, 113, 0.94) 100%);
-    box-shadow: inset 0 1.5px 1px rgba(255, 255, 255, 0.56), 0 0 12px rgba(239, 68, 68, 0.4);
-  }
-  .lg-upd-fill.is-done::after,
-  .lg-upd-fill.is-error::after {
-    animation: none;
-    opacity: 0;
-  }
-  @keyframes lgUpdShimmer {
-    0% { transform: translateX(-100%); }
-    100% { transform: translateX(180%); }
-  }
-  .lg-upd-steps {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 6px;
-    margin-top: 10px;
-    font-size: 11px;
-    color: var(--muted-soft);
-  }
-  .lg-upd-steps span {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    white-space: nowrap;
-  }
-  .lg-upd-steps i {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: rgba(148, 163, 184, 0.45);
-    flex-shrink: 0;
-    transition: background 0.25s ease, box-shadow 0.25s ease;
-  }
-  .lg-upd-steps span.is-active {
-    color: var(--text-strong);
-    font-weight: 600;
-  }
-  .lg-upd-steps span.is-active i {
-    background: var(--accent);
-    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.24);
-    animation: lgUpdPulse 1.3s ease-in-out infinite;
-  }
-  .lg-upd-steps span.is-done {
-    color: var(--text);
-  }
-  .lg-upd-steps span.is-done i {
-    background: #22c55e;
-    box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.18);
-  }
-  @keyframes lgUpdPulse {
-    0%, 100% { box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25); }
-    50% { box-shadow: 0 0 0 5px rgba(59, 130, 246, 0.12); }
-  }
-  html.spring-reduced-motion .lg-upd-fill::after,
-  html.spring-reduced-motion .lg-upd-steps span.is-active i {
-    animation: none !important;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .lg-upd-fill::after,
-    .lg-upd-steps span.is-active i {
-      animation: none !important;
-    }
-  }
-
 body.console {
   --bg: #f2f6fb; --sidebar-bg: #f2f6fb; --surface: #ffffff; --surface-subtle: #f7faff; --surface-hover: #ecf2fc;
   --card: #ffffff; --topbar-bg: rgba(255, 255, 255, .92); --overlay: rgba(32, 45, 69, .42);
@@ -6983,7 +6686,7 @@ body.console .console-fold[open]>summary { color:var(--accent-soft-fg) }
 body.console .console-fold[open]>summary::after { transform:rotate(225deg); margin-top:6px }
 body.console .console-fold[open]>.card, body.console .console-fold[open]>.console-fold { margin-bottom:14px }
 body.console .console-fold>.console-fold { margin-left:14px }
-body.console button:is(.small,.icon-button,.update-pill-btn,.primary,.tag), body.console .page-heading button, body.console button.aq-select-trigger {
+body.console button:is(.small,.icon-button,.primary,.tag), body.console .page-heading button, body.console button.aq-select-trigger {
   border-radius:9px; border:1px solid var(--border-input); color:var(--text); background:var(--surface); box-shadow:none; text-shadow:none; white-space:normal; font-size:13px; line-height:1.5
 }
 body.console button:is(.primary,.tag.active):not(.v2-preset-card) { color:white; background:#315fbc; border-color:#315fbc }
@@ -7143,7 +6846,7 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
   <div class="workspace">
     <header class="topbar">
       <div class="breadcrumb">工作空间<span>/</span><span id="breadcrumbPage">概览</span></div>
-      <div class="topbar-actions"><span class="status-badge" id="statusText" role="status">正在连接…</span><button id="openUpdaterBtn" class="update-pill-btn" type="button" title="检查 GitHub 在线更新与一键热升级"><span class="update-dot" id="updateBadgeDot" hidden></span><span id="updateBtnLabel">⬆ v2.8.0</span></button><button id="lgTunerBtn" class="icon-button" type="button" aria-label="调节液态玻璃光学参数" title="调节液态玻璃折射与色散参数" style="font-size:16px" hidden>💧</button><button id="openExternalBrowser" class="icon-button" type="button" aria-label="在系统浏览器中全屏打开" title="在系统浏览器中免密全屏打开">🌐</button><button id="themeToggle" class="icon-button" type="button" aria-label="切换深色模式" aria-pressed="false" title="切换深色 / 浅色主题">☾</button><button id="refreshConsole" class="icon-button" type="button" aria-label="重启插件" title="重启插件">↻</button></div>
+      <div class="topbar-actions"><span class="status-badge" id="statusText" role="status">正在连接…</span><span class="meta" title="仅支持手动安装定制版" id="localVersionLabel">定制版 v2.8.0</span><button id="lgTunerBtn" class="icon-button" type="button" aria-label="调节液态玻璃光学参数" title="调节液态玻璃折射与色散参数" style="font-size:16px" hidden>💧</button><button id="openExternalBrowser" class="icon-button" type="button" aria-label="在系统浏览器中全屏打开" title="在系统浏览器中免密全屏打开">🌐</button><button id="themeToggle" class="icon-button" type="button" aria-label="切换深色模式" aria-pressed="false" title="切换深色 / 浅色主题">☾</button><button id="refreshConsole" class="icon-button" type="button" aria-label="重启插件" title="重启插件">↻</button></div>
     </header>
     <main id="mainContent" tabindex="-1">
 <div class="page-heading"><div><h1 id="pageTitle">概览</h1><p class="sr-only" id="pageDescription"></p></div>
@@ -7153,17 +6856,6 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
           <button id="v2ResumeBtn" class="small primary" hidden>恢复接话</button>
       </div>
       <div id="connectionAlert" class="connection-alert" role="alert" hidden></div>
-      <div id="updateAlertBanner" class="update-alert-banner" role="status" hidden>
-        <div class="update-alert-banner-main">
-          <div class="update-alert-banner-title" id="updateBannerTitle">🚀 发现插件新版本</div>
-          <p class="update-alert-banner-desc" id="updateBannerDesc">点击右侧按钮即可一键无损热更新，白名单、角色卡与机器人记忆不会丢失。</p>
-        </div>
-        <div class="update-alert-banner-actions">
-          <button type="button" class="small primary" id="updateBannerApplyBtn">⬆ 立即一键热更新</button>
-          <button type="button" class="small" id="updateBannerDetailBtn">查看详情</button>
-          <button type="button" class="small" id="updateBannerDismissBtn" title="隐藏当前版本的横幅提示（下次发布更新版本会自动再次提醒）">暂不提醒</button>
-        </div>
-      </div>
 <div class="console-pane" data-pane="overview" hidden>
       <div id="onboardingQuickBanner" class="onboarding-banner" data-page="overview" hidden>
         <div>
@@ -9661,7 +9353,7 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
         <div class="setting-row">
           <div class="setting-row-info">
             <span class="setting-row-title">普通对话客户端钩子（PreToolUse）策略</span>
-            <div class="setting-row-desc">保存在独立数据目录 <code>config.json</code> 中，在线更新不会覆盖；QQ 机器人会话始终执行最严格的白名单沙箱。</div>
+            <div class="setting-row-desc">保存在独立数据目录 <code>config.json</code> 中；QQ 机器人会话始终执行最严格的白名单沙箱。</div>
           </div>
           <div class="setting-row-ctrl">
             <select id="secNormalSessionPolicy" aria-label="普通对话客户端钩子策略" style="min-width:220px;max-width:340px">
@@ -10379,53 +10071,6 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
           <label><span>DOM 胶囊弯曲度 (SVG Scale)</span><b id="lgValSvg">22</b></label>
           <input type="range" id="lgInSvg" min="0" max="48" step="2" value="22">
         </div>
-      </div>
-      <div class="modal-overlay" id="updateModalOverlay">
-      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle" tabindex="-1">
-        <h3 id="updateModalTitle">🚀 插件版本与 GitHub 在线热更新</h3>
-        <div class="meta" style="margin-bottom:8px">一键从上游开源仓库拉取最新功能与修复补丁，自动刷新客户端 MCP 并平滑热重启桥接；<b>白名单、Token、角色卡与机器人记忆保存在独立数据目录，100% 不会丢失。</b></div>
-        <div class="update-info-grid">
-          <div class="update-info-box">
-            <h4>当前本机已装版本</h4>
-            <div class="ver-main" id="updLocalVer">读取中…</div>
-            <div class="meta" id="updLocalMeta">—</div>
-          </div>
-          <div class="update-info-box">
-            <h4>GitHub 远端最新版本</h4>
-            <div class="ver-main" id="updRemoteVer">未检查</div>
-            <div class="meta" id="updRemoteMeta">点击「检查更新」获取最新提交</div>
-          </div>
-        </div>
-        <div class="meta" id="updDataDirHint" style="margin-bottom:8px"></div>
-        <label class="meta" style="display:flex;align-items:center;gap:6px;margin-bottom:10px;cursor:pointer;user-select:none">
-          <input type="checkbox" id="updNotifyOwnerChk" style="width:auto">
-          <span>📩 有新版本发布时，顺便发一条 QQ 私聊提醒主人（默认关闭，每个版本仅提醒一次）</span>
-        </label>
-        <div id="updProgressWrap" class="lg-upd-progress" hidden>
-          <div class="lg-upd-head">
-            <span id="updProgressStage" class="lg-upd-stage">准备更新…</span>
-            <div class="lg-upd-head-right">
-              <span id="updProgressSpeed" class="lg-upd-speed" hidden></span>
-              <strong id="updProgressPct" class="lg-upd-pct">0%</strong>
-            </div>
-          </div>
-          <div class="lg-upd-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="updProgressBar">
-            <div class="lg-upd-fill" id="updProgressFill" style="width:0%"></div>
-          </div>
-          <div class="lg-upd-steps" id="updProgressSteps">
-            <span data-upd-step="download"><i></i>拉取源码</span>
-            <span data-upd-step="sync"><i></i>校验同步</span>
-            <span data-upd-step="mcp"><i></i>刷新服务</span>
-            <span data-upd-step="restart"><i></i>热重启</span>
-          </div>
-        </div>
-        <div class="meta" id="updStatusMsg" style="min-height:20px;margin-bottom:12px"></div>
-        <div class="row" style="justify-content:flex-end;gap:10px">
-          <button id="updCheckBtn" type="button" class="small">🔄 检查更新</button>
-          <button id="updApplyBtn" type="button" class="primary">⬆ 立即在线更新并热重启</button>
-          <button id="updCloseBtn" type="button" class="small">关闭</button>
-        </div>
-      </div>
       </div>
       <div class="modal-overlay" id="slangModalOverlay">
       <div class="modal" role="dialog" aria-modal="true" aria-labelledby="slangModalTitle" tabindex="-1">

@@ -1,22 +1,16 @@
 /**
- * 用量分析（Token / Prompt Audit）与系统版本热更新 HTTP 路由模块 (src/routes/usage-and-system.js)
+ * 用量分析（Token / Prompt Audit）与系统版本 HTTP 路由模块 (src/routes/usage-and-system.js)
  */
-import fs from 'node:fs';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { estimatePreToggleSavings } from '../prompt-audit.js';
 
 /**
- * 创建用量账本、Prompt 构成剖析与系统热更新路由处理器。
+ * 创建用量账本、Prompt 构成剖析与系统版本路由处理器。
  * @param {object} ctx
  */
 export function createUsageAndSystemRoutes(ctx) {
   const {
     getCfg,
     CODE_ROOT,
-    ROOT,
-    readConfigObject,
-    atomicWriteJson,
     tokenLedger,
     promptAudit,
     runtimeMetrics,
@@ -25,19 +19,10 @@ export function createUsageAndSystemRoutes(ctx) {
     priceTable,
     getLocalVersionInfo,
     getInstalledPluginDir,
-    checkPluginUpdate,
-    performOnlineUpdate,
-    discoverClientLanguageServer,
-    callClientLsRpc,
-    saveState,
-    saveSocialV2State,
-    releaseLock,
-    spawnDetached,
-    appendActivity,
     log,
   } = ctx;
 
-  return async function handleUsageAndSystemRoutes(req, _res, url, { readBody, sendJson }) {
+  return async function handleUsageAndSystemRoutes(req, _res, url, { sendJson }) {
     const cfg = getCfg();
 
     const buildSavingsSnapshot = (searchParams = null) => {
@@ -132,38 +117,9 @@ export function createUsageAndSystemRoutes(ctx) {
         sendJson({ ok: true, local: getLocalVersionInfo(CODE_ROOT), installedDir: getInstalledPluginDir() });
         return true;
       }
-      if (req.method === 'GET' && url.pathname === '/api/system/update-check') {
-        try {
-          const targetRoot = fs.existsSync(getInstalledPluginDir()) ? getInstalledPluginDir() : CODE_ROOT;
-          const checkRes = await checkPluginUpdate({
-            codeRoot: targetRoot,
-            repo: String(cfg?.updater?.repo || ''),
-            branch: String(cfg?.updater?.branch || 'main'),
-          });
-          sendJson({
-            ...checkRes,
-            notifyOwnerQQ: cfg?.updater?.notifyOwnerQQ === true,
-          });
-        } catch (err) {
-          sendJson({ ok: false, error: err?.message ?? String(err) }, 502, { safeError: true });
-        }
-        return true;
-      }
-      if (req.method === 'POST' && url.pathname === '/api/system/update-notify-config') {
-        try {
-          const body = await readBody();
-          const notifyOwnerQQ = body?.notifyOwnerQQ === true;
-          const configFile = path.join(ROOT, 'config.json');
-          const file = readConfigObject(configFile);
-          file.updater = { ...(file.updater && typeof file.updater === 'object' ? file.updater : {}), notifyOwnerQQ };
-          atomicWriteJson(configFile, file);
-          if (!cfg.updater || typeof cfg.updater !== 'object') cfg.updater = {};
-          cfg.updater.notifyOwnerQQ = notifyOwnerQQ;
-          log(`控制台：已${notifyOwnerQQ ? '开启' : '关闭'}新版本 QQ 私聊主动提醒`);
-          sendJson({ ok: true, notifyOwnerQQ });
-        } catch (err) {
-          sendJson({ ok: false, error: err?.message ?? String(err) }, 500, { safeError: true });
-        }
+      // 旧版控制台也不能触发远程检查、写入或重启。
+      if (['/api/system/update-check', '/api/system/update-apply', '/api/system/update-notify-config'].includes(url.pathname)) {
+        sendJson({ ok: false, error: '定制版已关闭在线更新，请手动安装定制版。' }, 403, { safeError: true });
         return true;
       }
       if (req.method === 'GET' && url.pathname === '/api/system/update-progress') {
@@ -181,137 +137,6 @@ export function createUsageAndSystemRoutes(ctx) {
           updatedAt: 0,
         };
         sendJson({ ok: true, progress: { ...cur } });
-        return true;
-      }
-      if (req.method === 'POST' && url.pathname === '/api/system/update-apply') {
-        if (globalThis.__qqCatUpdateBusy) {
-          sendJson({ ok: false, error: '正在执行在线更新，请勿重复点击' }, 409, { safeError: true });
-          return true;
-        }
-        globalThis.__qqCatUpdateBusy = true;
-        const setProgress = (patch) => {
-          const prev = globalThis.__qqCatUpdateProgress || {};
-          globalThis.__qqCatUpdateProgress = {
-            running: true,
-            stage: 'prepare',
-            percent: 0,
-            detail: '',
-            speedBps: 0,
-            downloadedBytes: 0,
-            totalBytes: 0,
-            lastDataAt: 0,
-            ok: null,
-            error: '',
-            ...prev,
-            ...patch,
-            updatedAt: Date.now(),
-          };
-        };
-        setProgress({
-          running: true,
-          stage: 'prepare',
-          percent: 5,
-          detail: '准备开始在线更新…',
-          speedBps: 0,
-          downloadedBytes: 0,
-          totalBytes: 0,
-          lastDataAt: 0,
-          ok: null,
-          error: '',
-        });
-        try {
-          const body = await readBody();
-          const targetPluginDir = getInstalledPluginDir();
-          log('[updater] 管理员触发在线更新...');
-          const res = await performOnlineUpdate({
-            codeRoot: CODE_ROOT,
-            targetPluginDir,
-            repo: String(body?.repo || cfg?.updater?.repo || ''),
-            branch: String(body?.branch || cfg?.updater?.branch || 'main'),
-            onProgress: (ev) => {
-              if (!ev) return;
-              const stage = String(ev.stage || 'sync');
-              const isNetStage = stage === 'remote' || stage === 'download';
-              setProgress({
-                running: true,
-                stage,
-                percent: Math.min(99, Math.max(0, Math.round(Number(ev.percent) || 0))),
-                detail: String(ev.detail || ''),
-                speedBps: isNetStage ? Math.max(0, Number(ev.speedBps) || 0) : 0,
-                ...(ev.downloadedBytes !== undefined ? { downloadedBytes: Math.max(0, Number(ev.downloadedBytes) || 0) } : {}),
-                ...(ev.totalBytes !== undefined ? { totalBytes: Math.max(0, Number(ev.totalBytes) || 0) } : {}),
-                ...(ev.lastDataAt !== undefined ? { lastDataAt: Number(ev.lastDataAt) || 0 } : {}),
-              });
-            },
-          });
-
-          setProgress({ running: true, stage: 'mcp', percent: 94, detail: '刷新客户端 MCP 工具清单…', speedBps: 0 });
-          try {
-            const ep = await discoverClientLanguageServer({ force: true });
-            if (ep) {
-              for (const sName of [
-                'agy-hakimipara_console',
-                'agy-hakimipara_onebot',
-                'agy-hakimipara_onebot-host',
-                'agy-hakimipara_web-search-safe',
-              ]) {
-                await callClientLsRpc(ep, 'exa.language_server_pb.LanguageServerService/RefreshMcpServers', { serverName: sName });
-              }
-            }
-          } catch {}
-
-          appendActivity(`插件已在线更新至 v${res.current.version} (${res.current.shortSha})`);
-          const shouldRecycle = body?.restart !== false;
-          setProgress({
-            running: shouldRecycle,
-            stage: shouldRecycle ? 'restart' : 'done',
-            percent: shouldRecycle ? 97 : 100,
-            detail: shouldRecycle ? '桥接正在平滑热重启…' : '更新完成',
-            ok: shouldRecycle ? null : true,
-          });
-          sendJson({
-            ...res,
-            restarting: shouldRecycle,
-            message: shouldRecycle
-              ? `已成功更新至 v${res.current.version} (${res.current.shortSha})，桥接正在热重启生效…`
-              : `已成功更新至 v${res.current.version} (${res.current.shortSha})`,
-          });
-
-          if (shouldRecycle) {
-            setTimeout(() => {
-              log('[updater] 在线更新完成，正在平滑退出子进程以便守护器加载新版代码…');
-              try { saveState(); } catch {}
-              try { saveSocialV2State(); } catch {}
-              releaseLock();
-              if (!process.env.QQ_CAT_SIDECAR_MODE) {
-                try {
-                  const nextBridge = path.join(fs.existsSync(targetPluginDir) ? targetPluginDir : CODE_ROOT, 'src', 'bridge.js');
-                  const bootExpr = `setTimeout(() => { import(${JSON.stringify(pathToFileURL(nextBridge).href)}).catch(() => {}); }, 450);`;
-                  spawnDetached(process.execPath, ['-e', bootExpr], {
-                    cwd: ROOT,
-                    env: { ...process.env, QQ_CAT_DATA_DIR: ROOT },
-                    detached: true,
-                    stdio: 'ignore',
-                    windowsHide: true,
-                  }).unref();
-                } catch {}
-              }
-              process.exit(0);
-            }, 900);
-          }
-        } catch (err) {
-          log('[updater] 在线更新失败:', err?.message ?? err);
-          setProgress({
-            running: false,
-            stage: 'error',
-            detail: '更新失败',
-            ok: false,
-            error: err?.message ?? String(err),
-          });
-          sendJson({ ok: false, error: err?.message ?? String(err) }, 500, { safeError: true });
-        } finally {
-          globalThis.__qqCatUpdateBusy = false;
-        }
         return true;
       }
     }

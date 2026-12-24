@@ -2386,7 +2386,7 @@ test('socialV2 prompt hints: global & per-session participationHintEnabled / pro
   }
 });
 
-test('loadConfig(): loads bilibili, updater, sharedMemory, genericChannel, companion, groupStyle without dropping on restart', () => {
+test('loadConfig(): loads bilibili, sharedMemory, genericChannel, companion, groupStyle without dropping on restart', () => {
   const bridgeSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'bridge.js'), 'utf8');
   const startIdx = bridgeSrc.indexOf('function loadConfig() {');
   const endIdx = bridgeSrc.indexOf('return cfg;\n}', startIdx);
@@ -2394,7 +2394,7 @@ test('loadConfig(): loads bilibili, updater, sharedMemory, genericChannel, compa
   assert.ok(startIdx > 0 && altEndIdx > startIdx, '应能在 src/bridge.js 中定位到完整 loadConfig() 函数体');
   const loadConfigBody = bridgeSrc.slice(startIdx, altEndIdx);
 
-  for (const key of ['bilibili', 'updater', 'sharedMemory', 'genericChannel', 'companion', 'groupStyle']) {
+  for (const key of ['bilibili', 'sharedMemory', 'genericChannel', 'companion', 'groupStyle']) {
     assert.match(loadConfigBody, new RegExp(`\\bfile\\.${key}\\b`), `loadConfig() 遗漏读取 file.${key}`);
   }
 

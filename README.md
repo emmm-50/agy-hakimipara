@@ -21,10 +21,10 @@
 - **🧠 跨端分级共享记忆账本（桌面客户端 ↔ 主人私聊 ↔ 公开群聊同一灵魂）**：
   - 打通平时在桌面 Antigravity 客户端对话的 AI 与手机 QQ 私聊、B 站私信及群聊里的哈基米：支持在桌面直接调用 `desktop_hakimi_memory_*` 读写共享记忆，出门用手机找猫猫无缝接着聊，猫猫在群里遇到的趣事（`group_fun`）也会记回来讲给你听。
   - **双层物理隔离防泄密**：分为 `🔒 owner`（仅桌面客户端 + 控制台 + 主人 QQ 私聊 + 主人 B 站私信可见）与 `🌐 public`（脱敏日常层，敏感路径/凭据自动降级或拦截），公开 QQ 群在服务端物理剥离私密层且配额分区隔离，绝不泄露桌面工作隐私。
-- **🛡️ 硬件级安全沙箱与一键在线热更新**：
+- **🛡️ 安全沙箱与手动更新**：
   - 猫猫运行在独立隔离工作区，由 `PreToolUse` 钩子（`guard-hook.mjs`）物理拦截一切 Shell 命令执行、本机文件读写与跨工作区逃逸。
+  - 定制版关闭后台检查、控制台和命令行在线更新。更新时请从本仓库的 `local` 分支取得新版，按下方安装步骤手动安装。
   - 代码与用户数据彻底分离：运行时配置、令牌与记忆保存在独立数据目录（支持 `npm run set-datadir` 任意迁盘，Windows 自动收紧 NTFS ACL），更新或分享插件绝不泄露个人隐私与 API 凭据。
-  - **内置一键在线热更新**：上游发布新版本后，所有用户在控制台顶栏点击 **「⬆ 在线更新」**（或运行 `npm run update`）即可一键无损拉取最新版并自动热重启（内置纯 Node.js 原生 UTF-8 `.tar.gz` 解包器，免 Git、免系统 `tar.exe` 完美支持中文 Windows 下的 Emoji 与特殊字符文件名），白名单、角色卡与猫猫记忆 100% 保留。
 
 ---
 
@@ -42,7 +42,7 @@
 
 1. 克隆仓库并安装依赖：
    ```bash
-   git clone https://github.com/LeisureLake/agy-hakimipara.git
+   git clone --branch local https://github.com/emmm-50/agy-hakimipara.git
    cd agy-hakimipara
    npm install
    ```
@@ -141,7 +141,7 @@ npm start
 
 1. **QQ 猫猫会话**：自动识别注册会话、工作区与首轮沙箱标记，强制执行严格的零信任工具白名单（严禁 Shell 命令、任意文件读写与子代理逃逸）。
 2. **用户普通日常对话**：由于 Antigravity `PreToolUse` 协议要求返回合法 `decision`（不能输出 `{}`），默认启用 **`conservative`（保守策略）**——仅自动 `allow` `read_file` / `view_file` / `list_dir` / `find_by_name` / `grep_search` / `ask_question` / `update_focus` / `update_steps` 等无副作用只读与进度工具；`write_file`、`edit_file`、`mcp_*`、`call_mcp_tool`、`invoke_subagent`、`run_command` 等操作一律返回 `ask` 沿用客户端自身的权限确认与 Always Allow 缓存（同时防止猫猫会话漏登记时发生 fail-open 误放行）。
-3. **可选切换与更新持久化**：如需恢复旧版便捷体验，可在控制台「访问与安全 → 安全与权限策略」中将 `normalSessionPolicy` 切换为 `permissive`（保存在独立数据目录 `config.json`，在线更新不会覆盖）。
+3. **可选切换与更新持久化**：如需恢复旧版便捷体验，可在控制台「访问与安全 → 安全与权限策略」中将 `normalSessionPolicy` 切换为 `permissive`（保存在独立数据目录 `config.json`）。
 
 Antigravity 桌面客户端默认可能会对新插件的 MCP 工具询问是否 Allow；由于猫猫会话在后台静默归档运行，建议在 **Antigravity Settings → Permissions → MCP** 中添加以下 3 条 `Allow` 规则（同时控制台「机器人接入 → 第 4 步」支持逐条一键复制）：
 

@@ -16,8 +16,8 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { CODE_ROOT } from './runtime-paths.js';
 
-export const DEFAULT_GITHUB_REPO = 'LeisureLake/agy-hakimipara';
-export const DEFAULT_BRANCH = 'main';
+export const DEFAULT_GITHUB_REPO = 'emmm-50/agy-hakimipara';
+export const DEFAULT_BRANCH = 'local';
 export const INSTALL_META_FILE = '.install-meta.json';
 
 /** 将 2.0.0 规范化展示为清爽的 2.0（保留非零修订号如 2.0.1） */
@@ -814,7 +814,7 @@ export async function performOnlineUpdate({
       throw new Error('当前处于 Git 开发仓库且存在未提交的本地修改，已拒绝覆盖以保护你的代码');
     }
     if (branchName && branchName !== 'main') {
-      throw new Error(`当前处于本地 Fork 分支（${branchName}），已拒绝控制台在线覆盖；请改用 git fetch upstream && git rebase upstream/main 更新`);
+      throw new Error(`当前处于本地 Fork 分支（${branchName}），已拒绝控制台在线覆盖；请手动安装定制版`);
     }
   }
 

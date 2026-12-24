@@ -286,7 +286,6 @@ test('MCP, bridge & WebUI affection wiring completeness', () => {
   assert.match(mcpSrc, /affectionDelta:/);
   assert.match(bridgeSrc, /六级好感度\(-20~100\)/);
   assert.match(bridgeSrc, /executeAgyCliPrintTurn/);
-  assert.match(bridgeSrc, /cfg\.updater\?\.notifyOwnerQQ !== true/);
   assert.match(htmlSrc, /id="memPaneAffection"/);
   assert.match(memViewSrc, /loadMemAffectionTab/);
 });

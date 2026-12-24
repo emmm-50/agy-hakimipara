@@ -45,7 +45,8 @@ import { createRuntimeMetrics } from './runtime-metrics.js';
 import { DEFAULT_AFFECTION_CONFIG, normalizeAffectionConfig } from './affection-system.js';
 import { createSqliteMemoryEngine, sanitizeDisplayName } from './memory-sqlite.js';
 import { parseQqJsonCard, parseQqXmlCard } from './qq-card-parser.js';
-import { checkPluginUpdate, getInstalledPluginDir, getLocalVersionInfo, performOnlineUpdate } from './self-updater.js';
+import { createMuxQueue } from './mux-queue.js';
+import { getInstalledPluginDir, getLocalVersionInfo } from './self-updater.js';
 import { archiveClientConversationQuietly, callClientLsRpc, discoverClientLanguageServer, executeClientLsTurn } from './client-ls-runner.js';
 import { mdToPlain, splitForQQ, truncateText, truncateTextTail } from './md-to-plain.js';
 import { compressImageForSticker } from './media-normalize.js';
@@ -1357,13 +1358,6 @@ function loadConfig() {
   cfg.genericChannel = normalizeGenericChannelConfig(file.genericChannel);
   cfg.companion = normalizeCompanionConfig(file.companion);
   cfg.groupStyle = normalizeGroupStyleConfig(file.groupStyle);
-  cfg.updater = {
-    notifyOwnerQQ: false,
-    repo: '',
-    branch: 'main',
-    ...(file.updater && typeof file.updater === 'object' && !Array.isArray(file.updater) ? file.updater : {}),
-  };
-  cfg.updater.notifyOwnerQQ = cfg.updater.notifyOwnerQQ === true;
 
   return cfg;
 }
@@ -4193,44 +4187,6 @@ async function main() {
   }, 30 * 60 * 1000);
   sleepTimer.unref?.();
 
-  // ── 后台定期检查 GitHub 新版本并可选 QQ 私聊提醒主人（每正式版本号仅提醒一次） ──
-  const updateNotifyStateFile = path.join(STATE_DIR, 'update-notify-state.json');
-  async function checkAndNotifyOwnerUpdate() {
-    try {
-      if (cfg.updater?.notifyOwnerQQ !== true) return;
-      const ownerId = Number(cfg.ownerQQ);
-      if (!Number.isSafeInteger(ownerId) || ownerId <= 0 || !bot?.isConnected) return;
-      const targetRoot = fs.existsSync(getInstalledPluginDir()) ? getInstalledPluginDir() : CODE_ROOT;
-      const res = await checkPluginUpdate({
-        codeRoot: targetRoot,
-        repo: String(cfg.updater?.repo || ''),
-        branch: String(cfg.updater?.branch || 'main'),
-      });
-      if (!res?.ok || !res.hasUpdate || !res.versionBump || !res.remote?.version) return;
-      const remoteVer = String(res.remote.version).trim();
-      const prev = readJsonSafe(updateNotifyStateFile, {});
-      if (prev?.lastNotifiedVersion === remoteVer) return;
-      const localVer = String(res.local?.version || '').trim();
-      const summary = String(res.remote?.commitMessage || '').trim().slice(0, 120);
-      const msg = [
-        `🚀 QQ 控制台发现新版本：v${localVer} → v${remoteVer}`,
-        summary ? `更新摘要：${summary}` : '',
-        '打开 Antigravity 右侧控制台点击顶部更新横幅即可一键无损热更新（白名单、角色卡与猫猫记忆不会丢失）。',
-      ].filter(Boolean).join('\n');
-      await bot.call('send_private_msg', { user_id: ownerId, message: msg }, { timeoutMs: 15000 });
-      atomicWriteJson(updateNotifyStateFile, {
-        lastNotifiedVersion: remoteVer,
-        remoteShortSha: res.remote?.shortSha || '',
-        notifiedAt: Date.now(),
-      });
-      log(`[updater] 已向主人 QQ 发送新版本提醒 (v${localVer} -> v${remoteVer})`);
-    } catch {}
-  }
-  const updateNotifyBootTimer = setTimeout(() => { void checkAndNotifyOwnerUpdate(); }, 35_000);
-  updateNotifyBootTimer.unref?.();
-  const updateNotifyInterval = setInterval(() => { void checkAndNotifyOwnerUpdate(); }, 4 * 60 * 60 * 1000);
-  updateNotifyInterval.unref?.();
-
   // ── 抖音专用浏览器 CDP 控制与有限自主观看 ──────────────────────────────────
   cfg.douyin = normalizeDouyinConfig(cfg.douyin ?? DEFAULT_DOUYIN_CONFIG);
   const douyinCdp = createDouyinCdpController({
@@ -5896,8 +5852,6 @@ async function main() {
       priceTable,
       getLocalVersionInfo,
       getInstalledPluginDir,
-      checkPluginUpdate,
-      performOnlineUpdate,
       discoverClientLanguageServer,
       callClientLsRpc,
       saveState,
@@ -12213,6 +12167,585 @@ async function main() {
     yield* api.events.mux({});
   }
 
+  async function processMuxEnvelope(envelope) {
+    const frame = envelope.payload;
+    // 会话开场快照：喂 token 账本 + 重建未结束回合；其中的**历史** turn/end 绝不能
+    // 走 session/event 通道（那会把早已结束的回合当成新回合去发 QQ 回复）。
+    // 断线窗口内完成的回合由 replayCompletedTurns 按持久化游标补发并去重。
+    if (frame.type === 'session/snapshot') {
+      await handleSessionSnapshot(frame.sessionId, frame.snapshot);
+      return;
+    }
+    if (frame.type === 'session/event') {
+      // Token 记账放在最前面：无论会话是否仍属当前模式/是否学习会话，
+      // 花掉的钱都是真的，都必须入账（归属由 resolveKey 决定）。
+      recordSessionUsage(frame.sessionId, frame.event);
+      const key = reverse.get(frame.sessionId);
+      if (!key) {
+        // 黑话学习会话：只收集 turn，不发送 QQ，并唤醒等待中的学习任务。
+        if (learnerSessions.has(frame.sessionId)) {
+          // 与主 collector 同样的道理（issue #26 的补充）：**只有 turn/start 才建** collector。
+          // 迟到事件（session/end-seed、session/title、model/selection…）不会有 turn/end，
+          // 若在这里顺手建一个，它会永远留在 learnerCollectors 里并吞掉后续 turn 事件，
+          // 等待者要么拿不到结果、要么拿到错位的文本。
+          let learnerCollector = learnerCollectors.get(frame.sessionId) ?? null;
+          if (!learnerCollector && frame.event.type === 'turn/start') {
+            learnerCollector = createTurnCollector();
+            learnerCollectors.set(frame.sessionId, learnerCollector);
+          }
+          const learnerEnded = learnerCollector ? learnerCollector.push(frame.event) : null;
+          if (learnerEnded) {
+            learnerCollectors.delete(frame.sessionId);
+            const waiters = learnerWaiters.get(frame.sessionId) ?? [];
+            const waiter = waiters.shift();
+            if (waiters.length === 0) learnerWaiters.delete(frame.sessionId);
+            if (waiter) {
+              clearTimeout(waiter.timer);
+              if (learnerEnded.reason.kind === 'completed') {
+                if (learnerEnded.text.trim()) {
+                  waiter.resolve(learnerEnded.text);
+                } else {
+                  waiter.reject(new Error('学习会话已完成但返回空文本'));
+                }
+              } else {
+                const errDetail = learnerEnded.reason?.error?.message || learnerEnded.reason.kind;
+                waiter.reject(new Error(`学习会话 turn 未正常完成：${errDetail}`));
+              }
+            }
+            // 旧学习会话 turn 结束后从集合移除，避免残留
+            if (frame.sessionId !== slangLearnerSessionId) {
+              learnerSessions.delete(frame.sessionId);
+              api.events.forget?.(frame.sessionId);
+              modelAppliedSessions.delete(frame.sessionId);
+            }
+          }
+        }
+        return;
+      }
+      // 追踪当前 turn 是否成功调用过 MCP 发送类工具：
+      if (!isCurrentSession(key, frame.sessionId)) return;
+      // 只有“发送成功”才跳过自动转发；如果工具调用失败，仍允许 AI 的文本正常发出。
+      if (frame.event.type === 'turn/start') {
+        sendToolSucceededSessions.delete(frame.sessionId);
+        pendingSendToolCalls.delete(frame.sessionId);
+        v2TurnStartAt.set(frame.sessionId, Date.now());
+        turnLeaseNoted.delete(frame.sessionId);
+      }
+      if (frame.event.type === 'tool/call') {
+        const toolName = String(frame.event.data?.name ?? '');
+        const callId = frame.event.data?.callId;
+        const args = sanitizeToolArgs(frame.event.data?.arguments ?? frame.event.data?.input ?? frame.event.data);
+        appendToolLog({ type: 'call', time: new Date().toISOString(), key, sessionId: frame.sessionId, tool: toolName, args });
+        if (callId != null) {
+          if (isSendToolName(toolName)) {
+            let pending = pendingSendToolCalls.get(frame.sessionId);
+            if (!pending) {
+              pending = new Set();
+              pendingSendToolCalls.set(frame.sessionId, pending);
+            }
+            pending.add(callId);
+          }
+          let nameMap = toolCallNames.get(frame.sessionId);
+          if (!nameMap) {
+            nameMap = new Map();
+            toolCallNames.set(frame.sessionId, nameMap);
+          }
+          nameMap.set(String(callId), toolName);
+        }
+      }
+      if (frame.event.type === 'tool/result') {
+        const callId = frame.event.data?.message?.source?.callId;
+        const toolName = callId != null ? (toolCallNames.get(frame.sessionId)?.get(String(callId)) ?? '') : '';
+        const resultBlock = frame.event.data?.message?.content?.[0];
+        const resultError = frame.event.data?.message?.isError === true || resultBlock?.isError === true;
+        const errorText = resultError ? String(resultBlock?.text ?? resultBlock?.error ?? frame.event.data?.message?.error ?? '') : '';
+        appendToolLog({
+          type: 'result',
+          time: new Date().toISOString(),
+          key,
+          sessionId: frame.sessionId,
+          tool: toolName,
+          ok: !resultError,
+          error: errorText ? sanitizeToolArgs(errorText) : null
+        });
+        if (callId != null) {
+          toolCallNames.get(frame.sessionId)?.delete(String(callId));
+          const pending = pendingSendToolCalls.get(frame.sessionId);
+          if (pending?.has(callId)) {
+            pending.delete(callId);
+            if (pending.size === 0) pendingSendToolCalls.delete(frame.sessionId);
+            if (!resultError) {
+              sendToolSucceededSessions.add(frame.sessionId);
+            }
+          }
+        }
+      }
+      // collector 生命周期见 trackTurnEvent()：只为 turn/start 建、空壳 turn/end 即清。
+      const { ended } = trackTurnEvent(frame.sessionId, frame.event);
+      if (ended) {
+        // reserved2 无行动兜底：普通唤醒回合若既没发消息、也没 mark_read / set_wake_config，
+        // 则累计 noActionCount；达到阈值后自动重置 WakeConfig，避免 AI 卡死。
+        const silentQueueNow = social.silentTurns.get(frame.sessionId) ?? [];
+        const isSilentTurn = silentQueueNow.length > 0;
+        const sendToolSucceeded = sendToolSucceededSessions.has(frame.sessionId);
+        const hadExplicitMarkRead = markReadCalledKeys.has(key);
+        const hadExplicitWakeConfig = wakeConfigUpdatedKeys.has(key);
+        let directHandled = false;
+        let directReplied = false;
+        const directTurn = currentMode === 'reserved2' && cfg.socialV2?.directReplyEnabled === true
+          && ended.reason.kind === 'completed';
+        if (
+          directTurn
+          && key
+          && !isSilentTurn
+          && !sendToolSucceeded
+          && !hadExplicitMarkRead
+          && !hadExplicitWakeConfig
+          && ended.finalText.trim()
+        ) {
+          const st = getSocialV2State(key);
+          const directPlain = mdToPlain(ended.finalText);
+          const sendCfg = cfg.socialV2?.send ?? {};
+          const maxBubbles = sendCfg.burstEnabled === false ? 1 : Math.max(1, Number(sendCfg.burstMaxMessages) || 8);
+          const directClass = classifyDirectReplyV2(directPlain, maxBubbles);
+          if (directClass.kind === 'silent') {
+            const activity = st.speakerActivity?.[st.probabilitySpeaker];
+            if (activity && pendingWakeKeys.has(key) && st.lastWakeReason.startsWith('speakerProb:')) {
+              recordSpeakerSilence(activity);
+              log(`[reserved2] ${key} 概率唤醒后连续潜水 ${activity.silent} 次`);
+            }
+            const through = readThroughSeqV2(st);
+            const markedCount = acknowledgeMessagesV2(st, through);
+            st.lastActionAt = Date.now();
+            st.wakeConfig.noActionCount = 0;
+            ensureWakeableV2(st, { key });
+            saveSocialV2State();
+            directHandled = true;
+            log(`[reserved2] 直出静默 ${SILENT_MARKER} (${key})，自动标已读 ${markedCount} 条`);
+            appendActivity(`${key} [reserved2] 直出静默，自动标已读 ${markedCount} 条`);
+          } else if (directClass.kind === 'reply') {
+            const hasKnownToken = hasKnownTokenFragment(directPlain);
+            if (shouldAuditKey(key) && (SENSITIVE_RE.test(directPlain) || hasKnownToken)) {
+              log(`⚠️ [reserved2] 直出回复被安全策略拦截 (${key})，疑似包含敏感信息${hasKnownToken ? '（含会话令牌）' : ''}`);
+              appendActivity(`${key} [reserved2] 直出回复被拦截（疑似敏感信息${hasKnownToken ? '/会话令牌' : ''}）`);
+              if (cfg.security?.interceptNotify !== false) {
+                await sendToQQ(key, '⚠️ 本条回复因疑似包含敏感信息（路径/凭据/会话令牌）被安全策略拦截，已记录并通知管理员。');
+              }
+              acknowledgeMessagesV2(st, readThroughSeqV2(st));
+              st.lastActionAt = Date.now();
+              st.wakeConfig.noActionCount = 0;
+              ensureWakeableV2(st, { key });
+              saveSocialV2State();
+              directHandled = true;
+            } else if (!shouldBlockSilentReply(key) && !socialV2.paused && cfg.socialV2?.enabled !== false && !isGroupMutedNow(key)) {
+              const batch = reserveTextSendV2({ key, st, sendCfg, botPermissions, messages: directClass.messages, direct: true });
+              if (batch.status) {
+                log(`[reserved2] 直出回复未发送 ${key}: ${batch.error}`);
+              } else {
+                const msgs = batch.messages;
+                const through = readThroughSeqV2(st);
+                let sentMessages;
+                try {
+                  const delays = computeGapsV2(msgs, 'auto', undefined, undefined, sendCfg);
+                  sentMessages = await sendMessagesV2(key, msgs, delays, null, null);
+                } catch (sendErr) {
+                  sentMessages = sendErr?.sent ?? [];
+                  batch.rollback(sentMessages.length);
+                  if (!sentMessages.length) saveSocialV2State();
+                  log(`[reserved2] 直出回复发送异常 ${key}: 已发 ${sentMessages.length}/${msgs.length} 条，${sendErr?.message ?? sendErr}`);
+                }
+                if (sentMessages.length > 0) {
+                  recordSentMessagesV2(key, sentMessages);
+                  const markedCount = acknowledgeMessagesV2(st, through);
+                  st.lastAiReplyAt = st.lastActionAt = Date.now();
+                  st.wakeConfig.noActionCount = 0;
+                  ensureWakeableV2(st, { key });
+                  saveSocialV2State();
+                  directHandled = true;
+                  directReplied = true;
+                  log(`[reserved2] 直出回复 ${key}: 成功 ${sentMessages.length}/${msgs.length} 条 (自动标已读 ${markedCount} 条)`);
+                  appendActivity(`${key} [reserved2] 直出回复：${sentMessages[0].slice(0, 80)}${sentMessages.length > 1 ? '（分' + sentMessages.length + '条）' : ''}${sentMessages[0].length > 80 ? '…' : ''}`);
+                }
+              }
+            }
+          }
+        }
+        if (currentMode === 'reserved2' && key && !isSilentTurn) {
+          const st = getSocialV2State(key);
+          const turnStart = v2TurnStartAt.get(frame.sessionId) ?? 0;
+          const sendToolHit = sendToolSucceeded;
+          // turn/start 丢了（重连后由快照补发的回合）就无从判断「这一轮有没有行动」：
+          // 此时记 miss 会冤枉 AI，连续 3 次就把 AI 自己设的唤醒配置重置成默认值。
+          if (sendToolHit || directHandled || (turnStart > 0 && ended.reason.kind === 'completed')) {
+            const actionTaken = sendToolHit || directHandled || (turnStart > 0 && st.lastActionAt >= turnStart);
+            if (actionTaken) {
+              st.wakeConfig.noActionCount = 0;
+            } else {
+              st.wakeConfig.noActionCount = (st.wakeConfig.noActionCount || 0) + 1;
+              const limit = Number(cfg.socialV2?.wake?.noActionLimit) || 3;
+              if (st.wakeConfig.noActionCount >= limit) {
+                log(`[reserved2] ${key} 连续 ${st.wakeConfig.noActionCount} 次唤醒无行动，重置唤醒配置`);
+                st.wakeConfig = defaultWakeConfigV2();
+                st.bootstrapSent = true;
+                st.wakeConfig.noActionCount = 0;
+              }
+            }
+            saveSocialV2State();
+          } else if (!turnStart) {
+            log(`[reserved2] ${key} 回合结束但缺少 turn/start（重连补发），跳过无行动计数`);
+          }
+          const turnReplied = Boolean(sendToolHit || directReplied || (turnStart > 0 && st.lastAiReplyAt >= turnStart));
+          st.probabilitySpeaker = null;
+          if (turnReplied && Object.values(st.speakerActivity ?? {}).some((a) => a.silent)) {
+            for (const activity of Object.values(st.speakerActivity)) {
+              activity.silent = 0;
+              delete activity.decayUntil;
+            }
+            saveSocialV2State();
+          }
+          const turnLatencyMs = turnStart > 0 ? Math.max(0, Date.now() - turnStart) : 0;
+          runtimeMetrics.recordTurnOutcome({ replied: turnReplied, latencyMs: turnLatencyMs, key });
+        }
+        v2TurnStartAt.delete(frame.sessionId);
+        collectors.delete(frame.sessionId);
+        turnLeaseNoted.delete(frame.sessionId);
+        if (key) botPermissions.resetTurnCounters(key);
+        sendToolSucceededSessions.delete(frame.sessionId);
+        pendingSendToolCalls.delete(frame.sessionId);
+        toolCallNames.delete(frame.sessionId);
+        // 标记本次 turn 是否为“活跃超时退场”发言（用于准确回到观望，避免把旧回复误判为退场）
+        const isFarewell = social.exitingSessions.has(frame.sessionId);
+        if (isFarewell) social.exitingSessions.delete(frame.sessionId);
+        // 摘要投喂触发的 turn：回复静默（不发送到 QQ）。
+        // 用 FIFO 时间戳队列 + 超时回收，避免计数残留吞掉后续正常回复。
+        const silentQueue = social.silentTurns.get(frame.sessionId) ?? [];
+        const silentNow = Date.now();
+        while (silentQueue.length && silentNow - silentQueue[0].ts > SILENT_TURN_TIMEOUT_MS) silentQueue.shift();
+        if (silentQueue.length > 0) {
+          silentQueue.shift();
+          if (silentQueue.length > 0) social.silentTurns.set(frame.sessionId, silentQueue);
+          else social.silentTurns.delete(frame.sessionId);
+          log(`摘要投喂 turn 结束，静默 (${key})`);
+          return;
+        }
+        // reserved2 防遗忘：每次唤醒回合结束时，若 AI 没有调用 qq_set_wake_config 设置下一次唤醒条件，
+        // 则发送提醒；连续未设置达到上限后重置为默认唤醒配置。静默/后台提醒回合已在上方 continue，不触发。
+        if (pendingWakeKeys.has(key)) {
+          pendingWakeKeys.delete(key);
+          disarmPendingWakeLease(key);
+          wakeConfigUpdatedKeys.delete(key);
+          markReadCalledKeys.delete(key);
+          if (hadExplicitWakeConfig || hadExplicitMarkRead || directHandled) {
+            ensureWakeableV2(getSocialV2State(key), { key });
+            wakeConfigMissCount.delete(key);
+          } else if (ended.reason.kind === 'completed' && sendToolSucceeded
+              && cfg.socialV2?.wake?.preSleepWaitEnabled !== true) {
+            const st = getSocialV2State(key);
+            acknowledgeMessagesV2(st, readThroughSeqV2(st));
+            ensureWakeableV2(st, { key });
+            wakeConfigMissCount.delete(key);
+            saveSocialV2State();
+          } else if (ended.reason.kind === 'completed' && sendToolSucceeded && !key.startsWith('private:')) {
+            // Only a confirmed action can trigger a follow-up under the opt-in pre-sleep policy.
+            const misses = (wakeConfigMissCount.get(key) ?? 0) + 1;
+            const maxReminders = Number(cfg.socialV2?.wake?.maxWakeConfigReminders) || 1;
+            if (misses < maxReminders) {
+              wakeConfigMissCount.set(key, misses);
+              pendingWakeKeys.add(key);
+              armPendingWakeLease(key);
+              deliverPrompt(key, buildWakeReminderPromptV2(key)).then((result) => {
+                if (result?.ok === false) {
+                  pendingWakeKeys.delete(key);
+                  disarmPendingWakeLease(key);
+                }
+              }).catch((error) => {
+                pendingWakeKeys.delete(key);
+                disarmPendingWakeLease(key);
+                log(`[reserved2] ${key} 唤醒提醒投递失败: ${error?.message ?? error}`);
+              });
+            } else {
+              wakeConfigMissCount.delete(key);
+            }
+          } else {
+            wakeConfigMissCount.delete(key);
+            log(`[reserved2] ${key} 回合未确认处理消息（${ended.reason.kind}），保留未读`);
+          }
+        }
+        // 繁忙期间被暂存的唤醒原因：当前 turn 结束后补一次（定时器类与消息类语义不同，
+        // 详见 replayPendingWakeReasonsV2 的注释）。
+        replayPendingWakeReasonsV2(key);
+        // 直出已完成判定。拦截、限流、失败或无最终正文时也不能再走旧私聊兜底。
+        if (directTurn) return;
+        if (ended.reason.kind === 'completed' && ended.text.trim()) {
+          const plain = mdToPlain(ended.text);
+          // 纯 Markdown/空白输出按“无文本”处理，避免后续 planSocialTimeline 拿空串崩溃。
+          if (!plain.trim()) {
+            log(`agent 回复为空（仅格式/空白）(${key})`);
+            if (isFarewell) {
+              const st = socialState(key);
+              if (st.phase === 'exiting') {
+                st.phase = 'idle';
+                st.activeDeadlineAt = 0;
+                st.activeExitAt = 0;
+                log(`社交模式：${key} 空退场回合，回到观望`);
+              }
+            }
+            return;
+          }
+          // 社交模式静默标记：AI 主动选择“潜水/不接话”，不发送到 QQ
+          if (isSilentMarker(plain)) {
+            log(`社交模式：AI 选择静默（${SILENT_MARKER}）(${key})`);
+            if (isFarewell) {
+              const st = socialState(key);
+              if (st.phase === 'exiting') {
+                st.phase = 'idle';
+                st.activeDeadlineAt = 0;
+                st.activeExitAt = 0;
+                log(`社交模式：${key} 退场选择静默，回到观望`);
+              }
+            }
+            return;
+          }
+          // 本回合已经通过 MCP 发送工具成功发出消息：跳过自动转发，避免重复发送。
+          if (sendToolSucceeded) {
+            log(`工具已发送消息，跳过自动转发 (${key})`);
+            if (isFarewell) {
+              const st = socialState(key);
+              if (st.phase === 'exiting') {
+                st.phase = 'idle';
+                st.activeDeadlineAt = 0;
+                st.activeExitAt = 0;
+                log(`社交模式：${key} 工具发送后退场完成，回到观望`);
+              }
+            }
+            return;
+          }
+          // 审计（对完整文本执行，避免截断漏判；这里只判断，不发送，避免双重发送）
+          const hasKnownToken = hasKnownTokenFragment(plain);
+          if (shouldAuditKey(key) && (SENSITIVE_RE.test(plain) || hasKnownToken)) {
+            log(`⚠️ 回复被安全策略拦截 (${key})，疑似包含敏感信息${hasKnownToken ? '（含会话令牌）' : ''}`);
+            appendActivity(`${key} agent 回复被拦截（疑似敏感信息${hasKnownToken ? '/会话令牌' : ''}）`);
+            if (cfg.security?.interceptNotify !== false) {
+              await sendToQQ(key, '⚠️ 本条回复因疑似包含敏感信息（路径/凭据/会话令牌）被安全策略拦截，已记录并通知管理员。');
+            }
+            if (isFarewell) {
+              const st = socialState(key);
+              if (st.phase === 'exiting') {
+                st.phase = 'idle';
+                st.activeDeadlineAt = 0;
+                st.activeExitAt = 0;
+                log(`社交模式：${key} 退场发言被拦截，回到观望`);
+              }
+            }
+            return;
+          }
+          // 仿真群友模式：时间线多段发送（主回复 + 可选二次补刀）
+          if (isSocialEnabled()) {
+            if (shouldBlockSilentReply(key)) {
+              log(`静默模式，拦截在途回复 (${key})`);
+              appendActivity(`${key} 静默模式，拦截在途回复`);
+              if (isFarewell) {
+                const st = socialState(key);
+                if (st.phase === 'exiting') {
+                  st.phase = 'idle';
+                  st.activeDeadlineAt = 0;
+                  st.activeExitAt = 0;
+                  log(`社交模式：${key} 静默模式下退场回合被拦截，回到观望`);
+                }
+              }
+              return;
+            }
+            const timeline = planSocialTimeline(plain, cfg.social);
+            const messages = timeline.main;
+            log(`agent 回复 (${key}) ${plain.length} 字 → ${messages.length} 条`);
+            appendActivity(`${key} agent 回复：${messages[0].slice(0, 80)}${messages.length > 1 ? '（分' + messages.length + '条）' : ''}${messages[0].length > 80 ? '…' : ''}`);
+            if (messages.length > 1) {
+              await sendBurstToQQ(key, messages, cfg.social);
+            } else {
+              await sendToQQ(key, messages[0], { ai: true });
+            }
+            // 发言后刷新活跃时间，并调度可能的二次补刀
+            const st = socialState(key);
+            if (isFarewell) {
+              // 确认为退场发言：不再刷新活跃时间、不调度补刀，直接进入观望
+              st.phase = 'idle';
+              st.activeDeadlineAt = 0;
+              st.activeExitAt = 0;
+              log(`社交模式：${key} 退场发言完成，进入观望`);
+            } else if (st.phase === 'exiting') {
+              // 退场期间有旧回复恰好完成：照常发出，但不把它当作退场，也不调度补刀
+              log(`社交模式：${key} 退场期间旧回复完成，保持退场状态`);
+            } else {
+              if (lastSendSucceeded(key)) {
+                st.lastActiveMessageAt = Date.now();
+                st.lastAiReplyAt = Date.now();
+                log(`社交模式：发言完成，刷新活跃时间 (${key})`);
+              } else {
+                // 发送其实失败了（网关报错/超时/被限流）。旧代码照样刷新时间戳，
+                // 于是「我说过话了」这个判断被写进状态：主动发言概率被压低、
+                // 活跃调度往前走，而群里根本没收到消息。这里不刷新，让下一轮照常补上。
+                log(`社交模式：${key} 本轮发言未送达（QQ 发送失败），不刷新活跃时间`);
+              }
+            }
+          } else if (currentMode === 'reserved2') {
+            const cleanedPrivate = plain.replace(/^\[abuse\|gpt\]\s*/i, '').trim();
+            const pst = key.startsWith('private:') ? getSocialV2State(key) : null;
+            const isPureFinishPunctuation = /^[。\.…·\s]+$/.test(cleanedPrivate);
+            const looksLikeInternalSummary = isPureFinishPunctuation || /(?:^(?:已收尾|进入潜水|本轮唤醒)|unreadCount|throughSeq|preSleepWait|qq_wait_for_messages|qq_set_wake_config|qq_mark_read|qq_send_message|私聊会话\s*private:|保持不打扰|无需回复)/i.test(cleanedPrivate);
+            const looksLikeTechnicalError = /^(?:[⚠❌]\uFE0F?\s*)?(?:发送失败|调用失败|操作失败|未授权|Encountered error)/i.test(cleanedPrivate)
+              || /(?:\bagent\s*token\b|会话令牌|\btoken\s*无效|\b403\s+Forbidden\b)/i.test(cleanedPrivate);
+            if (
+              key.startsWith('private:')
+              && !hadExplicitMarkRead
+              && !hadExplicitWakeConfig
+              && !isTimerWakeReason(pst?.lastWakeReason)
+              && (Array.isArray(pst?.unread) && pst.unread.length > 0)
+              && cleanedPrivate
+              && !looksLikeInternalSummary
+              && !looksLikeTechnicalError
+            ) {
+              if (!shouldBlockSilentReply(key)) {
+                log(`[reserved2] 私聊未调发送工具，自动兜底转发文本回复 (${key}) ${cleanedPrivate.length} 字`);
+                appendActivity(`${key} [reserved2] 私聊兜底回复：${cleanedPrivate.slice(0, 80)}${cleanedPrivate.length > 80 ? '…' : ''}`);
+                const through = readThroughSeqV2(pst);
+                await sendToQQ(key, cleanedPrivate, { ai: true });
+                if (lastSendSucceeded(key)) {
+                  acknowledgeMessagesV2(pst, through);
+                  saveSocialV2State();
+                }
+              }
+            } else {
+              log(`[reserved2] AI 内部输出（不自动转发）(${key}): ${plain.slice(0, 80)}`);
+              appendActivity(`${key} [reserved2] AI 内部输出：${plain.slice(0, 80)}${plain.length > 80 ? '…' : ''}`);
+            }
+          } else {
+            if (shouldBlockSilentReply(key)) {
+              log(`静默模式，拦截在途回复 (${key})`);
+              appendActivity(`${key} 静默模式，拦截在途回复`);
+              return;
+            }
+            log(`agent 回复 (${key}) ${plain.length} 字`);
+            appendActivity(`${key} agent 回复：${plain.slice(0, 80)}${plain.length > 80 ? '…' : ''}`);
+            await sendToQQ(key, plain, { ai: true });
+          }
+        } else if (ended.reason.kind === 'error') {
+          const isThinkingGuard = Boolean(ended.reason?.thinkingGuardTripped || ended.reason?.error?.thinkingGuardTripped)
+            || /单步思考超过防卡死上限/.test(String(ended.reason?.message || ended.reason?.error?.message || ''));
+          if (isThinkingGuard) {
+            log(`🛡️ 触发防长思考熔断 (${key})：${ended.reason?.message || ended.reason?.error?.message || ''}`);
+            appendActivity(`${key} 🛡️ 防长思考熔断：思考过长已中止，自动脱身`);
+            if (currentMode === 'reserved2') {
+              const guardSt = getSocialV2State(key);
+              guardSt.wakeConfig = defaultWakeConfigV2();
+              saveSocialV2State();
+              if (!sendToolSucceeded && !shouldBlockSilentReply(key) && !socialV2.paused) {
+                const bailoutMsg = '差点被这道难题把 CPU 想冒烟了…这种硬核证明还是交给人类科学家吧，本猫不推了！';
+                await sendToQQ(key, bailoutMsg, { ai: true }).catch(() => {});
+                recordSentMessagesV2(key, [bailoutMsg]);
+              }
+            } else if (!sendToolSucceeded && !shouldBlockSilentReply(key)) {
+              await sendToQQ(key, '差点把脑子想冒烟了，这道硬核证明本猫不硬推啦～', { ai: true }).catch(() => {});
+            }
+          } else {
+            await reportTurnFailure(key, 'error', ended.reason.error);
+          }
+          if (isFarewell) {
+            const st = socialState(key);
+            if (st.phase === 'exiting') {
+              st.phase = 'idle';
+              st.activeDeadlineAt = 0;
+              st.activeExitAt = 0;
+              log(`社交模式：${key} 退场发言出错，回到观望`);
+            }
+          }
+        } else if (ended.reason.kind === 'aborted') {
+          await reportTurnFailure(key, 'aborted');
+          if (isFarewell) {
+            const st = socialState(key);
+            if (st.phase === 'exiting') {
+              st.phase = 'idle';
+              st.activeDeadlineAt = 0;
+              st.activeExitAt = 0;
+              log(`社交模式：${key} 退场发言中止，回到观望`);
+            }
+          }
+        } else if (!ended.text.trim()) {
+          // completed 但没文本（纯工具调用回合）
+          log(`回合完成但无文本 (${key})`);
+          if (isFarewell) {
+            const st = socialState(key);
+            if (st.phase === 'exiting') {
+              st.phase = 'idle';
+              st.activeDeadlineAt = 0;
+              st.activeExitAt = 0;
+              log(`社交模式：${key} 退场回合无文本，回到观望`);
+            }
+          }
+        }
+      }
+    } else if ((frame.type === 'question/requested' || frame.type === 'approval/requested') && learnerSessions.has(frame.sessionId)) {
+      // 黑话学习会话不应向用户提问/请求审批；自动跳过，避免阻塞学习任务。
+      try {
+        if (frame.type === 'question/requested') {
+          await api.respond({
+            clientId: frame.clientId,
+            eventId: frame.eventId,
+            outcome: { kind: 'result', value: { answers: frame.questions.map((q) => ({ id: q.id, selected: [], custom: '' })) } }
+          });
+        } else {
+          await api.respond({
+            clientId: frame.clientId,
+            eventId: frame.eventId,
+            outcome: { kind: 'result', value: 'rejected' }
+          });
+        }
+        log('黑话学习会话自动跳过提问/审批');
+      } catch (error) {
+        log('自动响应学习会话提问/审批失败:', error?.message ?? error);
+      }
+    } else if (frame.type === 'question/requested') {
+      const key = reverse.get(frame.sessionId);
+      if (!key) return;
+      if (!isCurrentSession(key, frame.sessionId)) { await cancelPendingEntry({ ...frame, kind: 'question' }); return; }
+      const lines = frame.questions.map((q, i) => {
+        const qText = String(q.question ?? '');
+        const sensitive = shouldAuditKey(key) && SENSITIVE_RE.test(qText);
+        if (sensitive) log(`⚠️ 提问文本含敏感信息，已隐藏 (${key})`);
+        const safeQuestion = sensitive ? '（含敏感信息，已隐藏）' : qText;
+        let s = `${i + 1}. ${safeQuestion}`;
+        if (q.options?.length) {
+          const opts = q.options.map((o) => {
+            const label = String(o.label ?? '');
+            const optSensitive = shouldAuditKey(key) && SENSITIVE_RE.test(label);
+            if (optSensitive) log(`⚠️ 提问选项含敏感信息，已隐藏 (${key})`);
+            return `「${optSensitive ? '（含敏感信息，已隐藏）' : label}」`;
+          });
+          s += '\n   ' + opts.join(' ');
+        }
+        return s;
+      });
+      await sendToQQ(key, '❓ agent 需要你回答：\n' + lines.join('\n') + '\n（直接回复选项文字或输入你的回答）');
+      await registerPending(key, { kind: 'question', rpcId: envelope.rpcId, sessionId: frame.sessionId, clientId: frame.clientId, eventId: frame.eventId, questions: frame.questions });
+    } else if (frame.type === 'approval/requested') {
+      const key = reverse.get(frame.sessionId);
+      if (!key) return;
+      if (!isCurrentSession(key, frame.sessionId)) { await cancelPendingEntry({ ...frame, kind: 'approval' }); return; }
+      const rawReason = frame.reason ?? '';
+      const sensitiveReason = shouldAuditKey(key) && SENSITIVE_RE.test(rawReason);
+      if (sensitiveReason) log(`⚠️ 审批理由含敏感信息，已隐藏 (${key})`);
+      const safeReason = sensitiveReason ? '（含敏感信息，已隐藏）' : rawReason;
+      const reason = safeReason ? `\n理由：${safeReason}` : '';
+      const rawToolName = frame.toolName ?? '';
+      const sensitiveTool = shouldAuditKey(key) && SENSITIVE_RE.test(rawToolName);
+      if (sensitiveTool) log(`⚠️ 审批工具名含敏感信息，已隐藏 (${key})`);
+      const safeToolName = sensitiveTool ? '（含敏感信息，已隐藏）' : rawToolName;
+      await sendToQQ(key, `🔐 agent 请求审批：${safeToolName}${reason}\n回复「通过」或「拒绝」`);
+      await registerPending(key, { kind: 'approval', rpcId: envelope.rpcId, sessionId: frame.sessionId, clientId: frame.clientId, eventId: frame.eventId, toolName: frame.toolName });
+    } else if (frame.type === 'stream/error') {
+      log('事件流错误:', frame.error);
+    }
+  }
+
   async function pumpMux() {
     // 事件流重连退避：DSH 侧流被立刻关闭时（例如版本不兼容，见 issue #34），
     // 固定 3 秒重连会以每分钟 20 行的速度刷屏，真正有用的错误反而被淹没。
@@ -12220,586 +12753,18 @@ async function main() {
     let failureStreak = 0;
     for (;;) {
       let framesThisStream = 0;
+      const dispatcher = createMuxQueue(processMuxEnvelope, {
+        maxBacklog: 512,
+        burstReserve: 128,
+        onError: (key, error) => log('会话事件处理异常 (' + key + '):', error?.message ?? error),
+      });
       try {
         log(isAgyBackend ? '连接 AGY CLI 事件流…' : '连接 DSH 事件流…');
         for await (const envelope of sessionEvents()) {
           framesThisStream += 1;
-          const frame = envelope.payload;
-          // 会话开场快照：喂 token 账本 + 重建未结束回合；其中的**历史** turn/end 绝不能
-          // 走 session/event 通道（那会把早已结束的回合当成新回合去发 QQ 回复）。
-          // 断线窗口内完成的回合由 replayCompletedTurns 按持久化游标补发并去重。
-          if (frame.type === 'session/snapshot') {
-            await handleSessionSnapshot(frame.sessionId, frame.snapshot);
-            continue;
-          }
-          if (frame.type === 'session/event') {
-            // Token 记账放在最前面：无论会话是否仍属当前模式/是否学习会话，
-            // 花掉的钱都是真的，都必须入账（归属由 resolveKey 决定）。
-            recordSessionUsage(frame.sessionId, frame.event);
-            const key = reverse.get(frame.sessionId);
-            if (!key) {
-              // 黑话学习会话：只收集 turn，不发送 QQ，并唤醒等待中的学习任务。
-              if (learnerSessions.has(frame.sessionId)) {
-                // 与主 collector 同样的道理（issue #26 的补充）：**只有 turn/start 才建** collector。
-                // 迟到事件（session/end-seed、session/title、model/selection…）不会有 turn/end，
-                // 若在这里顺手建一个，它会永远留在 learnerCollectors 里并吞掉后续 turn 事件，
-                // 等待者要么拿不到结果、要么拿到错位的文本。
-                let learnerCollector = learnerCollectors.get(frame.sessionId) ?? null;
-                if (!learnerCollector && frame.event.type === 'turn/start') {
-                  learnerCollector = createTurnCollector();
-                  learnerCollectors.set(frame.sessionId, learnerCollector);
-                }
-                const learnerEnded = learnerCollector ? learnerCollector.push(frame.event) : null;
-                if (learnerEnded) {
-                  learnerCollectors.delete(frame.sessionId);
-                  const waiters = learnerWaiters.get(frame.sessionId) ?? [];
-                  const waiter = waiters.shift();
-                  if (waiters.length === 0) learnerWaiters.delete(frame.sessionId);
-                  if (waiter) {
-                    clearTimeout(waiter.timer);
-                    if (learnerEnded.reason.kind === 'completed') {
-                      if (learnerEnded.text.trim()) {
-                        waiter.resolve(learnerEnded.text);
-                      } else {
-                        waiter.reject(new Error('学习会话已完成但返回空文本'));
-                      }
-                    } else {
-                      const errDetail = learnerEnded.reason?.error?.message || learnerEnded.reason.kind;
-                      waiter.reject(new Error(`学习会话 turn 未正常完成：${errDetail}`));
-                    }
-                  }
-                  // 旧学习会话 turn 结束后从集合移除，避免残留
-                  if (frame.sessionId !== slangLearnerSessionId) {
-                    learnerSessions.delete(frame.sessionId);
-                    api.events.forget?.(frame.sessionId);
-                    modelAppliedSessions.delete(frame.sessionId);
-                  }
-                }
-              }
-              continue;
-            }
-            // 追踪当前 turn 是否成功调用过 MCP 发送类工具：
-            if (!isCurrentSession(key, frame.sessionId)) continue;
-            // 只有“发送成功”才跳过自动转发；如果工具调用失败，仍允许 AI 的文本正常发出。
-            if (frame.event.type === 'turn/start') {
-              sendToolSucceededSessions.delete(frame.sessionId);
-              pendingSendToolCalls.delete(frame.sessionId);
-              v2TurnStartAt.set(frame.sessionId, Date.now());
-              turnLeaseNoted.delete(frame.sessionId);
-            }
-            if (frame.event.type === 'tool/call') {
-              const toolName = String(frame.event.data?.name ?? '');
-              const callId = frame.event.data?.callId;
-              const args = sanitizeToolArgs(frame.event.data?.arguments ?? frame.event.data?.input ?? frame.event.data);
-              appendToolLog({ type: 'call', time: new Date().toISOString(), key, sessionId: frame.sessionId, tool: toolName, args });
-              if (callId != null) {
-                if (isSendToolName(toolName)) {
-                  let pending = pendingSendToolCalls.get(frame.sessionId);
-                  if (!pending) {
-                    pending = new Set();
-                    pendingSendToolCalls.set(frame.sessionId, pending);
-                  }
-                  pending.add(callId);
-                }
-                let nameMap = toolCallNames.get(frame.sessionId);
-                if (!nameMap) {
-                  nameMap = new Map();
-                  toolCallNames.set(frame.sessionId, nameMap);
-                }
-                nameMap.set(String(callId), toolName);
-              }
-            }
-            if (frame.event.type === 'tool/result') {
-              const callId = frame.event.data?.message?.source?.callId;
-              const toolName = callId != null ? (toolCallNames.get(frame.sessionId)?.get(String(callId)) ?? '') : '';
-              const resultBlock = frame.event.data?.message?.content?.[0];
-              const resultError = frame.event.data?.message?.isError === true || resultBlock?.isError === true;
-              const errorText = resultError ? String(resultBlock?.text ?? resultBlock?.error ?? frame.event.data?.message?.error ?? '') : '';
-              appendToolLog({
-                type: 'result',
-                time: new Date().toISOString(),
-                key,
-                sessionId: frame.sessionId,
-                tool: toolName,
-                ok: !resultError,
-                error: errorText ? sanitizeToolArgs(errorText) : null
-              });
-              if (callId != null) {
-                toolCallNames.get(frame.sessionId)?.delete(String(callId));
-                const pending = pendingSendToolCalls.get(frame.sessionId);
-                if (pending?.has(callId)) {
-                  pending.delete(callId);
-                  if (pending.size === 0) pendingSendToolCalls.delete(frame.sessionId);
-                  if (!resultError) {
-                    sendToolSucceededSessions.add(frame.sessionId);
-                  }
-                }
-              }
-            }
-            // collector 生命周期见 trackTurnEvent()：只为 turn/start 建、空壳 turn/end 即清。
-            const { ended } = trackTurnEvent(frame.sessionId, frame.event);
-            if (ended) {
-              // reserved2 无行动兜底：普通唤醒回合若既没发消息、也没 mark_read / set_wake_config，
-              // 则累计 noActionCount；达到阈值后自动重置 WakeConfig，避免 AI 卡死。
-              const silentQueueNow = social.silentTurns.get(frame.sessionId) ?? [];
-              const isSilentTurn = silentQueueNow.length > 0;
-              const sendToolSucceeded = sendToolSucceededSessions.has(frame.sessionId);
-              const hadExplicitMarkRead = markReadCalledKeys.has(key);
-              const hadExplicitWakeConfig = wakeConfigUpdatedKeys.has(key);
-              let directHandled = false;
-              let directReplied = false;
-              const directTurn = currentMode === 'reserved2' && cfg.socialV2?.directReplyEnabled === true
-                && ended.reason.kind === 'completed';
-              if (
-                directTurn
-                && key
-                && !isSilentTurn
-                && !sendToolSucceeded
-                && !hadExplicitMarkRead
-                && !hadExplicitWakeConfig
-                && ended.finalText.trim()
-              ) {
-                const st = getSocialV2State(key);
-                const directPlain = mdToPlain(ended.finalText);
-                const sendCfg = cfg.socialV2?.send ?? {};
-                const maxBubbles = sendCfg.burstEnabled === false ? 1 : Math.max(1, Number(sendCfg.burstMaxMessages) || 8);
-                const directClass = classifyDirectReplyV2(directPlain, maxBubbles);
-                if (directClass.kind === 'silent') {
-                  const activity = st.speakerActivity?.[st.probabilitySpeaker];
-                  if (activity && pendingWakeKeys.has(key) && st.lastWakeReason.startsWith('speakerProb:')) {
-                    recordSpeakerSilence(activity);
-                    log(`[reserved2] ${key} 概率唤醒后连续潜水 ${activity.silent} 次`);
-                  }
-                  const through = readThroughSeqV2(st);
-                  const markedCount = acknowledgeMessagesV2(st, through);
-                  st.lastActionAt = Date.now();
-                  st.wakeConfig.noActionCount = 0;
-                  ensureWakeableV2(st, { key });
-                  saveSocialV2State();
-                  directHandled = true;
-                  log(`[reserved2] 直出静默 ${SILENT_MARKER} (${key})，自动标已读 ${markedCount} 条`);
-                  appendActivity(`${key} [reserved2] 直出静默，自动标已读 ${markedCount} 条`);
-                } else if (directClass.kind === 'reply') {
-                  const hasKnownToken = hasKnownTokenFragment(directPlain);
-                  if (shouldAuditKey(key) && (SENSITIVE_RE.test(directPlain) || hasKnownToken)) {
-                    log(`⚠️ [reserved2] 直出回复被安全策略拦截 (${key})，疑似包含敏感信息${hasKnownToken ? '（含会话令牌）' : ''}`);
-                    appendActivity(`${key} [reserved2] 直出回复被拦截（疑似敏感信息${hasKnownToken ? '/会话令牌' : ''}）`);
-                    if (cfg.security?.interceptNotify !== false) {
-                      await sendToQQ(key, '⚠️ 本条回复因疑似包含敏感信息（路径/凭据/会话令牌）被安全策略拦截，已记录并通知管理员。');
-                    }
-                    acknowledgeMessagesV2(st, readThroughSeqV2(st));
-                    st.lastActionAt = Date.now();
-                    st.wakeConfig.noActionCount = 0;
-                    ensureWakeableV2(st, { key });
-                    saveSocialV2State();
-                    directHandled = true;
-                  } else if (!shouldBlockSilentReply(key) && !socialV2.paused && cfg.socialV2?.enabled !== false && !isGroupMutedNow(key)) {
-                    const batch = reserveTextSendV2({ key, st, sendCfg, botPermissions, messages: directClass.messages, direct: true });
-                    if (batch.status) {
-                      log(`[reserved2] 直出回复未发送 ${key}: ${batch.error}`);
-                    } else {
-                      const msgs = batch.messages;
-                      const through = readThroughSeqV2(st);
-                      let sentMessages;
-                      try {
-                        const delays = computeGapsV2(msgs, 'auto', undefined, undefined, sendCfg);
-                        sentMessages = await sendMessagesV2(key, msgs, delays, null, null);
-                      } catch (sendErr) {
-                        sentMessages = sendErr?.sent ?? [];
-                        batch.rollback(sentMessages.length);
-                        if (!sentMessages.length) saveSocialV2State();
-                        log(`[reserved2] 直出回复发送异常 ${key}: 已发 ${sentMessages.length}/${msgs.length} 条，${sendErr?.message ?? sendErr}`);
-                      }
-                      if (sentMessages.length > 0) {
-                        recordSentMessagesV2(key, sentMessages);
-                        const markedCount = acknowledgeMessagesV2(st, through);
-                        st.lastAiReplyAt = st.lastActionAt = Date.now();
-                        st.wakeConfig.noActionCount = 0;
-                        ensureWakeableV2(st, { key });
-                        saveSocialV2State();
-                        directHandled = true;
-                        directReplied = true;
-                        log(`[reserved2] 直出回复 ${key}: 成功 ${sentMessages.length}/${msgs.length} 条 (自动标已读 ${markedCount} 条)`);
-                        appendActivity(`${key} [reserved2] 直出回复：${sentMessages[0].slice(0, 80)}${sentMessages.length > 1 ? '（分' + sentMessages.length + '条）' : ''}${sentMessages[0].length > 80 ? '…' : ''}`);
-                      }
-                    }
-                  }
-                }
-              }
-              if (currentMode === 'reserved2' && key && !isSilentTurn) {
-                const st = getSocialV2State(key);
-                const turnStart = v2TurnStartAt.get(frame.sessionId) ?? 0;
-                const sendToolHit = sendToolSucceeded;
-                // turn/start 丢了（重连后由快照补发的回合）就无从判断「这一轮有没有行动」：
-                // 此时记 miss 会冤枉 AI，连续 3 次就把 AI 自己设的唤醒配置重置成默认值。
-                if (sendToolHit || directHandled || (turnStart > 0 && ended.reason.kind === 'completed')) {
-                  const actionTaken = sendToolHit || directHandled || (turnStart > 0 && st.lastActionAt >= turnStart);
-                  if (actionTaken) {
-                    st.wakeConfig.noActionCount = 0;
-                  } else {
-                    st.wakeConfig.noActionCount = (st.wakeConfig.noActionCount || 0) + 1;
-                    const limit = Number(cfg.socialV2?.wake?.noActionLimit) || 3;
-                    if (st.wakeConfig.noActionCount >= limit) {
-                      log(`[reserved2] ${key} 连续 ${st.wakeConfig.noActionCount} 次唤醒无行动，重置唤醒配置`);
-                      st.wakeConfig = defaultWakeConfigV2();
-                      st.bootstrapSent = true;
-                      st.wakeConfig.noActionCount = 0;
-                    }
-                  }
-                  saveSocialV2State();
-                } else if (!turnStart) {
-                  log(`[reserved2] ${key} 回合结束但缺少 turn/start（重连补发），跳过无行动计数`);
-                }
-                const turnReplied = Boolean(sendToolHit || directReplied || (turnStart > 0 && st.lastAiReplyAt >= turnStart));
-                st.probabilitySpeaker = null;
-                if (turnReplied && Object.values(st.speakerActivity ?? {}).some((a) => a.silent)) {
-                  for (const activity of Object.values(st.speakerActivity)) {
-                    activity.silent = 0;
-                    delete activity.decayUntil;
-                  }
-                  saveSocialV2State();
-                }
-                const turnLatencyMs = turnStart > 0 ? Math.max(0, Date.now() - turnStart) : 0;
-                runtimeMetrics.recordTurnOutcome({ replied: turnReplied, latencyMs: turnLatencyMs, key });
-              }
-              v2TurnStartAt.delete(frame.sessionId);
-              collectors.delete(frame.sessionId);
-              turnLeaseNoted.delete(frame.sessionId);
-              if (key) botPermissions.resetTurnCounters(key);
-              sendToolSucceededSessions.delete(frame.sessionId);
-              pendingSendToolCalls.delete(frame.sessionId);
-              toolCallNames.delete(frame.sessionId);
-              // 标记本次 turn 是否为“活跃超时退场”发言（用于准确回到观望，避免把旧回复误判为退场）
-              const isFarewell = social.exitingSessions.has(frame.sessionId);
-              if (isFarewell) social.exitingSessions.delete(frame.sessionId);
-              // 摘要投喂触发的 turn：回复静默（不发送到 QQ）。
-              // 用 FIFO 时间戳队列 + 超时回收，避免计数残留吞掉后续正常回复。
-              const silentQueue = social.silentTurns.get(frame.sessionId) ?? [];
-              const silentNow = Date.now();
-              while (silentQueue.length && silentNow - silentQueue[0].ts > SILENT_TURN_TIMEOUT_MS) silentQueue.shift();
-              if (silentQueue.length > 0) {
-                silentQueue.shift();
-                if (silentQueue.length > 0) social.silentTurns.set(frame.sessionId, silentQueue);
-                else social.silentTurns.delete(frame.sessionId);
-                log(`摘要投喂 turn 结束，静默 (${key})`);
-                continue;
-              }
-              // reserved2 防遗忘：每次唤醒回合结束时，若 AI 没有调用 qq_set_wake_config 设置下一次唤醒条件，
-              // 则发送提醒；连续未设置达到上限后重置为默认唤醒配置。静默/后台提醒回合已在上方 continue，不触发。
-              if (pendingWakeKeys.has(key)) {
-                pendingWakeKeys.delete(key);
-                disarmPendingWakeLease(key);
-                wakeConfigUpdatedKeys.delete(key);
-                markReadCalledKeys.delete(key);
-                if (hadExplicitWakeConfig || hadExplicitMarkRead || directHandled) {
-                  ensureWakeableV2(getSocialV2State(key), { key });
-                  wakeConfigMissCount.delete(key);
-                } else if (ended.reason.kind === 'completed' && sendToolSucceeded
-                    && cfg.socialV2?.wake?.preSleepWaitEnabled !== true) {
-                  const st = getSocialV2State(key);
-                  acknowledgeMessagesV2(st, readThroughSeqV2(st));
-                  ensureWakeableV2(st, { key });
-                  wakeConfigMissCount.delete(key);
-                  saveSocialV2State();
-                } else if (ended.reason.kind === 'completed' && sendToolSucceeded && !key.startsWith('private:')) {
-                  // Only a confirmed action can trigger a follow-up under the opt-in pre-sleep policy.
-                  const misses = (wakeConfigMissCount.get(key) ?? 0) + 1;
-                  const maxReminders = Number(cfg.socialV2?.wake?.maxWakeConfigReminders) || 1;
-                  if (misses < maxReminders) {
-                    wakeConfigMissCount.set(key, misses);
-                    pendingWakeKeys.add(key);
-                    armPendingWakeLease(key);
-                    deliverPrompt(key, buildWakeReminderPromptV2(key)).then((result) => {
-                      if (result?.ok === false) {
-                        pendingWakeKeys.delete(key);
-                        disarmPendingWakeLease(key);
-                      }
-                    }).catch((error) => {
-                      pendingWakeKeys.delete(key);
-                      disarmPendingWakeLease(key);
-                      log(`[reserved2] ${key} 唤醒提醒投递失败: ${error?.message ?? error}`);
-                    });
-                  } else {
-                    wakeConfigMissCount.delete(key);
-                  }
-                } else {
-                  wakeConfigMissCount.delete(key);
-                  log(`[reserved2] ${key} 回合未确认处理消息（${ended.reason.kind}），保留未读`);
-                }
-              }
-              // 繁忙期间被暂存的唤醒原因：当前 turn 结束后补一次（定时器类与消息类语义不同，
-              // 详见 replayPendingWakeReasonsV2 的注释）。
-              replayPendingWakeReasonsV2(key);
-              // 直出已完成判定。拦截、限流、失败或无最终正文时也不能再走旧私聊兜底。
-              if (directTurn) continue;
-              if (ended.reason.kind === 'completed' && ended.text.trim()) {
-                const plain = mdToPlain(ended.text);
-                // 纯 Markdown/空白输出按“无文本”处理，避免后续 planSocialTimeline 拿空串崩溃。
-                if (!plain.trim()) {
-                  log(`agent 回复为空（仅格式/空白）(${key})`);
-                  if (isFarewell) {
-                    const st = socialState(key);
-                    if (st.phase === 'exiting') {
-                      st.phase = 'idle';
-                      st.activeDeadlineAt = 0;
-                      st.activeExitAt = 0;
-                      log(`社交模式：${key} 空退场回合，回到观望`);
-                    }
-                  }
-                  continue;
-                }
-                // 社交模式静默标记：AI 主动选择“潜水/不接话”，不发送到 QQ
-                if (isSilentMarker(plain)) {
-                  log(`社交模式：AI 选择静默（${SILENT_MARKER}）(${key})`);
-                  if (isFarewell) {
-                    const st = socialState(key);
-                    if (st.phase === 'exiting') {
-                      st.phase = 'idle';
-                      st.activeDeadlineAt = 0;
-                      st.activeExitAt = 0;
-                      log(`社交模式：${key} 退场选择静默，回到观望`);
-                    }
-                  }
-                  continue;
-                }
-                // 本回合已经通过 MCP 发送工具成功发出消息：跳过自动转发，避免重复发送。
-                if (sendToolSucceeded) {
-                  log(`工具已发送消息，跳过自动转发 (${key})`);
-                  if (isFarewell) {
-                    const st = socialState(key);
-                    if (st.phase === 'exiting') {
-                      st.phase = 'idle';
-                      st.activeDeadlineAt = 0;
-                      st.activeExitAt = 0;
-                      log(`社交模式：${key} 工具发送后退场完成，回到观望`);
-                    }
-                  }
-                  continue;
-                }
-                // 审计（对完整文本执行，避免截断漏判；这里只判断，不发送，避免双重发送）
-                const hasKnownToken = hasKnownTokenFragment(plain);
-                if (shouldAuditKey(key) && (SENSITIVE_RE.test(plain) || hasKnownToken)) {
-                  log(`⚠️ 回复被安全策略拦截 (${key})，疑似包含敏感信息${hasKnownToken ? '（含会话令牌）' : ''}`);
-                  appendActivity(`${key} agent 回复被拦截（疑似敏感信息${hasKnownToken ? '/会话令牌' : ''}）`);
-                  if (cfg.security?.interceptNotify !== false) {
-                    await sendToQQ(key, '⚠️ 本条回复因疑似包含敏感信息（路径/凭据/会话令牌）被安全策略拦截，已记录并通知管理员。');
-                  }
-                  if (isFarewell) {
-                    const st = socialState(key);
-                    if (st.phase === 'exiting') {
-                      st.phase = 'idle';
-                      st.activeDeadlineAt = 0;
-                      st.activeExitAt = 0;
-                      log(`社交模式：${key} 退场发言被拦截，回到观望`);
-                    }
-                  }
-                  continue;
-                }
-                // 仿真群友模式：时间线多段发送（主回复 + 可选二次补刀）
-                if (isSocialEnabled()) {
-                  if (shouldBlockSilentReply(key)) {
-                    log(`静默模式，拦截在途回复 (${key})`);
-                    appendActivity(`${key} 静默模式，拦截在途回复`);
-                    if (isFarewell) {
-                      const st = socialState(key);
-                      if (st.phase === 'exiting') {
-                        st.phase = 'idle';
-                        st.activeDeadlineAt = 0;
-                        st.activeExitAt = 0;
-                        log(`社交模式：${key} 静默模式下退场回合被拦截，回到观望`);
-                      }
-                    }
-                    continue;
-                  }
-                  const timeline = planSocialTimeline(plain, cfg.social);
-                  const messages = timeline.main;
-                  log(`agent 回复 (${key}) ${plain.length} 字 → ${messages.length} 条`);
-                  appendActivity(`${key} agent 回复：${messages[0].slice(0, 80)}${messages.length > 1 ? '（分' + messages.length + '条）' : ''}${messages[0].length > 80 ? '…' : ''}`);
-                  if (messages.length > 1) {
-                    await sendBurstToQQ(key, messages, cfg.social);
-                  } else {
-                    await sendToQQ(key, messages[0], { ai: true });
-                  }
-                  // 发言后刷新活跃时间，并调度可能的二次补刀
-                  const st = socialState(key);
-                  if (isFarewell) {
-                    // 确认为退场发言：不再刷新活跃时间、不调度补刀，直接进入观望
-                    st.phase = 'idle';
-                    st.activeDeadlineAt = 0;
-                    st.activeExitAt = 0;
-                    log(`社交模式：${key} 退场发言完成，进入观望`);
-                  } else if (st.phase === 'exiting') {
-                    // 退场期间有旧回复恰好完成：照常发出，但不把它当作退场，也不调度补刀
-                    log(`社交模式：${key} 退场期间旧回复完成，保持退场状态`);
-                  } else {
-                    if (lastSendSucceeded(key)) {
-                      st.lastActiveMessageAt = Date.now();
-                      st.lastAiReplyAt = Date.now();
-                      log(`社交模式：发言完成，刷新活跃时间 (${key})`);
-                    } else {
-                      // 发送其实失败了（网关报错/超时/被限流）。旧代码照样刷新时间戳，
-                      // 于是「我说过话了」这个判断被写进状态：主动发言概率被压低、
-                      // 活跃调度往前走，而群里根本没收到消息。这里不刷新，让下一轮照常补上。
-                      log(`社交模式：${key} 本轮发言未送达（QQ 发送失败），不刷新活跃时间`);
-                    }
-                  }
-                } else if (currentMode === 'reserved2') {
-                  const cleanedPrivate = plain.replace(/^\[abuse\|gpt\]\s*/i, '').trim();
-                  const pst = key.startsWith('private:') ? getSocialV2State(key) : null;
-                  const isPureFinishPunctuation = /^[。\.…·\s]+$/.test(cleanedPrivate);
-                  const looksLikeInternalSummary = isPureFinishPunctuation || /(?:^(?:已收尾|进入潜水|本轮唤醒)|unreadCount|throughSeq|preSleepWait|qq_wait_for_messages|qq_set_wake_config|qq_mark_read|qq_send_message|私聊会话\s*private:|保持不打扰|无需回复)/i.test(cleanedPrivate);
-                  const looksLikeTechnicalError = /^(?:[⚠❌]\uFE0F?\s*)?(?:发送失败|调用失败|操作失败|未授权|Encountered error)/i.test(cleanedPrivate)
-                    || /(?:\bagent\s*token\b|会话令牌|\btoken\s*无效|\b403\s+Forbidden\b)/i.test(cleanedPrivate);
-                  if (
-                    key.startsWith('private:')
-                    && !hadExplicitMarkRead
-                    && !hadExplicitWakeConfig
-                    && !isTimerWakeReason(pst?.lastWakeReason)
-                    && (Array.isArray(pst?.unread) && pst.unread.length > 0)
-                    && cleanedPrivate
-                    && !looksLikeInternalSummary
-                    && !looksLikeTechnicalError
-                  ) {
-                    if (!shouldBlockSilentReply(key)) {
-                      log(`[reserved2] 私聊未调发送工具，自动兜底转发文本回复 (${key}) ${cleanedPrivate.length} 字`);
-                      appendActivity(`${key} [reserved2] 私聊兜底回复：${cleanedPrivate.slice(0, 80)}${cleanedPrivate.length > 80 ? '…' : ''}`);
-                      const through = readThroughSeqV2(pst);
-                      await sendToQQ(key, cleanedPrivate, { ai: true });
-                      if (lastSendSucceeded(key)) {
-                        acknowledgeMessagesV2(pst, through);
-                        saveSocialV2State();
-                      }
-                    }
-                  } else {
-                    log(`[reserved2] AI 内部输出（不自动转发）(${key}): ${plain.slice(0, 80)}`);
-                    appendActivity(`${key} [reserved2] AI 内部输出：${plain.slice(0, 80)}${plain.length > 80 ? '…' : ''}`);
-                  }
-                } else {
-                  if (shouldBlockSilentReply(key)) {
-                    log(`静默模式，拦截在途回复 (${key})`);
-                    appendActivity(`${key} 静默模式，拦截在途回复`);
-                    continue;
-                  }
-                  log(`agent 回复 (${key}) ${plain.length} 字`);
-                  appendActivity(`${key} agent 回复：${plain.slice(0, 80)}${plain.length > 80 ? '…' : ''}`);
-                  await sendToQQ(key, plain, { ai: true });
-                }
-              } else if (ended.reason.kind === 'error') {
-                const isThinkingGuard = Boolean(ended.reason?.thinkingGuardTripped || ended.reason?.error?.thinkingGuardTripped)
-                  || /单步思考超过防卡死上限/.test(String(ended.reason?.message || ended.reason?.error?.message || ''));
-                if (isThinkingGuard) {
-                  log(`🛡️ 触发防长思考熔断 (${key})：${ended.reason?.message || ended.reason?.error?.message || ''}`);
-                  appendActivity(`${key} 🛡️ 防长思考熔断：思考过长已中止，自动脱身`);
-                  if (currentMode === 'reserved2') {
-                    const guardSt = getSocialV2State(key);
-                    guardSt.wakeConfig = defaultWakeConfigV2();
-                    saveSocialV2State();
-                    if (!sendToolSucceeded && !shouldBlockSilentReply(key) && !socialV2.paused) {
-                      const bailoutMsg = '差点被这道难题把 CPU 想冒烟了…这种硬核证明还是交给人类科学家吧，本猫不推了！';
-                      await sendToQQ(key, bailoutMsg, { ai: true }).catch(() => {});
-                      recordSentMessagesV2(key, [bailoutMsg]);
-                    }
-                  } else if (!sendToolSucceeded && !shouldBlockSilentReply(key)) {
-                    await sendToQQ(key, '差点把脑子想冒烟了，这道硬核证明本猫不硬推啦～', { ai: true }).catch(() => {});
-                  }
-                } else {
-                  await reportTurnFailure(key, 'error', ended.reason.error);
-                }
-                if (isFarewell) {
-                  const st = socialState(key);
-                  if (st.phase === 'exiting') {
-                    st.phase = 'idle';
-                    st.activeDeadlineAt = 0;
-                    st.activeExitAt = 0;
-                    log(`社交模式：${key} 退场发言出错，回到观望`);
-                  }
-                }
-              } else if (ended.reason.kind === 'aborted') {
-                await reportTurnFailure(key, 'aborted');
-                if (isFarewell) {
-                  const st = socialState(key);
-                  if (st.phase === 'exiting') {
-                    st.phase = 'idle';
-                    st.activeDeadlineAt = 0;
-                    st.activeExitAt = 0;
-                    log(`社交模式：${key} 退场发言中止，回到观望`);
-                  }
-                }
-              } else if (!ended.text.trim()) {
-                // completed 但没文本（纯工具调用回合）
-                log(`回合完成但无文本 (${key})`);
-                if (isFarewell) {
-                  const st = socialState(key);
-                  if (st.phase === 'exiting') {
-                    st.phase = 'idle';
-                    st.activeDeadlineAt = 0;
-                    st.activeExitAt = 0;
-                    log(`社交模式：${key} 退场回合无文本，回到观望`);
-                  }
-                }
-              }
-            }
-          } else if ((frame.type === 'question/requested' || frame.type === 'approval/requested') && learnerSessions.has(frame.sessionId)) {
-            // 黑话学习会话不应向用户提问/请求审批；自动跳过，避免阻塞学习任务。
-            try {
-              if (frame.type === 'question/requested') {
-                await api.respond({
-                  clientId: frame.clientId,
-                  eventId: frame.eventId,
-                  outcome: { kind: 'result', value: { answers: frame.questions.map((q) => ({ id: q.id, selected: [], custom: '' })) } }
-                });
-              } else {
-                await api.respond({
-                  clientId: frame.clientId,
-                  eventId: frame.eventId,
-                  outcome: { kind: 'result', value: 'rejected' }
-                });
-              }
-              log('黑话学习会话自动跳过提问/审批');
-            } catch (error) {
-              log('自动响应学习会话提问/审批失败:', error?.message ?? error);
-            }
-          } else if (frame.type === 'question/requested') {
-            const key = reverse.get(frame.sessionId);
-            if (!key) continue;
-            if (!isCurrentSession(key, frame.sessionId)) { await cancelPendingEntry({ ...frame, kind: 'question' }); continue; }
-            const lines = frame.questions.map((q, i) => {
-              const qText = String(q.question ?? '');
-              const sensitive = shouldAuditKey(key) && SENSITIVE_RE.test(qText);
-              if (sensitive) log(`⚠️ 提问文本含敏感信息，已隐藏 (${key})`);
-              const safeQuestion = sensitive ? '（含敏感信息，已隐藏）' : qText;
-              let s = `${i + 1}. ${safeQuestion}`;
-              if (q.options?.length) {
-                const opts = q.options.map((o) => {
-                  const label = String(o.label ?? '');
-                  const optSensitive = shouldAuditKey(key) && SENSITIVE_RE.test(label);
-                  if (optSensitive) log(`⚠️ 提问选项含敏感信息，已隐藏 (${key})`);
-                  return `「${optSensitive ? '（含敏感信息，已隐藏）' : label}」`;
-                });
-                s += '\n   ' + opts.join(' ');
-              }
-              return s;
-            });
-            await sendToQQ(key, '❓ agent 需要你回答：\n' + lines.join('\n') + '\n（直接回复选项文字或输入你的回答）');
-            await registerPending(key, { kind: 'question', rpcId: envelope.rpcId, sessionId: frame.sessionId, clientId: frame.clientId, eventId: frame.eventId, questions: frame.questions });
-          } else if (frame.type === 'approval/requested') {
-            const key = reverse.get(frame.sessionId);
-            if (!key) continue;
-            if (!isCurrentSession(key, frame.sessionId)) { await cancelPendingEntry({ ...frame, kind: 'approval' }); continue; }
-            const rawReason = frame.reason ?? '';
-            const sensitiveReason = shouldAuditKey(key) && SENSITIVE_RE.test(rawReason);
-            if (sensitiveReason) log(`⚠️ 审批理由含敏感信息，已隐藏 (${key})`);
-            const safeReason = sensitiveReason ? '（含敏感信息，已隐藏）' : rawReason;
-            const reason = safeReason ? `\n理由：${safeReason}` : '';
-            const rawToolName = frame.toolName ?? '';
-            const sensitiveTool = shouldAuditKey(key) && SENSITIVE_RE.test(rawToolName);
-            if (sensitiveTool) log(`⚠️ 审批工具名含敏感信息，已隐藏 (${key})`);
-            const safeToolName = sensitiveTool ? '（含敏感信息，已隐藏）' : rawToolName;
-            await sendToQQ(key, `🔐 agent 请求审批：${safeToolName}${reason}\n回复「通过」或「拒绝」`);
-            await registerPending(key, { kind: 'approval', rpcId: envelope.rpcId, sessionId: frame.sessionId, clientId: frame.clientId, eventId: frame.eventId, toolName: frame.toolName });
-          } else if (frame.type === 'stream/error') {
-            log('事件流错误:', frame.error);
-          }
+          dispatcher.enqueue(envelope);
+          const capacity = dispatcher.waitForCapacity();
+          if (capacity) await capacity;
         }
         // 流正常关闭（服务端主动断开）不会抛错。以前这里什么都不打，日志看起来
         // 就像「连上了、然后又连一次」，完全看不出 DSH 把流关了。
@@ -12807,6 +12772,7 @@ async function main() {
       } catch (error) {
         log('事件流中断:', error?.message ?? error);
       } finally {
+        await dispatcher.flushAll();
         // WebSocket 正常关闭和异常中断都会走到这里；必须清掉旧 turn 相关状态，
         // 否则重连后旧 collector/标记残留会导致回复重复累加或误判。
         collectors.clear(); // 清除旧 turn collector，避免重连后残留导致重复累加

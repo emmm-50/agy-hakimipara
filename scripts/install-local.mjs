@@ -139,7 +139,7 @@ export function installLocalPlugin({ destRoot = '' } = {}) {
     }
   }
 
-  // 写入安装版本指纹 (.install-meta.json)，供控制台「在线更新」精确比对远端 Commit SHA
+  // 写入安装版本指纹 (.install-meta.json)
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
     const gitMeta = readGitHeadMeta(repoRoot);
@@ -150,7 +150,7 @@ export function installLocalPlugin({ destRoot = '' } = {}) {
       commitMessage: gitMeta?.commitMessage || '',
       installedAt: new Date().toISOString(),
       repo: resolveRepoSlug(repoRoot),
-      branch: 'main',
+      branch: 'local',
       method: 'local-install',
     };
     fs.writeFileSync(path.join(dstDir, INSTALL_META_FILE), `${JSON.stringify(metaPayload, null, 2)}\n`, 'utf8');

@@ -281,8 +281,7 @@ export function buildMcpConsoleHtml() {
 }
 
 function getBridgeProxyTimeoutMs(cleanPath) {
-  if (cleanPath === 'api/system/update-apply') return 300_000;
-  if (cleanPath === 'api/system/update-check' || cleanPath.includes('codex-generate-image')) return 120_000;
+  if (cleanPath.includes('codex-generate-image')) return 120_000;
   return 30_000;
 }
 

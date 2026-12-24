@@ -938,7 +938,7 @@ await test('MCP Global/Aux-Pane App single-file HTML bundle & stateless Sidecar 
 });
 
 await test('Self-updater offline checkPluginUpdate & performOnlineUpdate staging sync', async () => {
-  assert.equal(resolveRepoSlug(ROOT), 'LeisureLake/agy-hakimipara');
+  assert.equal(resolveRepoSlug(ROOT), 'emmm-50/agy-hakimipara');
 
   const tmpUpd = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-cat-updater-test-'));
   try {
@@ -952,7 +952,7 @@ await test('Self-updater offline checkPluginUpdate & performOnlineUpdate staging
     fs.mkdirSync(path.join(installedDir, 'node_modules', '@modelcontextprotocol', 'sdk'), { recursive: true });
     fs.writeFileSync(
       path.join(installedDir, INSTALL_META_FILE),
-      JSON.stringify({ version: '1.0.0', commitSha: '1111111111111111111111111111111111111111', repo: 'LeisureLake/agy-hakimipara' }),
+      JSON.stringify({ version: '1.0.0', commitSha: '1111111111111111111111111111111111111111', repo: 'emmm-50/agy-hakimipara' }),
       'utf8',
     );
 

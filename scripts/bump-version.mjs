@@ -70,7 +70,7 @@ if (fs.existsSync(webSearchPath)) {
 const consoleHtmlPath = path.join(root, 'public', 'console.html');
 if (fs.existsSync(consoleHtmlPath)) {
   let html = fs.readFileSync(consoleHtmlPath, 'utf8');
-  html = html.replace(/(id="updateBtnLabel">)⬆ v[0-9.]+(<\/span>)/g, `$1⬆ v${display}$2`);
+  html = html.replace(/(id="localVersionLabel">)定制版 v[0-9.]+(<\/span>)/g, `$1定制版 v${display}$2`);
   html = html.replace(/(id="footerVerBadge">)v[0-9.]+(<\/span>)/g, `$1v${display}$2`);
   fs.writeFileSync(consoleHtmlPath, html, 'utf8');
 }
