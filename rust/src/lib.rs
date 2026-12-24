@@ -1,4 +1,5 @@
 //! Pure text ranking counterpart of src/bm25-search.js.
+pub mod fusion;
 use std::collections::HashMap;
 
 const STOP_CHARS: &[char] = &[

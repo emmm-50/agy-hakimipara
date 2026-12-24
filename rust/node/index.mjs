@@ -21,3 +21,41 @@ export function rankByBm25(items, queryText, opts = {}) {
   return native.rankTexts(texts, query, k1, b, minScore)
     .map(({ index, score }) => ({ item: items[index], score, index }));
 }
+
+export function fuseRrfAndMmr(rankLists = [], opts = {}) {
+  const limit = Math.max(0, Number(opts.limit) || 6);
+  if (limit <= 0) return [];
+  const k = Math.max(1, Number(opts.rrfK) || 60);
+  const lambda = Math.min(1, Math.max(0, Number(opts.mmrLambda ?? 0.72)));
+  const getId = typeof opts.getId === 'function' ? opts.getId : (x, idx) => x?.id ?? idx;
+  const getText = typeof opts.getText === 'function' ? opts.getText : (x) => x?.content ?? x?.text ?? '';
+  const getDecay = typeof opts.getDecay === 'function' ? opts.getDecay : () => 1;
+
+  // Keep JS identity and UTF-16 keys on this side of the native boundary.
+  const entries = new Map();
+  let order = 0;
+  for (const list of Array.isArray(rankLists) ? rankLists : []) {
+    const items = Array.isArray(list?.items) ? list.items : [];
+    const weight = Number(list?.weight ?? 1) || 1;
+    for (let rank = 0; rank < items.length; rank += 1) {
+      const item = items[rank];
+      if (!item) continue;
+      const key = String(getId(item, order++));
+      let entry = entries.get(key);
+      if (!entry) {
+        const decay = Number(getDecay(item));
+        entry = { item, decay: Number.isFinite(decay) ? decay : 1, ranks: [] };
+        entries.set(key, entry);
+      }
+      entry.ranks.push([rank, weight]);
+    }
+  }
+
+  const rows = [...entries.values()];
+  const candidates = rows.map(({ item, decay, ranks }) => ({
+    text: decay > 0 ? String(getText(item) ?? '') : '',
+    decay,
+    ranks,
+  }));
+  return native.fuseItems(candidates, limit, k, lambda).map((index) => rows[index].item);
+}

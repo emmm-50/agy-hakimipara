@@ -89,4 +89,12 @@ const store = createSharedMemoryStore({ filePath, ranker: rankByBm25 });
 
 同一临时 SQLite 库的 6 组历史搜索、8 组召回及对应提示词在两端一致，含分页、跨群和私聊隔离。原用例仅更换编号的夜宵记录会合并，另用不同城市与餐点确认写入 65 个不同的新 ID。原键盘事实仍排第一，观察到扩展接收 61 个候选，阈值 0.05。
 
-`scripts/test-second-batch.mjs` 整体导入缺少 `@modelcontextprotocol/sdk`。仅将两段原用例及所需导入经标准输入执行，L0 历史与 Issue #8 隔离均通过。未测异步向量召回及生产入口。续接可先核对 `recallAsync` 与同步召回的复用关系。
+`scripts/test-second-batch.mjs` 整体导入缺少 `@modelcontextprotocol/sdk`。仅将两段原用例及所需导入经标准输入执行，L0 历史与 Issue #8 隔离均通过。未测异步向量召回及生产入口。
+
+## 第六阶段 · RRF 融合与 MMR 去重
+
+按第二阶段命令重新构建后，显式导入 `rust/node/index.mjs` 的 `fuseRrfAndMmr(rankLists, opts)`。JS 保留原始对象与字符串 ID，按首次出现顺序汇集各路原始名次和权重，仅对首个对象读取衰减，跳过过期项的文本提取。Rust 计算加权倒数排名融合、衰减与归一化，复用分词计算 Jaccard 相似度及 MMR，返回下标。
+
+核心和扩展均通过离线 release 构建。原 `scripts/test-group-style-and-rrf.mjs` 的 BM25 子项通过。Node 22 直接对照两端，咖啡样例均返回原对象 1、3。另含重复 ID、排名空洞、同分、空输入、衰减、孤立代理码元 ID、缺省 ID 等共八组，返回对象与顺序一致。前七组同时核对了回调顺序。
+
+尚未在 SQLite 选择 Rust 融合。续接从 `src/memory-sqlite.js` 的 `recall` 与 `recallAsync` 核对调用关系，保持默认 JS。

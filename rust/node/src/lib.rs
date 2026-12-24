@@ -23,3 +23,27 @@ pub fn rank_texts(docs: Vec<String>, query: String, k1: f64, b: f64, min_score: 
         })
         .collect()
 }
+
+#[napi(object)]
+pub struct FusionItem {
+    pub text: String,
+    pub decay: f64,
+    pub ranks: Vec<(u32, f64)>,
+}
+
+#[napi]
+pub fn fuse_items(items: Vec<FusionItem>, limit: f64, k: f64, lambda: f64) -> Vec<u32> {
+    use hakimi_bm25::fusion::{fuse_rrf_and_mmr, Candidate};
+    let candidates: Vec<_> = items
+        .into_iter()
+        .map(|item| Candidate {
+            text: item.text,
+            decay: item.decay,
+            ranks: item.ranks,
+        })
+        .collect();
+    fuse_rrf_and_mmr(&candidates, limit.ceil() as usize, k, lambda)
+        .into_iter()
+        .map(|index| index as u32)
+        .collect()
+}
