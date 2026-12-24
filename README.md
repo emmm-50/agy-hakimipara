@@ -23,7 +23,7 @@
   - **双层物理隔离防泄密**：分为 `🔒 owner`（仅桌面客户端 + 控制台 + 主人 QQ 私聊 + 主人 B 站私信可见）与 `🌐 public`（脱敏日常层，敏感路径/凭据自动降级或拦截），公开 QQ 群在服务端物理剥离私密层且配额分区隔离，绝不泄露桌面工作隐私。
 - **🛡️ 安全沙箱与手动更新**：
   - 猫猫运行在独立隔离工作区，由 `PreToolUse` 钩子（`guard-hook.mjs`）物理拦截一切 Shell 命令执行、本机文件读写与跨工作区逃逸。
-  - 定制版关闭后台检查、控制台和命令行在线更新。更新时请从本仓库的 `local` 分支取得新版，按下方安装步骤手动安装。
+  - 定制版关闭后台检查、控制台和命令行在线更新。更新时请从本仓库的 `main` 分支取得新版，按下方安装步骤手动安装。
   - 代码与用户数据彻底分离：运行时配置、令牌与记忆保存在独立数据目录（支持 `npm run set-datadir` 任意迁盘，Windows 自动收紧 NTFS ACL），更新或分享插件绝不泄露个人隐私与 API 凭据。
 
 ---
@@ -42,7 +42,7 @@
 
 1. 克隆仓库并安装依赖：
    ```bash
-   git clone --branch local https://github.com/emmm-50/agy-hakimipara.git
+   git clone https://github.com/emmm-50/agy-hakimipara.git
    cd agy-hakimipara
    npm install
    ```

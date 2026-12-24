@@ -17,7 +17,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { CODE_ROOT } from './runtime-paths.js';
 
 export const DEFAULT_GITHUB_REPO = 'emmm-50/agy-hakimipara';
-export const DEFAULT_BRANCH = 'local';
+export const DEFAULT_BRANCH = 'main';
 export const INSTALL_META_FILE = '.install-meta.json';
 
 /** 将 2.0.0 规范化展示为清爽的 2.0（保留非零修订号如 2.0.1） */

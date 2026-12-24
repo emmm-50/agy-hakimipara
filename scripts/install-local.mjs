@@ -150,7 +150,7 @@ export function installLocalPlugin({ destRoot = '' } = {}) {
       commitMessage: gitMeta?.commitMessage || '',
       installedAt: new Date().toISOString(),
       repo: resolveRepoSlug(repoRoot),
-      branch: 'local',
+      branch: 'main',
       method: 'local-install',
     };
     fs.writeFileSync(path.join(dstDir, INSTALL_META_FILE), `${JSON.stringify(metaPayload, null, 2)}\n`, 'utf8');
