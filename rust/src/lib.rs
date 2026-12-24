@@ -104,6 +104,13 @@ pub fn rank_by_bm25(docs: &[&str], query: &str, options: Options) -> Vec<Hit> {
         return vec![];
     }
 
+    // A shared final byte is necessary for equality. Hash only possible matches.
+    let last_byte = |token: &str| token.as_bytes()[token.len() - 1] as usize;
+    let mut endings = [false; 256];
+    for token in columns.keys() {
+        endings[last_byte(token)] = true;
+    }
+
     let mut df = vec![0usize; width];
     let mut counts = vec![0usize; docs.len() * width];
     let mut lengths = Vec::with_capacity(docs.len());
@@ -112,6 +119,9 @@ pub fn rank_by_bm25(docs: &[&str], query: &str, options: Options) -> Vec<Hit> {
         let mut len = 0usize;
         visit_tokens(&doc.to_lowercase(), |token| {
             len += 1;
+            if !endings[last_byte(token)] {
+                return;
+            }
             if let Some(&i) = columns.get(token) {
                 if row[i] == 0 {
                     df[i] += 1;
