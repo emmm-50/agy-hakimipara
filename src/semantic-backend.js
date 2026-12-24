@@ -192,6 +192,7 @@ function buildApiUrl(baseUrl, suffixPath) {
  * 创建统一双后端语义辅助客户端。
  */
 export function createSemanticAuxClient({
+  localVector = computeLocalSemanticVector,
   getConfig,
   antigravityChatFn = null,
   fetchImpl = fetch,
@@ -251,7 +252,7 @@ export function createSemanticAuxClient({
     const clean = String(text ?? '').trim().slice(0, 2000);
     if (!clean) return [];
     if (cfg.embeddingBackend === 'local-hash') {
-      return computeLocalSemanticVector(clean);
+      return localVector(clean);
     }
 
     const effTimeout = Math.min(30_000, Math.max(1500, Number(timeoutMs) || cfg.timeoutMs));

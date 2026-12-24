@@ -1,6 +1,6 @@
 # 记忆检索与本地向量的 Rust 迁移
 
-基线 `8caba65`。标准库核心与 Node 22 扩展已提供 BM25、RRF/MMR 和本地向量特征计算。共享记忆与 SQLite 通过构造参数显式选择，默认路径仍为 JS。构建 Node 扩展见第二阶段。
+基线 `8caba65`。标准库核心与 Node 22 扩展已提供 BM25、RRF/MMR 和本地向量特征计算。共享记忆、SQLite 和 local-hash 客户端通过构造参数显式选择，默认路径仍为 JS。构建 Node 扩展见第二阶段。
 
 ## 第一阶段 · 独立 BM25 核心
 
@@ -114,3 +114,7 @@ Node 22 通过 `computeLocalSemanticVector` 与 `upsertFactEmbedding` 写入 7 �
 显式导入 `rust/node/local-vector.mjs` 的 `computeLocalSemanticVector`。Node 保留维度、大小写和空白处理，复用原 L2 归一化及六位小数舍入。Rust 按 ASCII 词元和 Unicode 码点提取特征，按 UTF-16 码元计算 FNV-1a 并依原顺序累计。孤立代理码元输入直接使用原 JS 函数，避免 UTF-8 转换改变特征。
 
 核心与扩展离线 release 构建通过。饭煲、显卡、混合 Unicode、长 ASCII 串、空文本、孤立代理码元及维度上下限等 11 组输入逐维一致。
+
+`createSemanticAuxClient({ getConfig, localVector: computeLocalSemanticVector })` 仅在 `embeddingBackend` 为 `local-hash` 时调用所选函数。原 `test-second-batch.mjs` 的 semantic-backend 子项通过。两端 `embedText` 对照七组一致。直接观察扩展的 `localFeatures` 调用，普通文本和保留完整表情的 2000 码元输入进入 Rust，截断表情时回退 JS，纯空白由客户端返回空数组。
+
+复用第七阶段的七条事实，两个客户端产生的入库向量逐维一致。用各自的 `embedText` 调用同库 `recallAsync`，两群两私聊的输出一致。未连接外部嵌入服务。续接可从 SQLite 的 `syncMissingEmbeddings` 核对批量补向量路径，本轮仅验证单条写入和召回。
