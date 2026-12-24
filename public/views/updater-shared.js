@@ -700,8 +700,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
     const disp = info.displayVersion || fmtVer(info.version);
     const shaPart = info.shortSha ? ` · ${info.shortSha}` : '';
     localVerEl.textContent = `v${disp}${shaPart}`;
-    const brandBadge = document.getElementById('brandVerBadge');
-    if (brandBadge) brandBadge.textContent = `v${disp}`;
     const footerBadge = document.getElementById('footerVerBadge');
     if (footerBadge) footerBadge.textContent = `v${disp}`;
     const msgBits = [];
@@ -755,7 +753,7 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
           if (bannerDescEl) {
             const summary = rem.commitMessage ? `更新内容：${rem.commitMessage}` : '点击右侧按钮即可一键无损热更新';
             const datePart = rem.commitDate ? ` · ${new Date(rem.commitDate).toLocaleString('zh-CN', { hour12: false })}` : '';
-            bannerDescEl.textContent = `${summary}${datePart}（独立数据目录白名单与猫猫记忆 100% 保留）`;
+            bannerDescEl.textContent = `${summary}${datePart}（独立数据目录白名单与机器人记忆 100% 保留）`;
           }
           bannerEl.hidden = isDismissed;
           if (!isDismissed && lastToastedUpdateKey !== currentRemoteUpdateKey && typeof showConsoleToast === 'function') {
@@ -982,17 +980,20 @@ var biliFormLoaded = false;
 var biliActiveQrId = '';
 var biliQrPollTimer = null;
 
-setConsolePage(location.hash.slice(1) || 'overview', { updateHash: false });
-loadOnboardingConfig().then(() => {
-  if (!location.hash && !obAutoRedirectDone) {
-    obAutoRedirectDone = true;
-    const hasOwnerOrGroup = Boolean(document.getElementById('obOwnerQQ').value.trim()) || Boolean(document.getElementById('obAllowGroups').value.trim());
-    if (!hasOwnerOrGroup) {
-      setConsolePage('onboarding', { updateHash: false });
-    }
-  }
-});
-
+async function initConsoleNavigation() {
+  const initialPage = window.__consoleInitialPage || location.hash.slice(1);
+  setConsolePage(initialPage || 'overview', { updateHash: false, focus: Boolean(initialPage) });
+  if (currentConsolePage === 'onboarding' || currentConsoleGroup === 'sessions') return;
+  await loadOnboardingConfig();
+  if (initialPage || location.hash || currentConsolePage !== 'overview') return;
+  const hasAccess = ['obOwnerQQ', 'obAllowGroups', 'obAllowPrivate'].some(id => document.getElementById(id).value.trim());
+  if (!hasAccess) setConsolePage('onboarding', { updateHash: false });
+}
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initConsoleNavigation, { once: true });
+} else {
+  queueMicrotask(initConsoleNavigation);
+}
 
 let pollBusy = false;
 async function runPeriodicConsolePoll() {
@@ -1000,7 +1001,7 @@ async function runPeriodicConsolePoll() {
   pollBusy = true;
   try {
     const tasks = [refresh(), refreshSessions(), refreshPending(), refreshSocialStatus(), refreshSlang()];
-    if (currentConsolePage === 'persona') tasks.push(refreshRoles());
+    if (currentConsoleGroup === 'persona') tasks.push(refreshRoles());
     if (currentConsolePage === 'bilibili' && typeof refreshBiliAdmin === 'function') tasks.push(refreshBiliAdmin({ fillForm: false }));
     await Promise.allSettled(tasks);
   } finally {
@@ -1044,7 +1045,7 @@ async function refreshSharedMemory({ fillForm = false } = {}) {
     if (fillForm && r.config) fillSharedMemoryForm(r.config);
     const items = Array.isArray(r.items) ? r.items : [];
     if (!items.length) {
-      box.innerHTML = '<div class="empty-state"><strong>暂无匹配的跨端共享记忆</strong><p>你可以在上方手动添加，或直接在桌面客户端对 AI 说「帮我记进哈基米共享记忆：…」。</p></div>';
+      box.innerHTML = '<div class="empty-state"><strong>暂无匹配的跨端共享记忆</strong><p>你可以在上方手动添加，或直接在桌面客户端对 AI 说「帮我记进机器人共享记忆：…」。</p></div>';
       return;
     }
     const catMap = {
@@ -1473,61 +1474,3 @@ document.getElementById('stickerAutoTagBtn')?.addEventListener('click', async fu
     this.disabled = false;
   }
 });
-
-// ── 官方交流反馈群弹窗与一键复制群号 ────────────────────────────────────────
-(function initFeedbackChannelModal() {
-  const FEEDBACK_GROUP_ID = '1139415109';
-  const overlay = document.getElementById('feedbackModalOverlay');
-  const openModal = () => {
-    if (!overlay) return;
-    overlay.classList.add('open');
-  };
-  const closeModal = () => {
-    if (!overlay) return;
-    overlay.classList.remove('open');
-  };
-  const copyGroupId = async (btn) => {
-    let copied = false;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(FEEDBACK_GROUP_ID);
-        copied = true;
-      }
-    } catch {}
-    if (!copied) {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = FEEDBACK_GROUP_ID;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        copied = document.execCommand('copy');
-        ta.remove();
-      } catch {}
-    }
-    if (typeof showConsoleToast === 'function') {
-      showConsoleToast(copied ? `📋 已复制官方交流群号：${FEEDBACK_GROUP_ID}` : `请手动复制 QQ 群号：${FEEDBACK_GROUP_ID}`);
-    }
-    if (btn && copied) {
-      const orig = btn.textContent;
-      btn.textContent = '✅ 已复制群号';
-      setTimeout(() => { btn.textContent = orig; }, 1800);
-    }
-  };
-
-  document.getElementById('openFeedbackBtn')?.addEventListener('click', openModal);
-  document.getElementById('openFeedbackFromCardBtn')?.addEventListener('click', openModal);
-  document.getElementById('feedbackQrThumbBtn')?.addEventListener('click', openModal);
-  document.getElementById('footerFeedbackBtn')?.addEventListener('click', openModal);
-  document.getElementById('feedbackCloseBtn')?.addEventListener('click', closeModal);
-  overlay?.addEventListener('click', (ev) => {
-    if (ev.target === overlay) closeModal();
-  });
-  document.getElementById('copyFeedbackGroupCardBtn')?.addEventListener('click', function () {
-    void copyGroupId(this);
-  });
-  document.getElementById('copyFeedbackGroupModalBtn')?.addEventListener('click', function () {
-    void copyGroupId(this);
-  });
-})();

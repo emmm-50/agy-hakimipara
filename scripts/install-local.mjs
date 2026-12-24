@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * AGY哈基米控制台 (agy-hakimipara) 本地安装器 (scripts/install-local.mjs)
+ * QQ 控制台 (agy-hakimipara) 本地安装器 (scripts/install-local.mjs)
  *
  * 将当前开源插件安装到 ~/.gemini/config/plugins/agy-hakimipara（真实目录复制，不使用 NTFS Junction），
- * 并自动安装生产环境依赖，安装后即可直接在 Antigravity 客户端侧边栏打开「AGY哈基米控制台」！
+ * 并自动安装生产环境依赖，安装后即可直接在 Antigravity 客户端侧边栏打开「QQ 控制台」！
  */
 
 import fs from 'node:fs';
@@ -47,7 +47,7 @@ export function installLocalPlugin({ destRoot = '' } = {}) {
   fs.mkdirSync(dstDir, { recursive: true });
 
   // 注意顺序：必须先复制 assets 等静态资源，最后写入 plugin.json，
-  // 防止客户端目录监听器在 plugin.json 落盘瞬间扫描时尚未拷入 author-avatar.jpg 导致缓存为默认拼图图标！
+  // 防止客户端目录监听器在 plugin.json 落盘瞬间扫描时尚未拷入 console.svg 导致缓存为默认拼图图标！
   const itemsToCopy = [
     'package.json',
     'mcp_config.json',
@@ -162,8 +162,8 @@ export function installLocalPlugin({ destRoot = '' } = {}) {
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const { dstDir } = installLocalPlugin();
   const { resolveDataDir } = await import('../src/runtime-paths.js');
-  console.log(`[install] ✅ 已成功将 AGY哈基米控制台 (agy-hakimipara) 安装至: ${dstDir}`);
-  console.log(`  客户端面板入口: [AGY哈基米控制台](sidecar://agy-hakimipara/cat_studio/)`);
-  console.log(`  插件管理页入口: [AGY哈基米控制台](customization://agy-hakimipara)`);
+  console.log(`[install] ✅ 已成功将 QQ 控制台 (agy-hakimipara) 安装至: ${dstDir}`);
+  console.log(`  客户端面板入口: [QQ 控制台](sidecar://agy-hakimipara/cat_studio/)`);
+  console.log(`  插件管理页入口: [QQ 控制台](customization://agy-hakimipara)`);
   console.log(`  独立数据目录  : ${resolveDataDir()}`);
 }

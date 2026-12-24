@@ -176,6 +176,7 @@ let usageLastSummary = null;
 function usageSessionDisplayName(key) {
   const k = String(key || '').trim();
   if (!k) return '';
+  if (privacyEnabled()) return anonymousSession(k);
   return typeof getLiveSessionDisplayName === 'function' ? String(getLiveSessionDisplayName(k) || '').trim() : '';
 }
 function usageSessionLabel(key) {
@@ -187,7 +188,7 @@ function usageSessionOptionText(key) {
   const k = String(key || '').trim();
   if (!k) return '未归属';
   const dn = usageSessionDisplayName(k);
-  return dn ? `${dn} (${k})` : k;
+  return privacyEnabled() ? anonymousSession(k) : dn ? `${dn} (${k})` : k;
 }
 
 function usageNum(n) {
@@ -266,7 +267,7 @@ function renderUsageConversations(r) {
     const b = c.buckets || {};
     const dn = usageSessionDisplayName(key);
     const label = dn || key;
-    const tip = dn ? `${dn} (${key})` : key;
+    const tip = privacyEnabled() ? label : dn ? `${dn} (${key})` : key;
     html += '<tr>'
       + `<td class="usage-key"><button class="usage-key-button" data-usage-key="${esc(key)}" title="${esc(tip)}" aria-pressed="${key === usageSelectedKey}">${esc(label)}</button></td>`
       + `<td class="usage-share-cell">${usageBar(maxCost > 0 ? (Number(c.cost) || 0) / maxCost : 0)}</td>`
@@ -357,7 +358,7 @@ function renderUsageRecent(r) {
   for (const e of list) {
     html += '<tr>'
       + `<td>${esc(usageTime(e.time))}</td>`
-      + `<td title="${esc(e.key || '未归属')}">${esc(usageSessionLabel(e.key))}</td>`
+      + `<td title="${esc(usageSessionOptionText(e.key))}">${esc(usageSessionLabel(e.key))}</td>`
       + `<td class="num">#${esc(e.turn)}</td>`
       + `<td class="num">${esc(e.step)}</td>`
       + `<td class="num">${usageNum(e.cacheMiss)}</td>`

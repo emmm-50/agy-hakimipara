@@ -358,7 +358,7 @@ function renderDouyinStatus(data, { fillForm = false } = {}) {
     if (st && (st.url || st.title)) {
       const parts = buildDouyinMediaInfoParts(st);
       if (watch.lastDecision?.comment) {
-        parts.push(`<div><b>猫猫点评：</b>${esc(watch.lastDecision.comment)}</div>`);
+        parts.push(`<div><b>机器人点评：</b>${esc(watch.lastDecision.comment)}</div>`);
       }
       vidEl.innerHTML = parts.join('');
     } else {

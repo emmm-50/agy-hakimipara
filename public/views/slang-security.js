@@ -543,10 +543,13 @@ document.getElementById('consoleTokenRandom').addEventListener('click', () => ch
 
 // Presentation layer: keep every existing control mounted so drafts and API contracts survive navigation.
 const consolePages = {
-  onboarding: ['机器人接入', '三步接入 OneBot，在反重力里开始养猫。', '支持 NapCatQQ、LLOneBot、Lagrange 等任意标准 OneBot v11 协议端，可视化配置连接与推理引擎。'],
+  settings: ['设置', '', '管理连接、模型、权限和可选频道。'],
+  models: ['模型与引擎', '', '选择模型、思考强度和推理后端。'],
+  stickers: ['表情包管理', '', '管理表情包、标签与去重。'],
+  onboarding: ['机器人接入', '三步接入 OneBot，配置 QQ 机器人。', '支持 NapCatQQ、LLOneBot、Lagrange 等任意标准 OneBot v11 协议端，可视化配置连接与推理引擎。'],
   bilibili: ['B站接入', '扫码连上哔哩哔哩，陪你一起看片聊天。', '零依赖扫码接入 B 站账号，支持群聊直接读懂 BV 视频字幕与热评，以及私信与评论安全互动。'],
   douyin: ['刷抖音', '在专用浏览器里自己刷抖音、看画面、写日报。', '零外部依赖驱动本机 Edge/Chrome 浏览抖音网页版，支持 6 格故事板看图、限时自主观看、兴趣沉淀与 QQ 群聊见闻互通。'],
-  overview: ['运行总览', '让每一次连接，都自然发生。', '掌握 OneBot 机器人与 Antigravity 猫猫的实时状态。'],
+  overview: ['运行总览', '让每一次连接，都自然发生。', '掌握 OneBot 机器人与 Antigravity 机器人的实时状态。'],
   live: ['实时围观', '所思所行，尽收眼底。', '实时观看 AGY CLI 的流式思考、工具调用与回复，并随时向任意会话插话或中止回合。'],
   sessions: ['群聊与白名单', '一处管理允许发言的群/好友与实时对话上下文。', '统一开关群聊与私聊白名单、配置管理员 QQ、查看上下文水位与会话详情。'],
   persona: ['人设与声线', '赋予伙伴独特灵魂与声音。', '定制角色卡人设、专属声线与语音合成、日常心情作息及各群说话画风。'],
@@ -557,5 +560,5 @@ const consolePages = {
   usage: ['令牌与花费', '每一次思考，都算得清楚。', '实时查看 AI 的 token 消耗与花费，可下钻到每个群、每个好友、每一轮对话。'],
   access: ['访问与安全', '明确边界，安心连接。', '管理允许对话的对象、管理员权限与控制台访问凭证。'],
   operations: ['调试与运维', '让桥接，始终井然有序。', '测试消息、引导 AI，或维护桥接进程与会话工作区。'],
-  reference: ['工具参考', '每一种能力，都清晰可见。', '查看桥接提供给哈基米的全部安全 MCP 工具与用途。']
+  reference: ['工具参考', '每一种能力，都清晰可见。', '查看桥接提供给机器人的全部安全 MCP 工具与用途。']
 };

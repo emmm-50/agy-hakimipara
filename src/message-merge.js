@@ -82,37 +82,44 @@ export function takeSpeakerWakeChance(st, probability, { now, waitMs, maxWaitMs,
   return random() < Math.min(1, probability);
 }
 
-const SILENCE_WINDOW_MS = 30 * 60_000;
+const SILENCE_WINDOW_MS = 15 * 60_000;
+const SILENCE_BACKOFF_STREAK = 3;
 
 function activeSilenceStreak(activity, now) {
   if (!activity?.silent) return 0;
-  // 单次潜水仍按上次唤醒过期。进入衰减后只认第二次潜水时确定的截止时间。
-  const until = activity.silent === 1 ? activity.wakeAt + SILENCE_WINDOW_MS : activity.decayUntil;
+  // 未进入衰减前按上次唤醒过期；进入衰减后只认首次进入衰减时确定的截止时间。
+  const until = activity.silent < SILENCE_BACKOFF_STREAK
+    ? activity.wakeAt + SILENCE_WINDOW_MS
+    : (activity.decayUntil ?? activity.wakeAt + SILENCE_WINDOW_MS);
   return now < until ? activity.silent : 0;
 }
 
 export function recordSpeakerSilence(activity, now = Date.now()) {
   // 推理期间也可能跨过截止时间，完成时重新判断。
-  activity.silent = Math.min(3, activeSilenceStreak(activity, now) + 1);
-  if (activity.silent === 2) activity.decayUntil = now + SILENCE_WINDOW_MS;
-  if (activity.silent === 1) delete activity.decayUntil;
+  activity.silent = Math.min(4, activeSilenceStreak(activity, now) + 1);
+  if (activity.silent === SILENCE_BACKOFF_STREAK) activity.decayUntil = now + SILENCE_WINDOW_MS;
+  if (activity.silent < SILENCE_BACKOFF_STREAK) delete activity.decayUntil;
 }
 
 // 只对本人概率唤醒的明确潜水退避。别人提及、引用此人走独立的冷却。
-export function speakerWakePolicy(wake, speakerId, activity, lastSent, now = Date.now(), related = false) {
+export function speakerWakePolicy(wake, speakerId, activity, lastSent, now = Date.now(), related = false, warmAt = lastSent) {
   const base = Number(wake.speakerProbabilities?.[speakerId]);
   if (!Number.isFinite(base) || base <= 0) return null;
-  const warm = lastSent > 0 && now - lastSent < Number(wake.speakerWarmWindowMs);
+  const warmRef = Number(related ? lastSent : warmAt) || 0;
+  const warm = warmRef > 0 && now - warmRef < Number(wake.speakerWarmWindowMs);
   const normalCooldown = Math.max(0, Number(wake.speakerCooldownMs ?? 90000));
-  const cold = wake.speakerColdProbabilities?.[speakerId] ?? wake.speakerColdProbability ?? base;
+  const warmProb = related ? (wake.speakerRelatedProbabilities?.[speakerId] ?? base) : base;
+  const cold = related
+    ? (wake.speakerRelatedColdProbabilities?.[speakerId] ?? wake.speakerColdProbabilities?.[speakerId] ?? wake.speakerColdProbability ?? warmProb)
+    : (wake.speakerColdProbabilities?.[speakerId] ?? wake.speakerColdProbability ?? base);
   const useCold = !warm && Number(wake.speakerWarmWindowMs) > 0;
-  let probability = Math.min(1, Number(useCold ? cold : base));
+  let probability = Math.min(1, Number(useCold ? cold : warmProb));
   let cooldownMs = useCold ? Number(wake.speakerColdCooldownMs ?? normalCooldown) : normalCooldown;
   const last = Number(related ? activity?.relatedAt : activity?.wakeAt) || 0;
   const streak = !related && last > lastSent ? activeSilenceStreak(activity, now) : 0;
-  if (streak >= 2) {
-    probability = Math.min(probability, streak >= 3 ? 0.10 : 0.25);
-    cooldownMs = Math.max(cooldownMs, (streak >= 3 ? 10 : 5) * 60000);
+  if (streak >= SILENCE_BACKOFF_STREAK) {
+    probability = Math.min(probability, streak >= 4 ? 0.20 : 0.35);
+    cooldownMs = Math.max(cooldownMs, (streak >= 4 ? 5 : 3) * 60000);
   }
   if (!(probability > 0) || (last && now - last < cooldownMs)) return null;
   return { probability, streak, warm };

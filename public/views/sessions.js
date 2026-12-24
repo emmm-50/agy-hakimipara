@@ -150,6 +150,101 @@ function maybeSwitchSessionsFilterForEmptySetup() {
 /**
  * 合并活跃会话、草稿白名单与机器人拉取的群/好友元数据为统一列表项。
  */
+// 敏感信息仅在用户主动展开时显示。别名只在当前文档内稳定，不写入存储。
+const sessionAliases = new Map();
+const aliasCounters = new Map();
+function privacyEnabled() {
+  return document.body.classList.contains('privacy-on');
+}
+function anonymousSession(key) {
+  if (!key) return '未归属';
+  const kind = key.startsWith('group:') ? '群聊' : key.startsWith('private:') ? '私聊' : '会话';
+  if (!sessionAliases.has(key)) {
+    const n = (aliasCounters.get(kind) || 0) + 1;
+    aliasCounters.set(kind, n);
+    sessionAliases.set(key, kind + ' ' + String(n).padStart(2, '0'));
+  }
+  return sessionAliases.get(key);
+}
+function sessionLabel(row) {
+  return privacyEnabled() ? anonymousSession(row.key) : row.displayName || row.key;
+}
+
+function renderSessionSummary(rows) {
+  const known = rows.filter(x => x.inEnabledBucket);
+  const recent = document.getElementById('recentSessions');
+  const tracked = known.filter(x => x.session || x.lastSpokeAt).sort((a, b) => b.lastSpokeAt - a.lastSpokeAt);
+  recent.replaceChildren();
+  if (!tracked.length) recent.textContent = '暂无会话记录';
+  for (const x of tracked.slice(0, 5)) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'session-summary';
+    const name = document.createElement('strong');
+    name.textContent = sessionLabel(x);
+    const time = document.createElement('span');
+    time.textContent = x.lastSpokeAt ? fmtRelativeTs(x.lastSpokeAt) : '暂无发言';
+    const state = document.createElement('span');
+    state.textContent = x.session?.running ? '处理中' : x.whitelisted ? '已接入' : '未启用';
+    btn.append(name, state, time);
+    btn.onclick = () => {
+      sessUiKind = x.kind === 'private' ? 'private' : 'group';
+      sessUiFilter = 'enabled';
+      sessSearchQuery = document.getElementById('sessSearchInput').value = '';
+      setConsolePage('sessions', { focus: true });
+      renderUnifiedSessionsTable();
+      selectLiveSession(x.key);
+    };
+    recent.appendChild(btn);
+  }
+  const bindings = document.getElementById('roleBindings');
+  const allowed = known.filter(x => !x.isBili);
+  const signature = JSON.stringify([globalRoleNameCache, allRoleNamesCache, allowed.map(x => [x.key, sessionLabel(x), sessionRoleOverridesCache[x.key]])]);
+  if (bindings.dataset.signature === signature || bindings.contains(document.activeElement) || bindings.querySelector('select:disabled')) return;
+  bindings.dataset.signature = signature;
+  bindings.replaceChildren();
+  if (!allowed.length) bindings.textContent = '添加白名单会话后，可在这里单独指定角色。';
+  for (const x of allowed) {
+    const line = document.createElement('div');
+    line.className = 'session-binding';
+    const label = document.createElement('label');
+    label.textContent = sessionLabel(x);
+    const sel = document.createElement('select');
+    sel.dataset.aqSkip = '1';
+    sel.id = 'binding-' + bindings.childElementCount;
+    label.htmlFor = sel.id;
+    const chosen = sessionRoleOverridesCache[x.key] || '';
+    sel.add(new Option('跟随全局 · ' + (globalRoleNameCache || '无角色'), ''));
+    const names = new Set(allRoleNamesCache);
+    if (chosen) names.add(chosen);
+    for (const name of names) sel.add(new Option(name, name));
+    sel.value = chosen;
+    sel.addEventListener('change', async () => {
+      sel.disabled = true;
+      try {
+        await setSessionRole(x.key, sel.value);
+        renderUnifiedSessionsTable();
+      } catch (e) {
+        sel.value = sessionRoleOverridesCache[x.key] || '';
+        showConsoleToast(e.message);
+      } finally { sel.disabled = false; }
+    });
+    line.append(label, sel);
+    bindings.appendChild(line);
+  }
+}
+
+async function setSessionRole(key, role) {
+  const result = await api('/api/roles/session', 'POST', { key, role });
+  if (!result?.ok) throw new Error(result?.error || '角色设置失败');
+  if (result.overrides) sessionRoleOverridesCache = result.overrides;
+  else if (role) sessionRoleOverridesCache[key] = role;
+  else delete sessionRoleOverridesCache[key];
+  const tip = role ? '已指定「' + role + '」，下轮生效' : '已恢复跟随全局默认角色';
+  showConsoleToast(tip);
+  return tip;
+}
+
 function buildUnifiedTargetRows() {
   const draftGroups = readDraftIdSetSafe('obAllowGroups');
   const draftPrivate = readDraftIdSetSafe('obAllowPrivate');
@@ -521,6 +616,8 @@ function renderUnifiedSessionsTableCore() {
   const cg = lastContextGuardCache || { maxContextTokens: 80000, maxTurnsPerConv: 25 };
   renderOwnerPicker();
   const everyRow = buildUnifiedTargetRows();
+  renderSessionSummary(everyRow);
+  syncLiveSelection();
   const kindCounts = {
     group: everyRow.filter((r) => rowMatchesKind(r, 'group')).length,
     private: everyRow.filter((r) => rowMatchesKind(r, 'private')).length,
@@ -540,12 +637,12 @@ function renderUnifiedSessionsTableCore() {
     if (sessUiFilter === 'enabled' && !r.inEnabledBucket) return false;
     if (sessUiFilter === 'disabled' && r.inEnabledBucket) return false;
     if (!q) return true;
-    const hay = `${r.displayName} ${r.nickname} ${r.remark} ${r.rawId} ${r.key}`.toLowerCase();
+    const hay = `${sessionLabel(r)} ${r.displayName} ${r.nickname} ${r.remark} ${r.rawId} ${r.key}`.toLowerCase();
     return hay.includes(q);
   });
 
   if (!allRows.length) {
-    box.innerHTML = `<div class="empty-state"><strong>暂无${kindName}数据</strong><p>点击上方「🔄 从机器人拉取群与好友」一键加载，或展开「手动输入群号 / 私聊 QQ 号」填入。</p></div>`;
+    box.innerHTML = `<div class="empty-state"><strong>暂无${kindName}数据</strong><p>在下方「白名单与管理员」中拉取联系人或手动添加。</p></div>`;
     return;
   }
   if (!filtered.length) {
@@ -578,13 +675,13 @@ function renderUnifiedSessionsTableCore() {
     const nickNote = (x.kind === 'private' && x.remark && x.nickname && x.remark !== x.nickname)
       ? ` <span class="meta" style="font-size:12px">(${esc(x.nickname)})</span>`
       : '';
-    const mainTitle = x.displayName
+    const mainTitle = privacyEnabled() ? `<strong>${esc(sessionLabel(x))}</strong> ${roleTag}` : x.displayName
       ? `<strong>${esc(x.displayName)}</strong>${countNote}${nickNote} ${typeTag}${ownerTag}${roleTag}`
       : `<strong>${esc(x.rawId)}</strong>${countNote} ${typeTag}${ownerTag}${roleTag}`;
     const subParts = [esc(x.key)];
     if (s?.sessionId) subParts.push(`<code>${esc(s.sessionId)}</code>`);
-    const subHtml = subParts.join(' · ');
-    const compactLabel = x.displayName ? `${x.displayName} (${x.key})` : x.key;
+    const subHtml = privacyEnabled() ? '' : subParts.join(' · ');
+    const compactLabel = privacyEnabled() ? sessionLabel(x) : x.displayName ? `${x.displayName} (${x.key})` : x.key;
 
     const wlCell = x.isBili
       ? '<span class="pill b" title="B 站通道独立管理">B站</span>'
@@ -626,19 +723,20 @@ function renderUnifiedSessionsTableCore() {
       actionBtns.push(`<button type="button" class="small" data-set-owner="${esc(x.rawId)}" title="设为管理员 QQ 并加入私聊白名单">设为管理员</button>`);
     }
     if (s) {
-      actionBtns.push(`<button type="button" class="small primary" data-compact-key="${esc(x.key)}" data-compact-label="${esc(compactLabel)}" title="归档旧长上下文，保留猫猫记忆、角色卡与近期前情">🧹 瘦身</button>`);
+      actionBtns.push(`<button type="button" class="small primary" data-compact-key="${esc(x.key)}" data-compact-label="${esc(compactLabel)}" title="归档旧长上下文，保留机器人记忆、角色卡与近期前情">🧹 瘦身</button>`);
     }
     actionBtns.push(`<button type="button" class="small" data-detail-key="${esc(x.key)}">详情 →</button>`);
 
     const rowCls = [
       'sess-row',
       activeSessionDrawerKey === x.key ? 'is-active' : '',
+      liveFilterKey === x.key ? 'selected-session' : '',
       !x.whitelisted && !s ? 'is-disabled' : '',
     ].filter(Boolean).join(' ');
 
     html += `<tr class="${rowCls}" data-session-key="${esc(x.key)}">`
       + `<td>${wlCell}</td>`
-      + `<td>${mainTitle}<div class="meta" style="font-size:11px">${subHtml}</div></td>`
+      + `<td><button type="button" class="pick-session">${mainTitle}</button><div class="meta" style="font-size:11px">${subHtml}</div></td>`
       + `<td>${ctxCell}</td>`
       + `<td>${wakeCell}</td>`
       + `<td><span class="meta">${esc(fmtRelativeTs(x.lastSpokeAt))}</span></td>`
@@ -672,9 +770,8 @@ function renderUnifiedSessionsTableCore() {
 
   box.querySelectorAll('tr.sess-row').forEach((tr) => {
     tr.addEventListener('click', (ev) => {
-      if (ev.target.closest('button, label.v2-switch, input')) return;
-      const k = tr.dataset.sessionKey;
-      if (k) void openSessionDetailDrawer(k);
+      if (ev.target.closest('button:not(.pick-session), label.v2-switch, input')) return;
+      selectLiveSession(tr.dataset.sessionKey);
     });
   });
 
@@ -998,7 +1095,7 @@ async function openSessionDetailDrawer(key) {
   const titleEl = document.getElementById('sdTitle');
   const subEl = document.getElementById('sdSub');
   const msgEl = document.getElementById('sdActionMsg');
-  if (titleEl) titleEl.textContent = row?.displayName ? row.displayName : key;
+  if (titleEl) titleEl.textContent = sessionLabel(row || { key });
   if (subEl) subEl.textContent = item?.sessionId ? `${key} · ${item.sessionId}` : key;
   if (msgEl) { msgEl.textContent = ''; msgEl.className = 'meta'; }
   syncDrawerWhitelistButton();
@@ -1120,21 +1217,14 @@ document.getElementById('sdRoleSelect')?.addEventListener('change', async functi
   const chosen = String(this.value || '').trim();
   this.disabled = true;
   try {
-    const r = await api('/api/roles/session', 'POST', { key, role: chosen });
-    if (r?.ok) {
-      if (r.overrides && typeof r.overrides === 'object') sessionRoleOverridesCache = r.overrides;
-      const tip = r.role ? `✅ 本会话已专属绑定「${r.role}」（下轮生效）` : '✅ 已恢复跟随全局默认角色';
-      if (activeSessionDrawerKey === key && msgEl) { msgEl.textContent = tip; msgEl.className = 'meta ok'; }
-      showConsoleToast(tip);
-      renderUnifiedSessionsTable();
-    } else if (activeSessionDrawerKey === key && msgEl) {
-      msgEl.textContent = '❌ ' + (r?.error || '设置失败');
-      msgEl.className = 'meta err';
-    }
+    const tip = await setSessionRole(key, chosen);
+    if (activeSessionDrawerKey === key && msgEl) { msgEl.textContent = tip; msgEl.className = 'meta ok'; }
+    renderUnifiedSessionsTable();
   } catch (err) {
     if (activeSessionDrawerKey === key && msgEl) {
-      msgEl.textContent = '❌ ' + (err?.message ?? err);
+      msgEl.textContent = '设置失败：' + err.message;
       msgEl.className = 'meta err';
+      this.value = sessionRoleOverridesCache[key] || '';
     }
   } finally {
     this.disabled = false;
@@ -1349,7 +1439,7 @@ document.getElementById('simPromptPreset').addEventListener('change', async () =
 });
 document.getElementById('simPromptSave').addEventListener('click', async () => {
   const content = document.getElementById('simPromptText').value;
-  if (!(await uiConfirm('确定保存猫猫沙箱提示词（cat-workspace/AGENTS.md）？保存前会自动备份原文件，下一轮对话即生效。'))) return;
+  if (!(await uiConfirm('确定保存机器人沙箱提示词（cat-workspace/AGENTS.md）？保存前会自动备份原文件，下一轮对话即生效。'))) return;
   setSimMsg('保存中…');
   const r = await api('/api/preset/sim-prompt', 'POST', { preset: simPromptPreset, content });
   if (!r.ok) { setSimMsg('❌ ' + (r.error || '保存失败'), false); return; }
@@ -1361,7 +1451,7 @@ document.getElementById('simPromptSave').addEventListener('click', async () => {
   }
   simPromptOriginal = content;
   setSimEditing(false);
-  setSimMsg('✅ 已保存猫猫沙箱提示词（下一轮生效）', true);
+  setSimMsg('✅ 已保存机器人沙箱提示词（下一轮生效）', true);
   showConsoleToast('✅ 沙箱提示词已保存');
   document.getElementById('simPromptWarnings').textContent = (r.warnings || []).length ? '⚠️ ' + r.warnings.join('；') : '';
   document.getElementById('simPromptStatus').textContent = `${r.status?.label || simPromptPreset} · ${content.length} 字符 · 已保存`;
@@ -1570,7 +1660,7 @@ function renderRemindersList() {
   const box = document.getElementById('remListBody');
   if (!box) return;
   if (!remindersCache.length) {
-    box.innerHTML = '<div class="meta">当前尚未设置任何持久化闹钟；在 QQ 聊天中直接告诉哈基米“每天 07:30 叫我起床”即可自动写入，也可在下方展开手动补录。</div>';
+    box.innerHTML = '<div class="meta">当前尚未设置任何持久化闹钟；在 QQ 聊天中直接告诉机器人“每天 07:30 叫我起床”即可自动写入，也可在下方展开手动补录。</div>';
     return;
   }
   const typeLabels = { daily: '每天', weekdays: '工作日', once: '单次' };
@@ -1626,7 +1716,7 @@ function renderRemindersList() {
       testBtn.disabled = true;
       try {
         const r = await api('/api/reminders/trigger', 'POST', { id: rem.id });
-        showConsoleToast(r?.ok ? '✅ 已立即唤醒哈基米测试触发闹钟' : ('❌ ' + (r?.error || r?.reason || '触发失败')));
+        showConsoleToast(r?.ok ? '✅ 已立即唤醒机器人测试触发闹钟' : ('❌ ' + (r?.error || r?.reason || '触发失败')));
       } finally {
         testBtn.disabled = false;
       }

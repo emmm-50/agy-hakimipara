@@ -37,7 +37,7 @@ function applyBackendBranding(status) {
   const bottomSub = document.getElementById('sidebarBottomSub');
   const metricLabel = document.getElementById('metricDshLabel');
   const dshTitle = document.getElementById('engineSectionTitle');
-  if (brandSub) brandSub.textContent = useClientLs ? 'By Bilibili 陆嘉静 · 内置引擎' : 'By Bilibili 陆嘉静 · AGY 引擎';
+  if (brandSub) brandSub.textContent = useClientLs ? '内置引擎' : 'AGY 引擎';
   if (bottomSub) bottomSub.innerHTML = '<span class="local-dot"></span>' + (useClientLs ? 'QQ ↔ 客户端内置引擎' : 'QQ ↔ AGY 独立引擎');
   if (metricLabel) metricLabel.textContent = useClientLs ? 'Antigravity 内置引擎' : 'AGY 推理引擎';
   if (dshTitle) dshTitle.textContent = '模型与思考强度';
@@ -689,7 +689,7 @@ function populateDshModelSelect(models, currentModel, { stagger = false } = {}) 
     msSelectedEffort = sp.suffixEffort;
   }
   renderModelStudioUI();
-  if ((stagger || !window.__msInitialStaggered) && currentConsolePage === 'overview' && typeof window.staggerRevealCards === 'function') {
+  if ((stagger || !window.__msInitialStaggered) && currentConsolePage === 'models' && typeof window.staggerRevealCards === 'function') {
     window.__msInitialStaggered = true;
     window.staggerRevealCards(
       document.querySelectorAll('#msModelGrid .ms-model-card, #msEffortTrack'),
@@ -740,7 +740,7 @@ async function refreshDshModel(force = false, opts = {}) {
       msgEl.textContent = force ? `✅ 已刷新模型库（${msFamilies.length} 款基座模型）` : '';
       msgEl.className = force ? 'meta ok' : 'meta';
     }
-    if (isAgy && currentConsolePage === 'live' && !document.hidden && typeof ensureLiveStream === 'function') ensureLiveStream();
+    if (isAgy && currentConsoleGroup === 'sessions' && !document.hidden && typeof ensureLiveStream === 'function') ensureLiveStream();
     return r;
   } catch (error) {
     if (msgEl) {

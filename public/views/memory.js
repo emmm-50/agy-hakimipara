@@ -702,7 +702,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true) {
         </div>
         <div class="mem-behavior-card">
           <span class="mem-behavior-label">🤝 社交与提及热度</span>
-          <span class="mem-behavior-val">群友提及 ${bs.mentionedByOthersCount || 0} 次 · 呼唤猫猫 ${bs.atBotCount || 0} 次</span>
+          <span class="mem-behavior-val">群友提及 ${bs.mentionedByOthersCount || 0} 次 · 呼唤机器人 ${bs.atBotCount || 0} 次</span>
           <span class="meta">近 ${bs.sampleCount} 条样本统计 · 关系边 ${relations.length} 条</span>
         </div>
       </div>` : '';
@@ -775,7 +775,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true) {
             <input type="text" id="memEditNickname" value="${esc(cleanRealNick(prof.nickname) || cleanRealNick(prof.qqNickname))}" placeholder="输入公开昵称">
           </div>
           <div class="mem-field">
-            <label for="memEditRelation">与哈基米的关系</label>
+            <label for="memEditRelation">与机器人的关系</label>
             <input type="text" id="memEditRelation" value="${esc(prof.relation || '')}" placeholder="如：熟识群友 / 经常斗嘴损友">
           </div>
         </div>

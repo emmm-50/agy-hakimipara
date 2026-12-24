@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 
 $openScript = Join-Path $PSScriptRoot 'open-console.mjs'
 
-Write-Host '=== AGY哈基米控制台 · HAKIMI☆PARA 一键启动 ===' -ForegroundColor Cyan
+Write-Host '=== QQ 控制台 一键启动 ===' -ForegroundColor Cyan
 
 if (-not (Test-Path -LiteralPath $openScript)) {
     Write-Host "[错误] 未找到启动脚本: $openScript" -ForegroundColor Red

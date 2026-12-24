@@ -200,18 +200,6 @@ export function createSidecarRequestHandler({
       return;
     }
 
-    if (req.method === 'GET' && pathname === '/author-avatar.jpg') {
-      try {
-        const buf = fs.readFileSync(path.join(codeRoot, 'assets', 'author-avatar.jpg'));
-        res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff' });
-        res.end(buf);
-      } catch {
-        res.writeHead(404, BASE_SECURITY_HEADERS);
-        res.end();
-      }
-      return;
-    }
-
     if (req.method === 'GET' && pathname.startsWith('/views/')) {
       const fileName = pathname.slice(7);
       if (!/^[a-z0-9-]+\.js$/i.test(fileName)) {

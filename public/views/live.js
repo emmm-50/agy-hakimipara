@@ -92,11 +92,13 @@ function getLiveSessionDisplayName(key) {
 }
 
 function formatLiveSessionOption(key) {
+  if (privacyEnabled()) return anonymousSession(key);
   const dn = getLiveSessionDisplayName(key);
   return dn ? `${dn} (${key})` : key;
 }
 
 function formatLiveTurnKeyPillText(key) {
+  if (privacyEnabled()) return anonymousSession(key);
   const dn = getLiveSessionDisplayName(key);
   return dn ? `${dn} · ${key}` : key;
 }
@@ -120,7 +122,7 @@ function applyLiveSessionNames(mapObj) {
     const sk = String(view?.el?.dataset?.sessionKey || '').trim();
     if (sk && view?.keyPill) {
       view.keyPill.textContent = formatLiveTurnKeyPillText(sk);
-      view.keyPill.title = sk;
+      view.keyPill.title = privacyEnabled() ? '' : sk;
     }
   }
   syncLiveSessionSelects();
@@ -181,7 +183,64 @@ function updateLiveEmptyVisibility() {
   empty.hidden = visibleCount > 0;
 }
 
+function syncLiveSelection() {
+  const row = sessionListCache.find(s => s.key === liveFilterKey);
+  const title = document.getElementById('currentSessionLabel');
+  title.textContent = liveFilterKey ? sessionLabel(row || { key: liveFilterKey }) : '实时围观';
+  const assigned = sessionRoleOverridesCache[liveFilterKey];
+  document.getElementById('sessionRoleLabel').textContent = liveFilterKey
+    ? (assigned ? '指定角色 · ' + assigned : '跟随全局 · ' + (globalRoleNameCache || '无角色')) : '';
+  document.getElementById('currentSessionDetails').hidden = !liveFilterKey;
+  document.querySelectorAll('tr[data-session-key]').forEach(tr => {
+    tr.classList.toggle('selected-session', tr.dataset.sessionKey === liveFilterKey);
+  });
+}
+
+function selectLiveSession(key) {
+  liveFilterKey = key;
+  const target = document.getElementById('liveInjectKey');
+  const hasDraft = Boolean(document.getElementById('liveInjectText').value.trim());
+  if (key && !hasDraft) target.value = key;
+  syncLiveSessionSelects();
+  document.getElementById('liveSessionFilter').value = key;
+  if (key && hasDraft && key !== target.value.trim()) {
+    showConsoleToast(target.value.trim() ? '已切换围观，插话草稿仍保留原目标。' : '草稿尚未选择插话目标。');
+  }
+  applyLiveFilter();
+}
+document.getElementById('currentSessionDetails').onclick = () => {
+  if (liveFilterKey) void openSessionDetailDrawer(liveFilterKey);
+};
+document.querySelectorAll('[data-reveal]').forEach(button => {
+  button.onclick = () => { if (privacyEnabled()) document.getElementById('privacyToggle').click(); };
+});
+document.getElementById('privacyToggle').onclick = function () {
+  const masked = document.body.classList.toggle('privacy-on');
+  this.setAttribute('aria-pressed', String(masked));
+  this.textContent = masked ? '显示身份与消息' : '隐藏身份与消息';
+  if (masked) {
+    closeSessionDetailDrawer();
+    document.getElementById('liveInjectMsg').textContent = '';
+    document.getElementById('consoleToast').hidden = true;
+  }
+  if (lastKnownStatus) updateOverview(lastKnownStatus);
+  renderUnifiedSessionsTable();
+  syncLiveSessionSelects();
+  applyLiveFilter();
+  rerenderUsageSessionNames();
+  for (const view of liveTurnViews.values()) {
+    const key = view.el.dataset.sessionKey;
+    view.keyPill.textContent = formatLiveTurnKeyPillText(key);
+    view.keyPill.title = masked ? '' : key;
+  }
+  document.getElementById('usageTurnScope').textContent = '';
+  document.getElementById('usageRecent').replaceChildren();
+  void refreshUsageRecent();
+  void refreshUsageTurns();
+};
+
 function applyLiveFilter() {
+  syncLiveSelection();
   const box = document.getElementById('liveTimeline');
   if (box) {
     for (const child of box.children) {
@@ -222,7 +281,7 @@ function syncLiveSessionSelects() {
     .map(([k]) => k)
     .sort();
   if (filterSel) {
-    const sig = sessionKeys.map((k) => `${k}=${getLiveSessionDisplayName(k)}`).join('\u0000');
+    const sig = JSON.stringify([privacyEnabled(), liveFilterKey]) + sessionKeys.map((k) => `${k}=${getLiveSessionDisplayName(k)}`).join('\u0000');
     if (filterSel.dataset.sig !== sig) {
       filterSel.dataset.sig = sig;
       const prev = liveFilterKey;
@@ -247,11 +306,18 @@ function syncLiveSessionSelects() {
     }
   }
   if (injectSel) {
+    const keyInput = document.getElementById('liveInjectKey');
+    const draft = document.getElementById('liveInjectText').value.trim();
     const combined = [...new Set([...sessionKeys, ...liveWhitelistKeys])];
-    const sig2 = combined.map((k) => `${k}=${getLiveSessionDisplayName(k)}:${liveSessionsMap.has(k) ? 1 : 0}`).join('\u0000');
+    // 已输入的插话目标优先，空草稿才可采用默认目标。
+    if (!draft && !keyInput.value.trim() && document.activeElement !== keyInput) {
+      keyInput.value = liveFilterKey || combined[0] || '';
+    }
+    const target = keyInput.value.trim();
+    if (target && !combined.includes(target)) combined.push(target);
+    const sig2 = String(privacyEnabled()) + combined.map((k) => `${k}=${getLiveSessionDisplayName(k)}:${liveSessionsMap.has(k) ? 1 : 0}`).join('\u0000');
     if (injectSel.dataset.sig !== sig2) {
       injectSel.dataset.sig = sig2;
-      const prev = injectSel.value;
       injectSel.replaceChildren();
       const ph = document.createElement('option');
       ph.value = '';
@@ -265,12 +331,8 @@ function syncLiveSessionSelects() {
         opt.textContent = active ? `${label}（活跃）` : label;
         injectSel.appendChild(opt);
       }
-      if (prev && combined.includes(prev) && document.activeElement !== injectSel) injectSel.value = prev;
     }
-    const keyInput = document.getElementById('liveInjectKey');
-    if (keyInput && !keyInput.value.trim() && document.activeElement !== keyInput && combined.length) {
-      keyInput.value = liveFilterKey || combined[0];
-    }
+    if (injectSel.value !== target) injectSel.value = target;
   }
 }
 
@@ -293,10 +355,7 @@ function renderLiveSessionChips() {
   allBtn.className = 'live-session-chip' + (liveFilterKey === '' ? ' active' : '');
   allBtn.textContent = `全部 (${sessions.length})`;
   allBtn.addEventListener('click', () => {
-    liveFilterKey = '';
-    const sel = document.getElementById('liveSessionFilter');
-    if (sel) sel.value = '';
-    applyLiveFilter();
+    selectLiveSession('');
     if (typeof window.staggerRevealCards === 'function') {
       window.staggerRevealCards(
         Array.from(document.querySelectorAll('#liveTimeline .live-turn:not([hidden])')).slice(-10),
@@ -315,7 +374,7 @@ function renderLiveSessionChips() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'live-session-chip' + (s.running ? ' running' : '') + (liveFilterKey === key ? ' active' : '');
-    const displayName = getLiveSessionDisplayName(key);
+    const displayName = privacyEnabled() ? anonymousSession(key) : getLiveSessionDisplayName(key);
     const statusText = (s.running && s.currentTool)
       ? `工具: ${s.currentTool}`
       : (s.running ? '思考中' : (Number(s.queued) > 0 ? `排队 ${s.queued}` : '空闲'));
@@ -324,7 +383,7 @@ function renderLiveSessionChips() {
     if (displayName) titleParts.push(key);
     titleParts.push(statusText);
     if (modelText) titleParts.push(modelText);
-    btn.title = titleParts.join(' · ');
+    btn.title = privacyEnabled() ? statusText : titleParts.join(' · ');
 
     const dot = document.createElement('span');
     dot.className = 'live-chip-dot';
@@ -338,14 +397,7 @@ function renderLiveSessionChips() {
       btn.appendChild(stateEl);
     }
     btn.addEventListener('click', () => {
-      liveFilterKey = liveFilterKey === key ? '' : key;
-      const sel = document.getElementById('liveSessionFilter');
-      if (sel) sel.value = liveFilterKey;
-      if (liveFilterKey) {
-        const injectKey = document.getElementById('liveInjectKey');
-        if (injectKey) injectKey.value = liveFilterKey;
-      }
-      applyLiveFilter();
+      selectLiveSession(liveFilterKey === key ? '' : key);
       if (typeof window.staggerRevealCards === 'function') {
         window.staggerRevealCards(
           Array.from(document.querySelectorAll('#liveTimeline .live-turn:not([hidden])')).slice(-10),
@@ -419,7 +471,7 @@ function getOrCreateLiveTurn(ev) {
   const keyPill = document.createElement('span');
   keyPill.className = 'pill ' + ((sessionKey.startsWith('private:') || sessionKey.startsWith('bili-')) ? 'b' : 'g');
   keyPill.textContent = formatLiveTurnKeyPillText(sessionKey);
-  keyPill.title = sessionKey;
+  keyPill.title = privacyEnabled() ? '' : sessionKey;
 
   const statusPill = document.createElement('span');
   statusPill.className = 'pill b';
@@ -873,10 +925,11 @@ async function connectLiveStream() {
   if (window.__CAT_MCP_APP__ || (window.__CAT_SIDECAR__ && window.__CAT_SIDECAR__.embedded)) {
     setLiveConnState('online', window.__CAT_MCP_APP__ ? '已连接 · MCP 实时流' : '已连接 · 内嵌实时流');
     await refreshLiveStatus();
+    if (!liveStreamStarted || document.hidden || currentConsoleGroup !== 'sessions') return;
     if (!mcpLivePollTimer) {
       mcpLivePollTimer = setInterval(() => {
         if (document.hidden) return;
-        if (currentConsolePage === 'live' || currentActiveTurns > 0) {
+        if (currentConsoleGroup === 'sessions' || currentActiveTurns > 0) {
           void refreshLiveStatus();
         }
       }, 1500);
@@ -944,7 +997,7 @@ async function connectLiveStream() {
 }
 
 function ensureLiveStream() {
-  if (document.hidden || currentConsolePage !== 'live') return;
+  if (document.hidden || currentConsoleGroup !== 'sessions') return;
   if (liveStreamStarted) return;
   liveStreamStarted = true;
   connectLiveStream();
@@ -964,18 +1017,13 @@ function teardownLiveStream() {
 }
 
 function reconnectLiveStreamNow() {
-  if (!liveStreamStarted || document.hidden || currentConsolePage !== 'live') return;
+  if (!liveStreamStarted || document.hidden || currentConsoleGroup !== 'sessions') return;
   liveReconnectDelay = 1500;
   connectLiveStream();
 }
 
 document.getElementById('liveSessionFilter').addEventListener('change', (ev) => {
-  liveFilterKey = ev.target.value;
-  if (liveFilterKey) {
-    const injectKey = document.getElementById('liveInjectKey');
-    if (injectKey) injectKey.value = liveFilterKey;
-  }
-  applyLiveFilter();
+  selectLiveSession(ev.target.value);
 });
 
 document.getElementById('liveAutoScroll').addEventListener('change', () => {
@@ -1023,7 +1071,7 @@ document.getElementById('liveAbortBtn').addEventListener('click', async function
   try {
     const r = await api('/api/live/abort', 'POST', { key: targetKey });
     if (r.ok) {
-      const tip = r.stopped ? `✅ 已中止 ${targetKey} 当前回合` : `${targetKey} 当前没有正在运行的回合`;
+      const tip = r.stopped ? `✅ 已中止 ${privacyEnabled() ? anonymousSession(targetKey) : targetKey} 当前回合` : `${privacyEnabled() ? anonymousSession(targetKey) : targetKey} 当前没有正在运行的回合`;
       msg.textContent = tip;
       msg.className = 'meta ok';
       showConsoleToast(tip);
@@ -1041,10 +1089,14 @@ document.getElementById('liveAbortBtn').addEventListener('click', async function
 
 document.getElementById('liveInjectSelect').addEventListener('change', (ev) => {
   const key = ev.target.value;
-  if (key) document.getElementById('liveInjectKey').value = key;
+  document.getElementById('liveInjectKey').value = key;
+});
+document.getElementById('liveInjectKey').addEventListener('input', event => {
+  document.getElementById('liveInjectSelect').value = event.target.value.trim();
 });
 
 async function sendLiveInject() {
+  if (privacyEnabled() || document.getElementById('liveInjectSend').disabled) return;
   const key = document.getElementById('liveInjectKey').value.trim();
   const textEl = document.getElementById('liveInjectText');
   const text = textEl.value.trim();
@@ -1066,10 +1118,10 @@ async function sendLiveInject() {
   try {
     const r = await api('/api/live/inject', 'POST', { key, text });
     if (r.ok) {
-      textEl.value = '';
-      msg.textContent = `✅ 已向 ${r.key || key} 投递管理员插话`;
+      if (textEl.value.trim() === text) textEl.value = '';
+      msg.textContent = privacyEnabled() ? '已投递管理员插话' : `✅ 已向 ${r.key || key} 投递管理员插话`;
       msg.className = 'meta ok';
-      showConsoleToast(`已插话到 ${r.key || key}`);
+      showConsoleToast(msg.textContent);
     } else {
       msg.textContent = '❌ ' + (r.error || '发送失败');
       msg.className = 'meta err';

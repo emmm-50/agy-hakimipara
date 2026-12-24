@@ -156,28 +156,29 @@ export function buildMcpConsoleHtml() {
   var applyHostStyleVariables = ext.applyHostStyleVariables;
   if (!AppClass) return;
 
-  var app = new AppClass({ name: 'AGY哈基米控制台', version: '2.7.4' }, {}, { autoResize: false });
+  var app = new AppClass({ name: 'QQ 控制台', version: '2.8.0' }, {}, { autoResize: false });
   window.__catMcpAppInstance = app;
 
   function syncTheme(_ctx) {
-    // 默认保持控制台深色模式，不被浅色宿主自动覆盖；用户可通过顶栏按钮随时手动切换深浅色
+    // 保留控制台主题设置；新用户默认浅色。
     if (!window.__catUserPickedTheme && !document.documentElement.dataset.theme) {
-      document.documentElement.dataset.theme = 'dark';
-      document.documentElement.style.colorScheme = 'dark';
+      document.documentElement.dataset.theme = 'light';
+      document.documentElement.style.colorScheme = 'light';
     }
   }
 
+  function openPage(page) {
+    if (!page) return;
+    if (document.readyState === 'loading') window.__consoleInitialPage = page;
+    else window.setConsolePage(page, { updateHash: false });
+  }
   app.ontoolinput = function (params) {
     var page = params && params.arguments && params.arguments.page;
-    if (page && typeof window.setConsolePage === 'function') {
-      window.setConsolePage(page, { updateHash: false });
-    }
+    openPage(page);
   };
   app.ontoolresult = function (res) {
     var sc = res && res.structuredContent;
-    if (sc && sc.page && typeof window.setConsolePage === 'function') {
-      window.setConsolePage(sc.page, { updateHash: false });
-    }
+    openPage(sc && sc.page);
   };
   app.onhostcontextchanged = function (ctx) { syncTheme(ctx); };
 
@@ -276,16 +277,6 @@ export function buildMcpConsoleHtml() {
       return '';
     }
   });
-  try {
-    const avatarBuf = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'author-avatar.jpg'));
-    const dataUri = `data:image/jpeg;base64,${avatarBuf.toString('base64')}`;
-    outHtml = outHtml.replace(/\/author-avatar\.jpg(?:\?[^"'\s)]*)?/g, dataUri);
-  } catch {}
-  try {
-    const qrBuf = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'feedback-qq-group-qr.jpg'));
-    const qrUri = `data:image/jpeg;base64,${qrBuf.toString('base64')}`;
-    outHtml = outHtml.replace(/\/feedback-qq-qr\.jpg(?:\?[^"'\s)]*)?/g, qrUri);
-  } catch {}
   return outHtml;
 }
 
@@ -397,11 +388,11 @@ export function getConsoleUiHash() {
 }
 
 export function createConsoleMcpServer() {
-  let avatarIcons = undefined;
+  let consoleIcons = undefined;
   try {
-    const jpgBuf = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'author-avatar.jpg'));
-    avatarIcons = [
-      { src: `data:image/jpeg;base64,${jpgBuf.toString('base64')}`, mimeType: 'image/jpeg', sizes: ['128x128'] },
+    const icon = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'console.svg'));
+    consoleIcons = [
+      { src: `data:image/svg+xml;base64,${icon.toString('base64')}`, mimeType: 'image/svg+xml', sizes: ['128x128'] },
     ];
   } catch {}
 
@@ -418,8 +409,8 @@ export function createConsoleMcpServer() {
 
   const server = new McpServer({
     name: 'agy-hakimipara-console',
-    version: '2.7.4',
-    ...(avatarIcons ? { icons: avatarIcons } : {}),
+    version: '2.8.0',
+    ...(consoleIcons ? { icons: consoleIcons } : {}),
   });
 
   // 1. 注册恒定不变的主入口 URI 与兼容固定 URI（确保热更新 RefreshMcpServers 后客户端缓存的 URI 永远有效）
@@ -432,8 +423,8 @@ export function createConsoleMcpServer() {
       resName,
       resUri,
       {
-        title: 'AGY哈基米控制台',
-        description: 'AGY哈基米控制台（作者：Bilibili 陆嘉静）—— 可视化管理面板，支持 OneBot 机器人接入、B站扫码接入、白名单、角色卡与实时思考围观。',
+        title: 'QQ 控制台',
+        description: 'QQ 控制台—— 可视化管理面板，支持 OneBot 机器人接入、B站扫码接入、白名单、角色卡与实时思考围观。',
         mimeType: 'text/html;profile=mcp-app',
         _meta: uiResourceMeta,
       },
@@ -455,7 +446,7 @@ export function createConsoleMcpServer() {
     'hakimipara-console-ui-wildcard',
     new ResourceTemplate('ui://hakimipara/{entry}', { list: undefined }),
     {
-      title: 'AGY哈基米控制台 (兼容路由)',
+      title: 'QQ 控制台 (兼容路由)',
       description: '兼容热更新前客户端已缓存的历史版本化控制台 URI。',
       mimeType: 'text/html;profile=mcp-app',
       _meta: uiResourceMeta,
@@ -473,6 +464,7 @@ export function createConsoleMcpServer() {
   );
 
   const PAGE_ALIASES = {
+    概览: 'overview', 会话: 'sessions', 接话策略: 'social-v2', 角色与记忆: 'persona', 用量: 'usage', 设置: 'settings',
     roles: 'persona',
     role: 'persona',
     v2: 'social-v2',
@@ -487,8 +479,8 @@ export function createConsoleMcpServer() {
   server.registerTool(
     'open_qq_cat_console',
     {
-      title: 'AGY哈基米控制台',
-      description: '在客户端打开 AGY哈基米控制台（配置 OneBot 机器人、B 站扫码接入、勾选白名单、编辑角色卡与实时围观思考流）。',
+      title: 'QQ 控制台',
+      description: '在客户端打开 QQ 控制台（配置 OneBot 机器人、B 站扫码接入、勾选白名单、编辑角色卡与实时围观思考流）。',
       inputSchema: z.object({
         page: z.string().optional().describe('可选初始页面，如 overview / onboarding / bilibili / douyin / live / persona'),
       }),
@@ -499,8 +491,8 @@ export function createConsoleMcpServer() {
         },
         'com.google.antigravity/ui': {
           entrypoints: [
-            { type: 'global', title: 'AGY哈基米控制台' },
-            { type: 'aux_pane', title: 'AGY哈基米控制台' },
+            { type: 'global', title: 'QQ 控制台' },
+            { type: 'aux_pane', title: 'QQ 控制台' },
           ],
         },
       },
@@ -523,7 +515,7 @@ export function createConsoleMcpServer() {
         content: [
           {
             type: 'text',
-            text: `已打开 AGY哈基米控制台（OneBot: ${summary.onebotConnected ? '已连接' : '待连接'}，B站: ${summary.bilibiliLoggedIn ? '已连接' : '待接入'}，引擎: ${summary.engine}，模式: ${summary.mode}）。你也可以随时从客户端左侧主栏直接点击「AGY哈基米控制台」全屏打开。`,
+            text: `已打开 QQ 控制台（OneBot: ${summary.onebotConnected ? '已连接' : '待连接'}，B站: ${summary.bilibiliLoggedIn ? '已连接' : '待接入'}，引擎: ${summary.engine}，模式: ${summary.mode}）。你也可以随时从客户端左侧主栏直接点击「QQ 控制台」全屏打开。`,
           },
         ],
         structuredContent: summary,
@@ -579,7 +571,7 @@ export function createConsoleMcpServer() {
     },
   );
 
-  if (avatarIcons) {
+  if (consoleIcons) {
     server.setToolRequestHandlers();
     const origListTools = server.server._requestHandlers.get('tools/list');
     if (typeof origListTools === 'function') {
@@ -588,7 +580,7 @@ export function createConsoleMcpServer() {
         if (out && Array.isArray(out.tools)) {
           for (const t of out.tools) {
             if (t && t.name === 'open_qq_cat_console') {
-              t.icons = avatarIcons;
+              t.icons = consoleIcons;
             }
           }
         }

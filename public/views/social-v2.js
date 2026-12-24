@@ -945,32 +945,32 @@ const V2_HUB_CATS = [
   { id: 'trigger', name: '群聊触发与互动', desc: '控制主动冒泡、蹲守、复读与 QQ 动作；关闭后可明显减少群聊调用次数。', icon: '<path d="M21 14.5a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>' },
   { id: 'memory', name: '记忆与黑话', desc: '黑话词库注入、后台自动学习与唤醒推荐值引导。', icon: '<ellipse cx="12" cy="5.5" rx="8" ry="2.8"/><path d="M4 5.5v6c0 1.6 3.6 2.8 8 2.8s8-1.2 8-2.8v-6"/><path d="M4 11.5v6c0 1.6 3.6 2.8 8 2.8s8-1.2 8-2.8v-6"/>' },
   { id: 'media', name: '表情与多媒体', desc: 'QQ 收藏表情体系与表情摘要注入。', icon: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/>' },
-  { id: 'tools', name: 'AI 工具', desc: '猫猫可调用的 QQ MCP 工具；关闭后重启 AGY 即从工具清单移除，省下每轮 Schema Token。', icon: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18v3h3l6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.5-.5-.5-2.5z"/>' },
+  { id: 'tools', name: 'AI 工具', desc: '机器人可调用的 QQ MCP 工具；关闭后重启 AGY 即从工具清单移除，省下每轮 Schema Token。', icon: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18v3h3l6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.5-.5-.5-2.5z"/>' },
 ];
 const V2_HUB_COST_LABEL = { high: '高耗', mid: '中耗', low: '低耗', zero: '0 Token' };
 const V2_HUB_FEATURES = [
   { id: 'proactive', cat: 'trigger', name: '群聊主动冒泡', cost: 'high', desc: '群里安静一段时间后按概率主动开话题，最像活人但最费额度。', el: 'v2ProactiveEnabled', body: (on) => ({ proactive: { enabled: on } }) },
   { id: 'proactiveOwner', cat: 'trigger', name: '管理员私聊主动搭话', cost: 'mid', desc: '仅在你（ownerQQ）的 QQ 私聊冷场一段时间后主动找你聊天或问候近况，不打扰其他好友，可独立于群聊冒泡开启。', el: 'v2ProactiveOwnerPrivate', body: (on) => ({ proactive: { ownerPrivateEnabled: on } }) },
   { id: 'preSleep', cat: 'trigger', name: '结束前蹲守', cost: 'high', desc: '回合结束前多等一会儿看有没有人接话，对话更连贯但会拉长占用。', el: 'v2PreSleepWaitEnabled', body: (on) => ({ wake: { preSleepWaitEnabled: on } }) },
-  { id: 'recQuestion', cat: 'trigger', name: '提问唤醒', cost: 'mid', desc: '群里出现疑似提问时也唤醒猫猫回答。', el: 'v2RecQuestion', body: (on) => ({ wake: { recommendedQuestion: on } }) },
-  { id: 'recPoke', cat: 'trigger', name: '拍一拍唤醒', cost: 'low', desc: '有人拍一拍猫猫时唤醒回应。', el: 'v2RecPoke', body: (on) => ({ wake: { recommendedPoke: on } }) },
+  { id: 'recQuestion', cat: 'trigger', name: '提问唤醒', cost: 'mid', desc: '群里出现疑似提问时也唤醒机器人回答。', el: 'v2RecQuestion', body: (on) => ({ wake: { recommendedQuestion: on } }) },
+  { id: 'recPoke', cat: 'trigger', name: '拍一拍唤醒', cost: 'low', desc: '有人拍一拍机器人时唤醒回应。', el: 'v2RecPoke', body: (on) => ({ wake: { recommendedPoke: on } }) },
   { id: 'burst', cat: 'trigger', name: '多条连发', cost: 'low', desc: '允许一次回复拆成多条，带真人化间隔依次发出。', el: 'v2BurstEnabled', body: (on) => ({ send: { burstEnabled: on } }) },
   { id: 'repeat', cat: 'trigger', name: '跟风复读', cost: 'zero', desc: '3 位以上群友连发相同短句时由网关直接复读一句，单群 3 分钟冷却。', el: 'v2RepeatChainEnabled', body: (on) => ({ repeatChain: { enabled: on } }) },
   { id: 'welcome', cat: 'trigger', name: '新人入群欢迎', cost: 'zero', desc: '自动欢迎新群友，单群 60 秒冷却；可选 0 Token 模板或 AI 人设欢迎。', el: 'v2GroupWelcomeEnabled', body: (on) => ({ groupWelcome: { enabled: on } }), extra: 'welcome' },
   { id: 'longForward', cat: 'trigger', name: '长回复合并转发', cost: 'zero', desc: '回复超过 280 字或 8 行时打包成合并转发卡片，避免刷屏。', el: 'v2LongForwardEnabled', body: (on) => ({ longForward: { enabled: on } }) },
-  { id: 'reminders', cat: 'trigger', name: '持久化每日闹钟与定时提醒', cost: 'zero', desc: '直接对猫猫说「每天 7:30 叫我起床」即可写入本地持久化闹钟，跨会话/重启不掉，平时 0 Token 消耗，到点自动唤醒。', el: 'v2RemindersEnabled', body: (on) => ({ tools: { reminders: on } }) },
-  { id: 'messageMerge', cat: 'trigger', name: '对话合并（防抖等待）', cost: 'zero', desc: '收到消息后先等待几秒，期间连发的多条消息会自动顺延并一并交给猫猫，避免拆开刷屏并节省额度。', el: 'v2MessageMergeEnabled', body: (on) => ({ wake: { messageMergeEnabled: on } }), extra: 'messageMerge' },
-  { id: 'slangInject', cat: 'memory', name: '黑话词库注入', cost: 'mid', desc: '把已确认的群黑话注入聊天上下文，让猫猫听得懂梗。', slang: 'enabled' },
+  { id: 'reminders', cat: 'trigger', name: '持久化每日闹钟与定时提醒', cost: 'zero', desc: '直接对机器人说「每天 7:30 叫我起床」即可写入本地持久化闹钟，跨会话/重启不掉，平时 0 Token 消耗，到点自动唤醒。', el: 'v2RemindersEnabled', body: (on) => ({ tools: { reminders: on } }) },
+  { id: 'messageMerge', cat: 'trigger', name: '对话合并（防抖等待）', cost: 'zero', desc: '收到消息后先等待几秒，期间连发的多条消息会自动顺延并一并交给机器人，避免拆开刷屏并节省额度。', el: 'v2MessageMergeEnabled', body: (on) => ({ wake: { messageMergeEnabled: on } }), extra: 'messageMerge' },
+  { id: 'slangInject', cat: 'memory', name: '黑话词库注入', cost: 'mid', desc: '把已确认的群黑话注入聊天上下文，让机器人听得懂梗。', slang: 'enabled' },
   { id: 'slangExtract', cat: 'memory', name: '后台自动学黑话', cost: 'high', desc: '定时开后台学习会话，从群聊里提取疑似黑话候选。', slang: 'autoExtract' },
   { id: 'slangResearch', cat: 'memory', name: '黑话自动联网研究', cost: 'high', desc: '候选词达到阈值后自动联网查含义，结果回到黑话词库待你确认。', slang: 'autoResearch' },
-  { id: 'recs', cat: 'memory', name: '唤醒推荐值引导', cost: 'mid', desc: '在提示词里附带推荐的潜水/唤醒参数；关闭后猫猫完全自主判断。', el: 'v2ProvideRecommendations', body: (on) => ({ provideRecommendations: on }) },
-  { id: 'sticker', cat: 'media', name: '表情包体系', cost: 'mid', desc: '同步 QQ 收藏表情，让猫猫能看懂并发送表情包。', el: 'v2StickerEnabled', body: (on) => ({ sticker: { enabled: on } }) },
-  { id: 'stickerBuiltin', cat: 'media', name: '启用内置表情包', cost: 'low', desc: '启用插件自带内置表情（哈基米 / Gemini猫娘 / Flash）；关闭后仅用自定义目录与 QQ 收藏。', el: 'v2StickerIncludeBuiltin', body: (on) => ({ sticker: { includeBuiltinStickers: on } }) },
-  { id: 'voiceTts', cat: 'media', name: 'AI 语音条合成 (TTS)', cost: 'low', desc: '默认内置免费 Edge-TTS，让猫猫把口语念成 QQ 语音条发出（支持豆包 / Gemini / GPT-SoVITS）。', el: 'v2TtsEnabled', body: (on) => ({ voice: { tts: { enabled: on } } }) },
+  { id: 'recs', cat: 'memory', name: '唤醒推荐值引导', cost: 'mid', desc: '在提示词里附带推荐的潜水/唤醒参数；关闭后机器人完全自主判断。', el: 'v2ProvideRecommendations', body: (on) => ({ provideRecommendations: on }) },
+  { id: 'sticker', cat: 'media', name: '表情包体系', cost: 'mid', desc: '同步 QQ 收藏表情，让机器人能看懂并发送表情包。', el: 'v2StickerEnabled', body: (on) => ({ sticker: { enabled: on } }) },
+  { id: 'stickerBuiltin', cat: 'media', name: '启用内置表情包', cost: 'low', desc: '启用插件自带内置表情（机器人 / Gemini猫娘 / Flash）；关闭后仅用自定义目录与 QQ 收藏。', el: 'v2StickerIncludeBuiltin', body: (on) => ({ sticker: { includeBuiltinStickers: on } }) },
+  { id: 'voiceTts', cat: 'media', name: 'AI 语音条合成 (TTS)', cost: 'low', desc: '默认内置免费 Edge-TTS，让机器人把口语念成 QQ 语音条发出（支持豆包 / Gemini / GPT-SoVITS）。', el: 'v2TtsEnabled', body: (on) => ({ voice: { tts: { enabled: on } } }) },
   { id: 'factCheck', cat: 'media', name: '基米求真（辟谣检测）', cost: 'low', desc: '引用消息/图片/合并转发说「基米求真」自动联网核验辟谣，支持可选自动嗅探与 24h 零 Token 缓存。', el: 'v2FcEnabled', body: (on) => ({ factCheck: { enabled: on } }) },
   { id: 'trpgDice', cat: 'media', name: 'TRPG 跑团骰娘 & AI KP', cost: 'low', desc: '零 Token 真随机指令（.r/.ra/.sc/.st/.coc/.dnd/.jrrp）+ 大成功/大失败人设吐槽 + AI 带团工具。', el: 'v2TrpgEnabled', body: (on) => ({ trpg: { enabled: on } }) },
   { id: 'stickerPrompt', cat: 'media', name: '表情摘要注入提示词', cost: 'mid', desc: '每次唤醒附带常用表情摘要，发表情更准但会增加提示词体积。', el: 'v2StickerIncludePrompt', body: (on) => ({ sticker: { includeInPrompt: on } }) },
-  { id: 'stickerCollect', cat: 'media', name: 'AI 收藏表情', cost: 'low', desc: '猫猫偶尔收藏群友发的表情并写简短备注。', el: 'v2StickerCollectEnabled', body: (on) => ({ sticker: { collect: { enabled: on } } }) },
+  { id: 'stickerCollect', cat: 'media', name: 'AI 收藏表情', cost: 'low', desc: '机器人偶尔收藏群友发的表情并写简短备注。', el: 'v2StickerCollectEnabled', body: (on) => ({ sticker: { collect: { enabled: on } } }) },
 ];
 let v2HubTab = 'all';
 let v2HubFilter = 'all';
@@ -1252,27 +1252,6 @@ document.getElementById('section-social-v2')?.addEventListener('change', (ev) =>
   if (ev.target?.type === 'checkbox') renderV2FeatureHub();
 });
 
-// 一级 3 标签切换（唤醒与频率 / 功能与工具开关 / 高级行为参数）
-function setV2MainTab(targetTab) {
-  document.querySelectorAll('#v2MainTabs [data-v2-main-tab]').forEach((b) => {
-    const active = b.dataset.v2MainTab === targetTab;
-    b.classList.toggle('is-active', active);
-    b.setAttribute('aria-selected', String(active));
-  });
-  let shownPanel = null;
-  document.querySelectorAll('#section-social-v2 [data-v2-panel]').forEach((panel) => {
-    const match = panel.dataset.v2Panel === targetTab;
-    panel.hidden = !match;
-    if (match) shownPanel = panel;
-  });
-  if (targetTab === 'features') {
-    renderV2FeatureHub({ animate: true });
-  } else if (shownPanel && typeof window.animateSubPanel === 'function') {
-    window.animateSubPanel(shownPanel);
-  }
-  document.getElementById('v2MainTabs')?.__lgSeg?.sync();
-}
-
 /**
  * 通用液态玻璃分段滑块：弹簧物理驱动水滴透镜 thumb，支持点选跳档与按住拖拽。
  * @param {HTMLElement} track 分段容器
@@ -1423,34 +1402,9 @@ function mountLiquidSegmented(track, { itemSelector, activeClass, onPick }) {
   return track.__lgSeg;
 }
 
-(function initV2MainTabs() {
-  const tabs = document.getElementById('v2MainTabs');
-  if (!tabs) return;
-  tabs.addEventListener('click', (ev) => {
-    const btn = ev.target.closest('[data-v2-main-tab]');
-    if (btn) setV2MainTab(btn.dataset.v2MainTab);
-  });
-  const seg = mountLiquidSegmented(tabs, {
-    itemSelector: '[data-v2-main-tab]',
-    activeClass: 'is-active',
-    onPick: (btn) => setV2MainTab(btn.dataset.v2MainTab),
-  });
-  // 页面从隐藏切到可见时由 ResizeObserver 校准；这里补一次首帧定位
-  if (seg) requestAnimationFrame(() => seg.sync({ immediate: true }));
-})();
-
-(function mountPersonaLiquidTabs() {
-  const tabs = document.getElementById('personaMainTabs');
-  if (!tabs || tabs.__lgSeg) return;
-  const seg = mountLiquidSegmented(tabs, {
-    itemSelector: '[data-persona-tab]',
-    activeClass: 'is-active',
-    onPick: (btn) => {
-      if (typeof setPersonaMainTab === 'function') setPersonaMainTab(btn.dataset.personaTab);
-    },
-  });
-  if (seg) requestAnimationFrame(() => seg.sync({ immediate: true }));
-})();
+document.getElementById('v2PanelFeatures').closest('details').addEventListener('toggle', event => {
+  if (event.currentTarget.open && !document.getElementById('v2HubBody').childElementCount) renderV2FeatureHub();
+});
 
 document.getElementById('v2StickerSendProb')?.addEventListener('input', function () {
   const n = Number(this.value);

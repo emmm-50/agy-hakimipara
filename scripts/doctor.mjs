@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AGY哈基米控制台 一键环境体检 (scripts/doctor.mjs)
+ * QQ 控制台 一键环境体检 (scripts/doctor.mjs)
  *
  * 用法：npm run doctor
  * 自动探测本机运行中的桥接端口（或离线读取数据目录配置）并输出 6 项核心链路体检结果。
@@ -35,7 +35,7 @@ async function main() {
   const port = Number(cfg.consolePort) || 3120;
   const token = readToken(dataDir, cfg);
 
-  console.log('\n🩺 AGY哈基米控制台 · 一键环境体检');
+  console.log('\n🩺 QQ 控制台 · 一键环境体检');
   console.log(`   Node.js  : ${process.version}`);
   console.log(`   数据目录 : ${dataDir}`);
   console.log(`   桥接端口 : http://127.0.0.1:${port}\n`);

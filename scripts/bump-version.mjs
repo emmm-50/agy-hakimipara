@@ -44,7 +44,7 @@ const mcpAppPath = path.join(root, 'src', 'mcp-console-app.js');
 if (fs.existsSync(mcpAppPath)) {
   let code = fs.readFileSync(mcpAppPath, 'utf8');
   code = code.replace(/(name:\s*'agy-hakimipara-console',\s*version:\s*')[^']+(')/, `$1${semver}$2`);
-  code = code.replace(/(new AppClass\(\{\s*name:\s*'AGY哈基米控制台',\s*version:\s*')[^']+(')/, `$1${semver}$2`);
+  code = code.replace(/(new AppClass\(\{\s*name:\s*'QQ 控制台',\s*version:\s*')[^']+(')/, `$1${semver}$2`);
   fs.writeFileSync(mcpAppPath, code, 'utf8');
 }
 
@@ -70,9 +70,8 @@ if (fs.existsSync(webSearchPath)) {
 const consoleHtmlPath = path.join(root, 'public', 'console.html');
 if (fs.existsSync(consoleHtmlPath)) {
   let html = fs.readFileSync(consoleHtmlPath, 'utf8');
-  html = html.replace(/(id="brandVerBadge">)v[0-9.]+(<\/span>)/g, `$1v${display}$2`);
   html = html.replace(/(id="updateBtnLabel">)⬆ v[0-9.]+(<\/span>)/g, `$1⬆ v${display}$2`);
-  html = html.replace(/(id="footerVerBadge">)v[0-9.]+(<\/b>)/g, `$1v${display}$2`);
+  html = html.replace(/(id="footerVerBadge">)v[0-9.]+(<\/span>)/g, `$1v${display}$2`);
   fs.writeFileSync(consoleHtmlPath, html, 'utf8');
 }
 

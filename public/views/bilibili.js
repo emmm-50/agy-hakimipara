@@ -241,6 +241,7 @@ async function startBiliQrFlow() {
   if (refreshBtn) refreshBtn.disabled = true;
   try {
     const r = await api('/api/bili/admin/qr/start', 'POST', {});
+    if (currentConsolePage !== 'bilibili') return;
     if (!r || !r.ok || !r.image) {
       const errMsg = r?.error || '生成二维码失败';
       if (metaEl) metaEl.textContent = '❌ ' + errMsg;
@@ -258,7 +259,9 @@ async function startBiliQrFlow() {
     biliQrPollTimer = setInterval(async () => {
       if (document.hidden || currentConsolePage !== 'bilibili' || !biliActiveQrId) return;
       try {
-        const p = await api('/api/bili/admin/qr/poll', 'POST', { id: biliActiveQrId });
+        const id = biliActiveQrId;
+        const p = await api('/api/bili/admin/qr/poll', 'POST', { id });
+        if (id !== biliActiveQrId || currentConsolePage !== 'bilibili') return;
         if (!p.ok) {
           title.textContent = '扫码状态异常';
           hint.textContent = p.error || '请点击重新生成';
@@ -455,7 +458,7 @@ document.getElementById('biliTestDmBtn')?.addEventListener('click', async () => 
 document.getElementById('biliRoamNowBtn')?.addEventListener('click', async function () {
   this.disabled = true;
   const msgEl = document.getElementById('biliRoamNowMsg');
-  msgEl.textContent = '⏳ 正在按选题偏好静默搜片并唤醒哈基米品鉴…';
+  msgEl.textContent = '⏳ 正在按选题偏好静默搜片并唤醒机器人品鉴…';
   msgEl.className = 'meta';
   try {
     const r = await api('/api/bili/admin/roam-now', 'POST', {});
@@ -537,7 +540,7 @@ document.getElementById('biliPreviewBtn')?.addEventListener('click', async funct
     this.disabled = false;
   }
 });
-refresh(); refreshRoles(); refreshSharedMemory({ fillForm: true }); refreshSqliteMemoryOverview(); refreshBiliAdmin({ fillForm: true }); refreshWhitelist(); refreshSessions(); refreshPending(); refreshPresets(); loadSocialForm(); loadV2Config(); refreshV2Activity(); loadV2ToolLog(); loadV2SessionOptions(); refreshSocialStatus(); refreshSlang(); loadSlangConfig(); loadSecurity(); refreshSimPrompt(); refreshDshModel(); refreshUsage(); refreshUsageChart(); refreshUsageRecent();
+refresh(); refreshRoles(); refreshSharedMemory({ fillForm: true }); refreshSqliteMemoryOverview(); refreshWhitelist(); refreshSessions(); refreshPending(); refreshPresets(); loadSocialForm(); loadV2Config(); refreshV2Activity(); loadV2ToolLog(); loadV2SessionOptions(); refreshSocialStatus(); refreshSlang(); loadSlangConfig(); loadSecurity(); refreshSimPrompt(); refreshDshModel(); refreshUsage(); refreshUsageChart(); refreshUsageRecent();
 setInterval(runPeriodicConsolePoll, 4000);
 // 用量看板只在本页可见且面板处于前台时轮询，防止隐藏 iframe 耗尽 Electron 连接池
 setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') return; refreshUsage(); refreshUsageChart(); refreshUsageRecent(); }, 4000);
@@ -545,13 +548,16 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     teardownLiveStream();
   } else {
-    if (currentConsolePage === 'live') ensureLiveStream();
+    if (currentConsoleGroup === 'sessions') ensureLiveStream();
     void runPeriodicConsolePoll();
   }
 });
 window.addEventListener('pagehide', teardownLiveStream);
+window.addEventListener('pageshow', event => {
+  if (event.persisted && currentConsoleGroup === 'sessions') ensureLiveStream();
+});
 window.addEventListener('beforeunload', teardownLiveStream);
-// 主题切换（纯前端，默认深色模式；手动切换后写入 localStorage）
+// 主题切换（纯前端，默认浅色模式；手动切换后写入 localStorage）
 (function () {
   var root = document.documentElement;
   var button = document.getElementById('themeToggle');

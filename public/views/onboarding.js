@@ -3,7 +3,6 @@ let obPresetsCache = [];
 let obCurrentPresetId = 'napcat-reverse';
 let obCurrentMode = 'ws-reverse';
 let obBridgePort = 3120;
-let obAutoRedirectDone = false;
 let obEditExpanded = false;
 let obLastConnected = false;
 let obLauncherFormLoaded = false;
@@ -81,8 +80,8 @@ function renderObChecklist(r, w) {
     }
     if (wlDesc) {
       wlDesc.textContent = wlDone
-        ? '只有已勾选的群聊或私聊好友，猫猫才会接收和回复；可随时去白名单页增删。'
-        : '默认安全白名单处于空置状态，请前往勾选允许猫猫发言的 QQ 群或好友。';
+        ? '只有已勾选的群聊或私聊好友，机器人才会接收和回复；可随时去白名单页增删。'
+        : '默认安全白名单处于空置状态，请前往勾选允许机器人发言的 QQ 群或好友。';
     }
     wlItem.classList.toggle('is-done', wlDone);
     wlItem.open = !wlDone;

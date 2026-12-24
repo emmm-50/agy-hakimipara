@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 一键免密在默认浏览器打开 AGY哈基米控制台 (scripts/open-console.mjs)
+ * 一键免密在默认浏览器打开 QQ 控制台 (scripts/open-console.mjs)
  *
  * 自动确保后台本地桥接已启动，优先委托运行中的桥接进程以权威内存令牌唤起系统浏览器，
  * 回退读取 ~/.gemini/agy-hakimipara/（或重定向目录）下的 consoleToken / state/console-token。
@@ -49,7 +49,7 @@ if (token) {
       signal: AbortSignal.timeout(3000),
     });
     if (res.ok) {
-      console.log(`[console] ✅ 已在系统默认浏览器免密打开 AGY哈基米控制台 (端口 ${port})`);
+      console.log(`[console] ✅ 已在系统默认浏览器免密打开 QQ 控制台 (端口 ${port})`);
       process.exit(0);
     }
   } catch {}
@@ -60,4 +60,4 @@ const url = token
   : `http://127.0.0.1:${port}/`;
 
 launchSystemBrowserUrl(url);
-console.log(`[console] ✅ 已在系统默认浏览器免密打开 AGY哈基米控制台 (端口 ${port})`);
+console.log(`[console] ✅ 已在系统默认浏览器免密打开 QQ 控制台 (端口 ${port})`);

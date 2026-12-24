@@ -408,6 +408,14 @@ export function normalizeMaxConcurrentTurns(raw, fallback = 2) {
 }
 
 export class AgyApiClient {
+  get _homeDir() {
+    if (this._explicitHomeDir) return this._explicitHomeDir;
+    if (this.backendMode === 'agy-cli' && this.botAgyHome) {
+      return path.resolve(this.botAgyHome);
+    }
+    return os.homedir();
+  }
+
   constructor({
     backendMode = 'auto',
     binaryPath = '',
@@ -434,7 +442,7 @@ export class AgyApiClient {
     spawnImpl = nodeSpawn,
     execFileImpl = nodeExecFile,
     fetchImpl = fetch,
-    homeDir = os.homedir(),
+    homeDir = undefined,
     maxLiveHistory = 500,
     modelsCacheTtlMs = 5 * 60 * 1000,
   } = {}) {
@@ -469,7 +477,7 @@ export class AgyApiClient {
     this._spawn = spawnImpl;
     this._execFile = execFileImpl;
     this._fetch = fetchImpl;
-    this._homeDir = homeDir;
+    this._explicitHomeDir = String(homeDir || '').trim();
     this._hasCustomSpawn = spawnImpl !== nodeSpawn;
     this._hasCustomExecFile = execFileImpl !== nodeExecFile;
     this.warmPoolEnabled = warmPoolEnabled !== undefined ? Boolean(warmPoolEnabled) : !this._hasCustomSpawn;

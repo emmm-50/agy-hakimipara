@@ -1,5 +1,12 @@
 // ================= True Optical Liquid Glass Engine (WebGL Snell + BK7 Dispersion + SVG SDF Displacement + Jelly Spring) =================
 (function initTrueLiquidGlassEngine() {
+  const enabled = safeStorageGet('qq-console-glass') === 'on';
+  const toggle = document.getElementById('glassOptIn');
+  toggle.checked = enabled;
+  toggle.addEventListener('change', () => safeStorageSet('qq-console-glass', toggle.checked ? 'on' : 'off'));
+  if (!enabled) return;
+  document.body.classList.add('glass-on');
+  document.getElementById('lgTunerBtn').hidden = false;
   var reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var opts = { refract: 1.20, disp: 0.32, rim: 0.82, mag: 0.28, svgScale: 22 };
   try {

@@ -315,7 +315,7 @@ async function applyActiveRole(name) {
     const msg = name ? `✅ 已启用人格「${name}」（下一条消息生效）` : '✅ 已停用角色扮演';
     setRoleMsg(msg, true);
     showConsoleToast(msg);
-    await Promise.all([refreshRoles(), refresh()]);
+    await Promise.all([refreshRoles(), refresh(), refreshSessions()]);
     return true;
   } catch (err) {
     setRoleMsg('❌ ' + (err?.message ?? err), false);
@@ -496,7 +496,7 @@ async function refreshRoles({ force = false } = {}) {
       const applyBtn = document.createElement('button');
       applyBtn.type = 'button';
       applyBtn.className = isCurrent ? 'small' : 'small primary';
-      applyBtn.textContent = isCurrent ? '停用此人格' : '⚡ 启用此人格';
+      applyBtn.textContent = isCurrent ? '停用角色' : '设为默认';
       applyBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         applyActiveRole(isCurrent ? null : role.name);
@@ -505,7 +505,7 @@ async function refreshRoles({ force = false } = {}) {
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'small';
-      editBtn.textContent = '✎\uFE0E 编辑内容';
+      editBtn.textContent = '编辑内容';
       editBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         openRoleForEdit(role.name, { scrollToEditor: true });
@@ -887,56 +887,3 @@ async function submitManualGroupStyle(autoApprove) {
 }
 document.getElementById('gsAddBtn')?.addEventListener('click', () => void submitManualGroupStyle(false));
 document.getElementById('gsAddApprovedBtn')?.addEventListener('click', () => void submitManualGroupStyle(true));
-
-// ── 「人设与声线」顶部液态分段导航切换与记忆 ────────────────────────────────
-const PERSONA_TAB_KEY = 'hakimi_persona_tab';
-let currentPersonaTab = 'role';
-try {
-  const savedTab = localStorage.getItem(PERSONA_TAB_KEY);
-  if (['role', 'voice', 'mood', 'style', 'all'].includes(savedTab)) currentPersonaTab = savedTab;
-} catch {}
-
-function setPersonaMainTab(tab) {
-  const valid = ['role', 'voice', 'mood', 'style', 'all'];
-  currentPersonaTab = valid.includes(tab) ? tab : 'role';
-  try { localStorage.setItem(PERSONA_TAB_KEY, currentPersonaTab); } catch {}
-  document.querySelectorAll('#personaMainTabs [data-persona-tab]').forEach((btn) => {
-    const active = btn.dataset.personaTab === currentPersonaTab;
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-selected', String(active));
-  });
-  document.querySelectorAll('[data-persona-panel]').forEach((panel) => {
-    const k = panel.dataset.personaPanel;
-    const visible = currentPersonaTab === 'all' || k === currentPersonaTab;
-    panel.classList.toggle('persona-tab-hidden', !visible);
-    if (k === 'voice' || k === 'mood') {
-      panel.classList.toggle('span-all', currentPersonaTab !== 'all');
-    }
-  });
-  if (currentPersonaTab === 'voice' && typeof syncTtsEnginePanels === 'function') {
-    syncTtsEnginePanels();
-  }
-  const seg = document.getElementById('personaMainTabs')?.__lgSeg;
-  if (seg && typeof seg.sync === 'function') {
-    requestAnimationFrame(() => seg.sync());
-  }
-}
-
-(function initPersonaMainTabs() {
-  const tabs = document.getElementById('personaMainTabs');
-  if (!tabs) return;
-  tabs.addEventListener('click', (ev) => {
-    const btn = ev.target.closest('[data-persona-tab]');
-    if (btn) setPersonaMainTab(btn.dataset.personaTab);
-  });
-  if (typeof mountLiquidSegmented === 'function') {
-    const seg = mountLiquidSegmented(tabs, {
-      itemSelector: '[data-persona-tab]',
-      activeClass: 'is-active',
-      onPick: (btn) => setPersonaMainTab(btn.dataset.personaTab),
-    });
-    if (seg) requestAnimationFrame(() => seg.sync({ immediate: true }));
-  }
-  setPersonaMainTab(currentPersonaTab);
-})();
-

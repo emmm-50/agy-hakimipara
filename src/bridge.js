@@ -547,7 +547,7 @@ function listPresetBackups(name) {
 function presetStatus(name) {
   return {
     preset: name,
-    label: 'Antigravity 猫猫沙箱协议 (cat-workspace/AGENTS.md)',
+    label: 'Antigravity 沙箱协议 (cat-workspace/AGENTS.md)',
     sourceFile: 'cat-workspace/AGENTS.md',
     installed: fs.existsSync(catAgentsMdPath()),
     requiresRestart: false,
@@ -2771,9 +2771,15 @@ async function main() {
         throw new Error('无效的 file:// 图片地址');
       }
     }
-    const brainRoots = ['antigravity', 'antigravity-cli', 'antigravity-ide'].map((d) =>
-      path.resolve(os.homedir(), '.gemini', d, 'brain')
-    );
+    const agyMode = isAgyBackend ? String(api?.backendMode || cfg.agy?.backendMode || '').trim() : '';
+    const isolatedAgyHome = agyMode === 'agy-cli'
+      ? String(api?.botAgyHome || cfg.agy?.botAgyHome || process.env.BOT_AGY_HOME || '').trim()
+      : '';
+    const brainHome = isolatedAgyHome ? path.resolve(isolatedAgyHome) : os.homedir();
+    const brainRoots = (isolatedAgyHome
+      ? ['antigravity-cli']
+      : ['antigravity', 'antigravity-cli', 'antigravity-ide']
+    ).map((d) => path.resolve(brainHome, '.gemini', d, 'brain'));
     const catWsRoot = path.resolve(ROOT, 'cat-workspace');
     const isInside = (base, target) => {
       const rel = path.relative(base, target);
@@ -4207,7 +4213,7 @@ async function main() {
       const localVer = String(res.local?.version || '').trim();
       const summary = String(res.remote?.commitMessage || '').trim().slice(0, 120);
       const msg = [
-        `🚀 AGY哈基米控制台发现新版本：v${localVer} → v${remoteVer}`,
+        `🚀 QQ 控制台发现新版本：v${localVer} → v${remoteVer}`,
         summary ? `更新摘要：${summary}` : '',
         '打开 Antigravity 右侧控制台点击顶部更新横幅即可一键无损热更新（白名单、角色卡与猫猫记忆不会丢失）。',
       ].filter(Boolean).join('\n');
@@ -6335,28 +6341,6 @@ async function main() {
         res.end();
         return;
       }
-      if (req.method === 'GET' && url.pathname === '/author-avatar.jpg') {
-        try {
-          const buf = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'author-avatar.jpg'));
-          res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-cache' });
-          res.end(buf);
-        } catch {
-          res.writeHead(404);
-          res.end();
-        }
-        return;
-      }
-      if (req.method === 'GET' && url.pathname === '/feedback-qq-qr.jpg') {
-        try {
-          const buf = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'feedback-qq-group-qr.jpg'));
-          res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-cache' });
-          res.end(buf);
-        } catch {
-          res.writeHead(404);
-          res.end();
-        }
-        return;
-      }
       if (req.method === 'GET' && url.pathname.startsWith('/views/')) {
         const fileName = url.pathname.slice(7);
         if (!/^[a-z0-9-]+\.js$/i.test(fileName)) {
@@ -6465,60 +6449,33 @@ async function main() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AGY哈基米控制台 · 访问验证</title>
+<title>QQ 控制台 · 访问验证</title>
 <style>
   :root { color-scheme: light dark; }
-  body {
-    margin:0; min-height:100vh; display:grid; place-items:center;
-    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","PingFang SC","Segoe UI",sans-serif;
-    background:
-      radial-gradient(60vmax 55vmax at 15% 15%, rgba(0,122,255,.28), transparent 68%),
-      radial-gradient(55vmax 50vmax at 85% 20%, rgba(255,55,95,.24), transparent 68%),
-      radial-gradient(58vmax 55vmax at 75% 85%, rgba(90,200,250,.24), transparent 70%),
-      #090d16;
-    color:#f5f5f7;
-  }
-  .card {
-    width:min(430px,calc(100vw - 32px));
-    background:linear-gradient(160deg,rgba(255,255,255,.14) 0%,rgba(255,255,255,.04) 45%,rgba(255,255,255,.08) 100%),rgba(24,30,48,.52);
-    backdrop-filter:blur(42px) saturate(195%); -webkit-backdrop-filter:blur(42px) saturate(195%);
-    border:1px solid rgba(255,255,255,.18); border-radius:28px; padding:28px;
-    box-shadow:inset 0 1.5px 1px rgba(255,255,255,.32),inset 0 -1px 1px rgba(255,255,255,.08),0 24px 60px rgba(0,0,0,.55);
-  }
-  .head { display:flex; align-items:center; gap:12px; margin-bottom:12px; }
-  .head img { width:44px; height:44px; border-radius:14px; object-fit:cover; border:1.5px solid rgba(255,255,255,.5); }
-  h1 { margin:0; font-size:18px; font-weight:700; letter-spacing:-.3px; }
-  .sub { font-size:11.5px; color:#9aa6be; margin-top:2px; }
-  p { margin:0 0 16px; font-size:13px; color:#c6d0e3; line-height:1.6; }
-  .field { display:flex; gap:8px; margin-bottom:14px; }
-  input {
-    flex:1; min-width:0; padding:10px 14px; border-radius:14px;
-    border:1px solid rgba(255,255,255,.16); background:rgba(8,12,22,.52);
-    box-shadow:inset 0 1.5px 4px rgba(0,0,0,.45); color:#fff; font-size:14px; outline:none;
-  }
-  input:focus { border-color:#409cff; box-shadow:0 0 0 3px rgba(10,132,255,.28); }
-  button {
-    padding:10px 18px; border-radius:999px; border:1px solid rgba(255,255,255,.38);
-    background:linear-gradient(180deg,rgba(64,160,255,.95),rgba(0,113,227,.96));
-    box-shadow:inset 0 1.5px 1px rgba(255,255,255,.68),0 8px 20px -4px rgba(0,122,255,.45);
-    color:#fff; font-size:13.5px; font-weight:600; cursor:pointer;
-  }
-  button.sec { background:rgba(255,255,255,.10); border-color:rgba(255,255,255,.18); box-shadow:inset 0 1px .5px rgba(255,255,255,.25); color:#e2e8f0; }
-  .actions { display:flex; gap:8px; align-items:center; justify-content:space-between; }
-  .err { min-height:18px; margin-top:10px; font-size:12px; color:#ff8f84; }
-  code { background:rgba(0,0,0,.35); padding:2px 7px; border-radius:7px; font-size:12px; }
+  * { box-sizing:border-box }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; font:14px/1.65 system-ui,sans-serif; color:light-dark(#202d45,#edf4ff); background:light-dark(#f2f6fb,#121a25) }
+  .card { width:min(420px,calc(100vw - 32px)); padding:26px; background:light-dark(white,#202b3a); border:1px solid light-dark(#e2e9f2,#334054); border-radius:16px }
+  h1 { font-size:21px; margin:0 }
+  .head,.field,.row { display:flex; gap:10px; align-items:center; flex-wrap:wrap }
+  .sub,p { font-size:13px; color:light-dark(#596a81,#b9c8dd) }
+  input,button { padding:10px 14px; color:inherit; font:inherit; background:transparent; border:1px solid light-dark(#cad6ea,#556583); border-radius:9px }
+  input { min-width:0; flex:1 }
+  button { cursor:pointer }
+  button[type=submit] { width:100%; color:white; background:#315fbc; margin-top:14px; border:0 }
+  .actions { margin-top:16px }
+  #errMsg { color:light-dark(#994617,#ffbd95) }
 </style>
 </head>
 <body>
 <form class="card" id="loginForm">
-  <div class="head"><img src="/author-avatar.jpg?v=2" alt="陆嘉静"><div><h1>AGY哈基米控制台</h1><div class="sub">By Bilibili 陆嘉静 · Liquid Glass</div></div></div>
+  <div class="head"><h1>QQ 控制台</h1><div class="sub">访问验证</div></div>
   <p>请输入访问令牌进入控制台（保存在 <code>state/console-token</code> 或 <code>config.json</code>）。</p>
   <div class="field">
     <input id="tok" type="password" placeholder="粘贴控制台访问令牌…" autocomplete="off" autofocus required>
     <button type="button" class="sec" id="toggleVis">显示</button>
   </div>
   <div class="actions">
-    <span style="font-size:12px;color:#94a3b8">按 Enter 或点击右侧按钮登录</span>
+    <span style="font-size:12px;color:#94a3b8">按 Enter 或点击下方按钮登录</span>
     <button type="submit">进入控制台</button>
   </div>
   <div class="err" id="errMsg">${suppliedToken ? '令牌无效，请检查后重试。' : ''}</div>
@@ -8980,7 +8937,7 @@ async function main() {
           wakeState.speakerActivity ??= {};
           const activity = wakeState.speakerActivity[focusId] ??= {};
           if (opts.wakeReason.startsWith('speakerProb:')) {
-            activity.silent = resolveSpeakerWakePolicy(wakeState, focusId, false, now)?.streak ?? 0;
+            activity.silent = resolveSpeakerWakePolicy(wakeState, focusId, false, now, opts.wakeSeq)?.streak ?? 0;
             if (!activity.silent) delete activity.decayUntil;
             activity.wakeAt = now;
             wakeState.probabilitySpeaker = focusId;
@@ -10228,8 +10185,12 @@ async function main() {
     return 0;
   }
 
-  function resolveSpeakerWakePolicy(st, id, related = false, now = Date.now()) {
-    return speakerWakePolicy(cfg.socialV2?.wake ?? {}, id, st.speakerActivity?.[id], lastSelfSentAtMs(st), now, related);
+  function resolveSpeakerWakePolicy(st, id, related = false, now = Date.now(), beforeSeq = null) {
+    const lastSent = lastSelfSentAtMs(st);
+    const warmAt = related ? lastSent : (st.recentMessages.findLast(
+      (m) => m.userId === id && m.seq < beforeSeq && !m.isSelf && m.kind !== 'poke' && !m.recalled
+    )?.time ?? 0);
+    return speakerWakePolicy(cfg.socialV2?.wake ?? {}, id, st.speakerActivity?.[id], lastSent, now, related, warmAt);
   }
 
   // 只用同群校验过的引用作者和实际 @ 段识别指向。名字仅从本条正文匹配。
@@ -10258,10 +10219,10 @@ async function main() {
     const source = seq ? st.unread.find((m) => m.seq === seq) : st.unread.at(-1);
     if (!source) return reason === 'poke' && !seq;
     if (reason.startsWith('speakerRelated:')) return !!resolveSpeakerWakePolicy(st, source.relatedSpeaker?.id, true);
-    return !reason.startsWith('speakerProb:') || !!resolveSpeakerWakePolicy(st, source.userId);
+    return !reason.startsWith('speakerProb:') || !!resolveSpeakerWakePolicy(st, source.userId, false, Date.now(), source.seq);
   }
 
-  function evaluateWakeTriggerV2(key, st, event, kind, plainContent, quoteTargetIsSelf, related) {
+  function evaluateWakeTriggerV2(key, st, event, kind, plainContent, quoteTargetIsSelf, related, triggerSeq = st.lastUnreadSeq) {
     if (kind === 'private') return 'private';
     if (isGroupMutedNow(key)) return null;
     const effectiveSelfId = String(event?.self_id ?? selfUserId ?? '');
@@ -10309,7 +10270,7 @@ async function main() {
     const now = Date.now();
     const id = related?.id ?? speakerId;
     if (configuredSpeakerProbability(id) != null) {
-      const policy = resolveSpeakerWakePolicy(st, id, !!related, now);
+      const policy = resolveSpeakerWakePolicy(st, id, !!related, now, triggerSeq);
       if (!policy) return null;
       const label = cfg.socialV2?.wake?.speakerAliases?.[id]?.[0] || event?.sender?.card || event?.sender?.nickname;
       const reason = (related ? 'speakerRelated:' : 'speakerProb:') + (sanitizeDisplayName(label) || id);
@@ -10450,6 +10411,7 @@ async function main() {
   function snapshotVisibleMessagesV2(packet) {
     return [...packet.messages, ...packet.recent, ...(packet.trigger && !packet.trigger.preview ? [packet.trigger] : [])];
   }
+  function msgAgeMsV2(m, now) { const t = Number(m?.time); return Number.isFinite(t) && t > 0 ? Math.max(0, now - t) : Infinity; }
 
   function formatCompactChatLineV2(msg, visibleIds) {
     if (!msg) return '';
@@ -10497,9 +10459,12 @@ async function main() {
       }
     }
     if (Array.isArray(snapshot.messages)) {
-      for (const msg of snapshot.messages) {
+      const triggerSeq = !snapshot.trigger && snapshot.triggerSeq > 0 ? snapshot.triggerSeq : 0;
+      const lastIdx = snapshot.messages.length - 1;
+      for (let i = 0; i <= lastIdx; i++) {
+        const msg = snapshot.messages[i];
         const line = formatCompactChatLineV2(msg, visibleIds);
-        if (line) lines.push(line);
+        if (line) lines.push(triggerSeq && i < lastIdx && msg?.seq === triggerSeq ? `[触发] ${line}` : line);
       }
     }
     if (snapshot.trigger) {
@@ -10563,6 +10528,7 @@ async function main() {
       // now / newestAgo 让模型不必自己换算：最新一条多旧，直接写在快照头上。
       now: localClockText(now),
       ...(newestAgo ? { newestAgo } : {}),
+      ...(triggerSeq > 0 ? { triggerSeq } : {}),
       unreadCount: st.unread.length,
       includedUnreadCount: 0,
       readThroughSeq: readThroughSeqV2(st),
@@ -10618,18 +10584,27 @@ async function main() {
     const lastFocus = Math.max(lastSelfSentAtMs(st), st.speakerActivity?.[focusId]?.focusAt || 0);
     const cold = focusId && now - lastFocus >= Number(cfg.socialV2?.wake?.speakerWarmWindowMs ?? 300000);
     if (canReadRecent && (cold || maxRecent > 0)) {
-      const unread = new Set(st.unread.map((m) => m.seq));
-      const cited = new Set(snapshotVisibleMessagesV2(packet).map((m) => m.replyToMessageId).filter(Boolean));
+      const { chatMin, silentMin } = timeSenseCfg();
+      const [chatMs, silentMs] = [chatMin * 60000, silentMin * 60000];
+      const visible = snapshotVisibleMessagesV2(packet);
+      const seenSeqs = new Set([...(st.unread ?? []), ...visible, packet.trigger].map((m) => m?.seq).filter(Number.isSafeInteger));
+      const seenIds = new Set([...(st.unread ?? []).map((m) => m?.messageId), ...visible.flatMap((m) => [m?.messageId, m?.replyToMessageId]), packet.trigger?.messageId].filter(Boolean));
       packet.focused = !!cold;
-      for (let i = st.recentMessages.length - 1; i >= 0 && packet.recent.length < (cold ? 6 : maxRecent); i--) {
+      for (let i = st.recentMessages.length - 1, older = 0; i >= 0 && packet.recent.length < (cold ? 6 : maxRecent); i--) {
         const m = st.recentMessages[i];
-        if (unread.has(m.seq) || (packet.trigger && m.seq === packet.trigger.seq) || st.shownContextSeqs?.has(m.seq)) continue;
-        if (cold && m.userId !== focusId && m.relatedSpeaker?.id !== focusId) continue;
-        if (cited.has(m.messageId)) continue;
-        if (tryAdd('recent', m) && m.replyToMessageId) cited.add(m.replyToMessageId);
+        if (!m || seenSeqs.has(m.seq) || st.shownContextSeqs?.has(m.seq) || (m.messageId && seenIds.has(m.messageId))) continue;
+        const age = cold ? msgAgeMsV2(m, now) : 0;
+        if (cold && ((m.userId !== focusId && m.relatedSpeaker?.id !== focusId) || age > silentMs || (age > chatMs && older >= 2))) continue;
+        if (!tryAdd('recent', m)) continue;
+        if (cold && age > chatMs) older++;
+        if (Number.isSafeInteger(m.seq)) seenSeqs.add(m.seq);
+        if (m.messageId) seenIds.add(m.messageId);
+        if (m.replyToMessageId) seenIds.add(m.replyToMessageId);
       }
       packet.recent.reverse();
     }
+    packet.focusId = focusId || null;
+    packet.isGroup = String(key || '').startsWith('group:');
     return packet;
   }
 
@@ -10671,18 +10646,32 @@ async function main() {
    * 当底层旧超长会话被定量归档换新时，从本地 recentMessages 中提取最近 N 条已读对话（自动剔除未读快照避免重复），
    * 让新会话首轮零成本承接刚刚聊过的语境，实现「砍掉 85%+ 历史包袱且完全不失忆」。
    */
-  function buildCarryoverDigestV2(st, maxMessages = 14, snapshot = null) {
+  function buildCarryoverDigestV2(st, maxMessages = 14, snapshot = null, { key = '', trigger = null } = {}) {
+    if (!snapshot || cfg.socialV2?.context?.inlineWakeMessages === false || !v2ToolEnabled('getRecent')) return '';
     const count = Math.min(40, Math.max(0, Number(maxMessages) || 0));
     if (count <= 0 || !st || !Array.isArray(st.recentMessages) || !st.recentMessages.length) return '';
-    const excluded = new Set([
-      ...(st.unread ?? []), ...(snapshot?.messages ?? []), ...(snapshot?.recent ?? []), snapshot?.trigger,
-    ].map((m) => m?.seq).filter(Number.isSafeInteger));
-    const cited = new Set(snapshot ? snapshotVisibleMessagesV2(snapshot).map((m) => m.replyToMessageId).filter(Boolean) : []);
+    const visible = snapshotVisibleMessagesV2(snapshot);
+    const hidden = [...(st.unread ?? []), ...visible, snapshot.trigger, trigger].filter(Boolean);
+    const excluded = new Set(hidden.map((m) => m.seq).filter(Number.isSafeInteger));
+    const excludedIds = new Set([...hidden.map((m) => m.messageId), ...visible.map((m) => m.replyToMessageId)].filter(Boolean));
+    const isGroup = key ? key.startsWith('group:') : Boolean(snapshot.isGroup || snapshot.focusId);
+    const { chatMin, silentMin } = timeSenseCfg();
+    const [chatMs, silentMs, now] = [chatMin * 60000, silentMin * 60000, Date.now()];
+    const target = snapshot.focusId || trigger?.userId || null;
     const slice = [];
-    for (let i = st.recentMessages.length - 1; i >= 0 && slice.length < count; i--) {
+    for (let i = st.recentMessages.length - 1, recent = 0, older = snapshot.focused ? (snapshot.recent?.length || 0) : 0; i >= 0 && slice.length < count; i--) {
       const msg = st.recentMessages[i];
-      if (!msg || excluded.has(msg.seq) || cited.has(msg.messageId)) continue;
+      if (!msg || excluded.has(msg.seq) || (msg.messageId && excludedIds.has(msg.messageId))) continue;
+      if (isGroup) {
+        const age = msgAgeMsV2(msg, now);
+        if (msg.recalled || msg.isRecalled || age > silentMs) continue;
+        const hit = Boolean(target && (msg.userId === target || msg.relatedSpeaker?.id === target));
+        if (age > chatMs) { if (older >= 2 || !hit) continue; older++; }
+        else if (snapshot.focusId && recent >= 4 && !hit) continue;
+        else recent++;
+      }
       if (Number.isSafeInteger(msg.seq)) excluded.add(msg.seq);
+      if (msg.messageId) excludedIds.add(msg.messageId);
       slice.unshift(msg);
     }
     if (!slice.length) return '';
@@ -10821,7 +10810,7 @@ async function main() {
     const initial = first ? formatInitialPromptV2(key) : '';
     const memory = first ? formatMemoryV2(st, contextQuery) : '';
     const carryover = rotatedReason
-      ? buildCarryoverDigestV2(st, cfg.agy?.contextGuard?.carryoverMessages ?? 14, snapshot).trim()
+      ? buildCarryoverDigestV2(st, cfg.agy?.contextGuard?.carryoverMessages ?? 14, snapshot, { key, trigger }).trim()
       : '';
     const ctxCfg = cfg.socialV2?.context ?? {};
     let crossGroupLine = '';
@@ -11182,12 +11171,19 @@ async function main() {
     if (reset) armPendingWakeTimerV2(key, st, delayMs);
   }
 
-  function scheduleWakeV2(key, reason, seq = 0) {
+  function scheduleWakeV2(key, reason, seq = 0, { replayed = false } = {}) {
     if (cfg.socialV2?.enabled === false || socialV2.paused || !isSessionAllowedInCurrentMode(key)) return;
     const st = getSocialV2State(key);
     if (!seq && !isTimerWakeReason(reason)) seq = st.lastUnreadSeq || 0;
     if (!wakeCandidateRelevantV2(st, reason, seq)) return;
-    const direct = key.startsWith('private:') || isDirectedWakeReason(reason) || reason === 'bootstrap' || reason === 'admin';
+    const msg = isTimerWakeReason(reason) ? null : findV2MessageBySeq(st, seq);
+    const plain = String(msg?.plain ?? '').trim();
+    const role = String(reason ?? '').startsWith('keyword:') ? String(resolveSessionRole(key) ?? '').trim().replace(/^大(?=.)/, '') : '';
+    const roleCall = Boolean(
+      role && msg && (!msg.replyToMessageId || msg.quoteTargetIsSelf)
+      && new RegExp(`^大?${role.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[\\s,，?？!！你])`, 'i').test(plain),
+    );
+    const direct = key.startsWith('private:') || isDirectedWakeReason(reason) || reason === 'bootstrap' || reason === 'admin' || roleCall;
     const batchMs = normalWakeBatchMs(st);
     const directMs = Math.min(batchMs, boundedTimerDelay(
       Number(st.wakeConfig?.directBatchWindowMs ?? cfg.socialV2?.wake?.directBatchWindowMs) || 500,
@@ -11223,11 +11219,36 @@ async function main() {
     }
     const merge = normalizeMessageMergeConfig(cfg.socialV2?.wake);
     const useMerge = !direct && merge.enabled && shouldApplyMessageMerge(reason);
-    const delayMs = direct ? directMs : (useMerge ? merge.waitMs : batchMs);
+    const msgAt = replayed && merge.enabled && msg?.time > 0 ? Math.min(now, msg.time) : 0;
+    const warmMs = Number(cfg.socialV2?.wake?.speakerWarmWindowMs);
+    const lastSent = lastSelfSentAtMs(st);
+    const warmFast = !replayed && useMerge && merge.waitMs === 4000
+      && String(reason ?? '').startsWith('speakerProb:')
+      && lastSent > 0 && warmMs > 0 && now - lastSent < warmMs
+      && Boolean(msg && !msg.hasMedia && !msg.hasForward && plain && !looksLikeUnfinished(plain));
+    const firstAt = useMerge ? (msgAt || now) : 0;
+    const deadlineAt = direct ? (msgAt || now) + directMs : 0;
+    let delayMs = batchMs;
+    if (direct) {
+      delayMs = Math.max(0, deadlineAt - now);
+    } else if (useMerge && msgAt) {
+      const latestAt = Math.max(firstAt, Math.min(now, Number(st.lastIncomingAt) || firstAt));
+      delayMs = computeMessageMergeDelay({
+        nowMs: now,
+        firstMessageAt: firstAt,
+        waitMs: merge.waitMs,
+        maxWaitMs: merge.maxWaitMs,
+        deadlineAt: latestAt + merge.waitMs
+      }).delayMs;
+    } else if (useMerge && warmFast) {
+      delayMs = 3500;
+    } else if (useMerge) {
+      delayMs = merge.waitMs;
+    }
     st.pendingWakeReason = reason;
     st.pendingWakeSeq = seq;
-    st.pendingWakeFirstAt = useMerge ? now : 0;
-    st.pendingWakeDeadlineAt = direct ? now + delayMs : 0;
+    st.pendingWakeFirstAt = firstAt;
+    st.pendingWakeDeadlineAt = deadlineAt;
     armPendingWakeTimerV2(key, st, delayMs);
     log(`[reserved2] 计划唤醒 ${key}（${reason}），${Math.round(delayMs / 100) / 10}s 后发送`);
   }
@@ -11242,7 +11263,7 @@ async function main() {
       if (!wakeCandidateRelevantV2(st, reason, seq)) continue;
       if (reason === 'timeout') setupSleepTimerV2(key);
       else if (reason === 'replyCheck') scheduleReplyCheckV2(key);
-      else if (reason !== 'proactiveCheck') scheduleWakeV2(key, reason, seq);
+      else if (reason !== 'proactiveCheck') scheduleWakeV2(key, reason, seq, { replayed: true });
       return;
     }
   }
@@ -11731,7 +11752,7 @@ async function main() {
         }
       }
       const reason = st.bootstrapSent || configuredSpeaker
-        ? evaluateWakeTriggerV2(key, st, event, kind, plainContent, quoteTargetIsSelf, related)
+        ? evaluateWakeTriggerV2(key, st, event, kind, plainContent, quoteTargetIsSelf, related, stored?.seq ?? st.lastUnreadSeq)
         : null;
       // 0 Token 网关层跟风复读（repeat_chain）：群友连续刷相同短句时直接复读，零大模型开销
       const effectiveSelfIdForRepeat = String(event?.self_id ?? selfUserId ?? '').trim();

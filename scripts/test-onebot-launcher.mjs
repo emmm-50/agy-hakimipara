@@ -72,7 +72,7 @@ test('onebot-launcher: 真实后台无黑窗子进程拉起、日志接管与干
   }
 });
 
-test('speed tuning & feedback section position wiring completeness', () => {
+test('speed tuning & console wiring', () => {
   const bridgeSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'bridge.js'), 'utf8');
   const lsSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'client-ls-runner.js'), 'utf8');
   const htmlSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'console.html'), 'utf8');
@@ -84,6 +84,6 @@ test('speed tuning & feedback section position wiring completeness', () => {
   const silentIdx = htmlSrc.indexOf('id="section-silent"');
   const feedbackIdx = htmlSrc.indexOf('id="section-feedback"');
   const engineIdx = htmlSrc.indexOf('id="section-engine"');
-  assert.ok(silentIdx > 0 && feedbackIdx > silentIdx && feedbackIdx < engineIdx, '反馈通道卡片应紧接在静默开关正下方');
+  assert.ok(silentIdx > 0 && engineIdx > 0 && feedbackIdx === -1, '保留静默与模型设置，移除推广卡片');
   assert.match(htmlSrc, /id="section-onboarding-launcher"/);
 });
