@@ -47,3 +47,8 @@ pub fn fuse_items(items: Vec<FusionItem>, limit: f64, k: f64, lambda: f64) -> Ve
         .map(|index| index as u32)
         .collect()
 }
+
+#[napi]
+pub fn local_features(text: String, dim: u32) -> Vec<f64> {
+    hakimi_bm25::semantic::local_features(&text, dim as usize)
+}

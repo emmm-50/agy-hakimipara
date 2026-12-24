@@ -1,6 +1,10 @@
-# BM25 迁移
+# 记忆检索与本地向量的 Rust 迁移
 
-基线 `8caba65`。本阶段只移植 `src/bm25-search.js` 的分词与排序。库仅用标准库，未接入 Node。原调用方继续提取文本、处理权限、置顶及近期召回。Rust 的 `rank_by_bm25` 接受文本切片、查询和数值选项，返回原始下标及分数，默认阈值为 0.05。
+基线 `8caba65`。标准库核心与 Node 22 扩展已提供 BM25、RRF/MMR 和本地向量特征计算。共享记忆与 SQLite 通过构造参数显式选择，默认路径仍为 JS。构建 Node 扩展见第二阶段。
+
+## 第一阶段 · 独立 BM25 核心
+
+`rank_by_bm25` 接收已提取的文本、查询及数值选项，返回原始下标和分数，默认阈值为 0.05。
 
 在副本根目录使用已隔离的工具链构建，工具链和产物均不入库。
 
@@ -104,3 +108,9 @@ const store = createSharedMemoryStore({ filePath, ranker: rankByBm25 });
 Node 22 通过 `computeLocalSemanticVector` 与 `upsertFactEmbedding` 写入 7 条本地 256 维向量。同库两群、两私聊的同步和异步输出分别与 JS 一致。甲群三路候选 ID 为 [3, 1]、[1, 3, 2, 4]、[1]。48 小时前的短期状态 2 被剔除。同步返回 [3, 1]，异步返回 [1, 3, 4]，其中 4 是同群其他成员的公开事实，两端均可由向量命中。本次群聊未出现其他群或私聊事实，私聊可召回本人跨群事实。
 
 独立副本依锁文件安装普通项目依赖，禁用生命周期脚本。临时数据目录指向隔离区。原文件 `test-group-style-and-rrf.mjs` 的 BM25 和 SQLite 子项、`test-second-batch.mjs` 的 L0 历史和 Issue #8 子项均通过。未接入生产入口或外部嵌入服务。
+
+## 第八阶段 · 本地向量
+
+显式导入 `rust/node/local-vector.mjs` 的 `computeLocalSemanticVector`。Node 保留维度、大小写和空白处理，复用原 L2 归一化及六位小数舍入。Rust 按 ASCII 词元和 Unicode 码点提取特征，按 UTF-16 码元计算 FNV-1a 并依原顺序累计。孤立代理码元输入直接使用原 JS 函数，避免 UTF-8 转换改变特征。
+
+核心与扩展离线 release 构建通过。饭煲、显卡、混合 Unicode、长 ASCII 串、空文本、孤立代理码元及维度上下限等 11 组输入逐维一致。

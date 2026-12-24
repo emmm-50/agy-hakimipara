@@ -1,5 +1,6 @@
-//! Pure text ranking counterpart of src/bm25-search.js.
+//! Pure text ranking and local semantic features.
 pub mod fusion;
+pub mod semantic;
 use std::collections::HashMap;
 
 const STOP_CHARS: &[char] = &[
