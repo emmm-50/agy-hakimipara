@@ -495,6 +495,7 @@ export function createSqliteMemoryEngine({
   const {
     cosineSimilarity: cosine = cosineSimilarity,
     computeMemoryDecayFactor: decay = computeMemoryDecayFactor,
+    computeDampedAffectionDelta: dampAffection = computeDampedAffectionDelta,
     tokenizeMultilingual: tokenize = tokenizeMultilingual,
     selectHybridMemories: select = selectHybridMemories,
     jaccardBigram: similarity = jaccardBigram,
@@ -1813,7 +1814,7 @@ export function createSqliteMemoryEngine({
       WHERE user_id = ? AND date_str = ? AND applied_delta < 0 AND source NOT IN ('manual', 'lock', 'unlock')
     `).get(uid, dateStr);
 
-    const calc = computeDampedAffectionDelta({
+    const calc = dampAffection({
       currentScore: curScore,
       rawDelta: delta,
       config: affCfg,

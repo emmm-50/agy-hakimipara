@@ -1,4 +1,5 @@
 //! Pure text ranking and local semantic features.
+pub mod affection;
 pub mod fusion;
 pub mod hybrid;
 pub mod mux;
