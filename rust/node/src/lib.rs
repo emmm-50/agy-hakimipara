@@ -1,12 +1,16 @@
 mod affection;
+mod compact;
 mod direct;
 mod mux;
 mod outcome;
 mod pending;
+mod prompt;
 mod receipt;
 mod schedule;
 mod silence;
+mod snapshot;
 mod text;
+mod trigger;
 mod turn;
 mod usage;
 mod wake;

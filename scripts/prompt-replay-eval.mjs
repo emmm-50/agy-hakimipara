@@ -12,12 +12,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createSilenceJudge } from '../src/silence-judge.js';
-import { createSqliteMemoryEngine } from '../src/memory-sqlite.js';
 import { estimatePreToggleSavings } from '../src/prompt-audit.js';
 import { isUpstreamQuotaOrAuthError, buildLongForwardNodes, shouldPackLongForward } from '../src/group-enhancements.js';
-import { mdToPlain, splitForQQ } from '../src/md-to-plain.js';
 import { buildFirstTurnSystemEnvelope, buildFollowUpEnvelope } from '../src/client-ls-runner.js';
+
+// Opt-in only in this offline replay. Normal plugin startup and the default replay stay JS.
+const useRust = process.argv.includes('--rust');
+const [{ createSilenceJudge }, { createSqliteMemoryEngine }, { mdToPlain, splitForQQ }] = await Promise.all([
+  import(useRust ? '../rust/node/silence.mjs' : '../src/silence-judge.js'),
+  import(useRust ? '../rust/node/memory.mjs' : '../src/memory-sqlite.js'),
+  import(useRust ? '../rust/node/text.mjs' : '../src/md-to-plain.js'),
+]);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -232,6 +237,7 @@ const savingsRes = evalSavingsAndPromptBudget(fixture.savingsConfigSnapshots || 
 const allPass = silenceRes.pass && historyRes.pass && guardRes.pass && savingsRes.pass;
 const report = {
   ok: allPass,
+  ...(useRust ? { adapters: ['silence', 'memory', 'text'] } : {}),
   generatedAt: new Date().toISOString(),
   silenceJudge: silenceRes,
   historySearch: historyRes,
@@ -243,6 +249,7 @@ if (asJson) {
   console.log(JSON.stringify(report, null, 2));
 } else {
   console.log('\n📊 AGY哈基米控制台 · 离线回放回归评测报告 (0 Token)\n');
+  if (useRust) console.log('隔离 Rust 适配器：silence、memory、text；其他路径为 JS。');
   console.log(`1. 沉默旁路判官 : ${silenceRes.pass ? 'PASS' : 'FAIL'} | N=${silenceRes.total} | Precision=${silenceRes.precision} | Recall=${silenceRes.recall} | F1=${silenceRes.f1} | 私聊/直@误杀=${silenceRes.directOrPrivateFalseBlocks}`);
   console.log(`2. L0 历史检索   : ${historyRes.pass ? 'PASS' : 'FAIL'} | Hit@5=${historyRes.searchHits}/${historyRes.searchQueries} (${(historyRes.hitAt5 * 100).toFixed(1)}%) | 上下文还原=${historyRes.contextOk}/${historyRes.contextTotal} | 跨会话泄露=${historyRes.isolationLeaks}`);
   console.log(`3. 安全输出护栏  : ${guardRes.pass ? 'PASS' : 'FAIL'} | 通过检查项=${guardRes.checks - guardRes.failures.length}/${guardRes.checks}`);

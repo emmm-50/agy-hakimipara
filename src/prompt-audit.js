@@ -42,34 +42,83 @@ function measureSection(val) {
   return { chars: str.length, tokens: estimatePromptTokens(str) };
 }
 
+function auditSectionsJs(rawMap) {
+  const breakdown = [];
+  let totalChars = 0;
+  let totalTokens = 0;
+
+  for (const [id, label] of Object.entries(PROMPT_AUDIT_LABELS)) {
+    const { chars, tokens } = measureSection(rawMap[id]);
+    totalChars += chars;
+    totalTokens += tokens;
+    breakdown.push({ id, label, chars, tokens, pct: 0 });
+  }
+
+  let topSection = null;
+  for (const item of breakdown) {
+    item.pct = totalTokens > 0 ? Math.round((item.tokens / totalTokens) * 1000) / 10 : 0;
+    if (!topSection || item.tokens > topSection.tokens) {
+      topSection = item;
+    }
+  }
+  breakdown.sort((a, b) => b.tokens - a.tokens);
+
+  return {
+    totalChars,
+    totalTokens,
+    topSection: topSection && topSection.tokens > 0
+      ? { id: topSection.id, label: topSection.label, pct: topSection.pct, tokens: topSection.tokens }
+      : null,
+    breakdown,
+  };
+}
+
+function aggregateBreakdownJs(list) {
+  const count = list.length;
+  if (count <= 0) return [];
+  const sumMap = new Map();
+  for (const [id, label] of Object.entries(PROMPT_AUDIT_LABELS)) {
+    sumMap.set(id, { id, label, chars: 0, tokens: 0 });
+  }
+  let grandTokens = 0;
+  for (const e of list) {
+    grandTokens += e.totalTokens;
+    for (const b of e.breakdown) {
+      const acc = sumMap.get(b.id);
+      if (acc) {
+        acc.chars += b.chars;
+        acc.tokens += b.tokens;
+      }
+    }
+  }
+
+  return [...sumMap.values()]
+    .map((acc) => ({
+      id: acc.id,
+      label: acc.label,
+      avgChars: Math.round(acc.chars / count),
+      avgTokens: Math.round(acc.tokens / count),
+      avgPct: grandTokens > 0 ? Math.round((acc.tokens / grandTokens) * 1000) / 10 : 0,
+    }))
+    .sort((a, b) => b.avgTokens - a.avgTokens);
+}
+
 /**
  * 创建单轮 Prompt 构成剖析环形记录器。
  */
-export function createPromptAuditStore({ maxEntries = 40 } = {}) {
+export function createPromptAuditStore({
+  maxEntries = 40,
+  auditSections = null,
+  aggregateBreakdown = null,
+} = {}) {
   const cap = Math.max(1, Math.min(200, Math.round(Number(maxEntries) || 40)));
+  const runAuditSections = typeof auditSections === 'function' ? auditSections : auditSectionsJs;
+  const runAggregateBreakdown = typeof aggregateBreakdown === 'function' ? aggregateBreakdown : aggregateBreakdownJs;
   const entries = [];
 
   function record({ key = '', reason = '', sections = {}, nowMs = Date.now() } = {}) {
     const rawMap = sections && typeof sections === 'object' ? sections : {};
-    const breakdown = [];
-    let totalChars = 0;
-    let totalTokens = 0;
-
-    for (const [id, label] of Object.entries(PROMPT_AUDIT_LABELS)) {
-      const { chars, tokens } = measureSection(rawMap[id]);
-      totalChars += chars;
-      totalTokens += tokens;
-      breakdown.push({ id, label, chars, tokens, pct: 0 });
-    }
-
-    let topSection = null;
-    for (const item of breakdown) {
-      item.pct = totalTokens > 0 ? Math.round((item.tokens / totalTokens) * 1000) / 10 : 0;
-      if (!topSection || item.tokens > topSection.tokens) {
-        topSection = item;
-      }
-    }
-    breakdown.sort((a, b) => b.tokens - a.tokens);
+    const { totalChars, totalTokens, topSection, breakdown } = runAuditSections(rawMap);
 
     const entry = {
       time: Number(nowMs) || Date.now(),
@@ -77,9 +126,7 @@ export function createPromptAuditStore({ maxEntries = 40 } = {}) {
       reason: String(reason || ''),
       totalChars,
       totalTokens,
-      topSection: topSection && topSection.tokens > 0
-        ? { id: topSection.id, label: topSection.label, pct: topSection.pct, tokens: topSection.tokens }
-        : null,
+      topSection,
       breakdown,
     };
 
@@ -97,34 +144,7 @@ export function createPromptAuditStore({ maxEntries = 40 } = {}) {
     const maxRet = Math.max(1, Math.min(cap, Math.round(Number(limit) || 20)));
     const recent = list.slice(-maxRet).reverse();
     const latest = recent[0] || null;
-
-    const sumMap = new Map();
-    for (const [id, label] of Object.entries(PROMPT_AUDIT_LABELS)) {
-      sumMap.set(id, { id, label, chars: 0, tokens: 0 });
-    }
-    let grandTokens = 0;
-    for (const e of list) {
-      grandTokens += e.totalTokens;
-      for (const b of e.breakdown) {
-        const acc = sumMap.get(b.id);
-        if (acc) {
-          acc.chars += b.chars;
-          acc.tokens += b.tokens;
-        }
-      }
-    }
-
-    const averageBreakdown = count > 0
-      ? [...sumMap.values()]
-        .map((acc) => ({
-          id: acc.id,
-          label: acc.label,
-          avgChars: Math.round(acc.chars / count),
-          avgTokens: Math.round(acc.tokens / count),
-          avgPct: grandTokens > 0 ? Math.round((acc.tokens / grandTokens) * 1000) / 10 : 0,
-        }))
-        .sort((a, b) => b.avgTokens - a.avgTokens)
-      : [];
+    const averageBreakdown = count > 0 ? runAggregateBreakdown(list) : [];
 
     return {
       count,

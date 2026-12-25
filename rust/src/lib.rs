@@ -1,16 +1,20 @@
 //! Pure text ranking and local semantic features.
 pub mod affection;
+pub mod compact;
 pub mod direct;
 pub mod fusion;
 pub mod hybrid;
 pub mod mux;
 pub mod outcome;
 pub mod pending;
+pub mod prompt;
 pub mod receipt;
 pub mod schedule;
 pub mod semantic;
 pub mod silence;
+pub mod snapshot;
 pub mod text;
+pub mod trigger;
 pub mod turn;
 pub mod usage;
 pub mod wake;
