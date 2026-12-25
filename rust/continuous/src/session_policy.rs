@@ -155,7 +155,7 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         && p["socialV2"]["enabled"] != false
         && input["enabled"] != false
         && input["sessionAllowed"] != false;
-    if !enabled && input["op"] != "confirm" {
+    if !enabled && !matches!(input["op"].as_str(), Some("confirm" | "confirmSend")) {
         return false;
     }
     let is_owner = if matches!(input["op"].as_str(), Some("incoming" | "enqueue")) {
@@ -209,6 +209,8 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         ("canRecallFacts", "memory"),
         ("canReadImages", "getImages"),
         ("canWaitMessages", "waitMessages"),
+        ("canReadMyRecent", "getMyRecent"),
+        ("canReadMessageDetail", "getMessageDetail"),
         ("allowLegacyMarkAll", "markRead"),
     ] {
         input[field] = (enabled && input[field] == true && p[field] != false && tool(name)).into();

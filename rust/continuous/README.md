@@ -192,3 +192,9 @@ prepare 的 contextGuard 对象开启轮转判断，可设 maxContextTokens、ma
 ## 合成流式事件
 
 准备后可逐批传 cliStream 和 turn.cliEvents，最后用 complete 提交尾批或结束已有流。每批需要同 key、turnId 和 now。中间只回 streaming 与关联标识。错误批次丢弃流缓存，完整处理沿用直出、确认及可选轮转计数。实测两批正文拼为一个候选，最后用量进入本轮统计。仅解析调用方提供的合成事件，不启动 CLI 或外部进程。
+
+## 工具发送、等待与读取
+
+- sendMessage 在 prepare 和本次均需 canSendMessage=true，本次另需 auditAllowed=true。只生成带 sendId 的候选计划。confirmSend 提供同 turnId、sendId 和 sent 或 sentMessages，按成功子序列记账。部分成功不标读，完整成功后才按授权的 throughSeq 尝试标读。只要有实际成功的气泡，complete 就不会再次直出。撤权追认只返回最小回执。
+- waitForMessages 以 phase 为 begin、poll、cancel，用 now 推进。需 canWaitMessages 及至少一种读取权限。私有等待记录只随当前回合存在。getMyRecent、getMessageDetail 分别需 canReadMyRecent、canReadMessageDetail。仅允许近期读取时，按序号、消息 ID 和引用排除未读内容，不能因此提升标读上限。
+- 合成验证中，新增 30 后两条工具消息仅后条成功，水位仍 24；全部成功并标至 29 时仍留 30。只有近期权限时，轮询未出现新增未读正文，标读 30 返回 invalid_through_seq。

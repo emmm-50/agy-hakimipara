@@ -3,6 +3,7 @@
 mod config;
 use crate::js::{js_truthy, num, raw_number, safe_seq_i64, JsKey};
 use crate::{view, wake_config};
+pub(crate) use config::wait_error;
 use hakimi_bm25::receipt::{self, ModelMessagesInput};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -19,7 +20,10 @@ fn permission(op: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn handles(op: &str) -> bool {
-    permission(op).is_some()
+    matches!(
+        op,
+        "sendMessage" | "confirmSend" | "waitForMessages" | "getMyRecent" | "getMessageDetail"
+    ) || permission(op).is_some()
 }
 
 fn list(v: &Value) -> &[Value] {
@@ -40,7 +44,7 @@ fn id(value: &Value) -> Option<JsKey> {
     }
 }
 
-fn note(st: &mut Value, messages: &[Value]) -> i64 {
+pub(crate) fn note(st: &mut Value, messages: &[Value]) -> i64 {
     let recent = list(&st["recentMessages"]);
     let refs: HashSet<_> = messages
         .iter()
@@ -104,36 +108,11 @@ fn read(input: &mut Value, unread: bool) -> Value {
                 .collect()
         }
     } else {
-        // Recent and unread overlap. Apply permissions before offset/limit so
-        // neither hidden messages nor quotes of them grant an unread receipt.
-        let mut seqs = HashSet::new();
-        let mut ids = HashSet::new();
-        if input["canReadUnread"] != true {
-            for m in buffered {
-                seqs.extend(safe_seq_i64(m.get("seq")));
-                ids.extend(id(&m["messageId"]));
-            }
-        }
-        let recent: Vec<_> = list(&st["recentMessages"])
-            .iter()
-            .filter(|m| {
-                !safe_seq_i64(m.get("seq")).is_some_and(|n| seqs.contains(&n))
-                    && !id(&m["messageId"]).is_some_and(|i| ids.contains(&i))
-            })
-            .collect();
+        let recent = visible_recent(st, input["canReadUnread"] == true);
         let end = (recent.len() as f64 - num(input.get("offset")).max(0.)).max(0.);
         recent[(end - limit).max(0.) as usize..end as usize]
             .iter()
-            .map(|m| {
-                let mut view = view::compact(m, now);
-                if id(&m["replyToMessageId"]).is_some_and(|i| ids.contains(&i)) {
-                    if let Some(obj) = view.as_object_mut() {
-                        obj.remove("quote");
-                        obj.remove("replyToMessageId");
-                    }
-                }
-                view
-            })
+            .map(|m| view::compact(m, now))
             .collect()
     };
     output["readThroughSeq"] = note(&mut input["st"], &messages).into();
@@ -270,4 +249,34 @@ pub(crate) fn process(input: &mut Value) -> Value {
         "setWakeConfig" => close(input, false),
         _ => fail("invalid_operation"),
     }
+}
+
+// Unread and recent are overlapping buffers. A quoted excerpt can also be
+// embedded in text or media, so exclude the entire reference when restricted.
+pub(crate) fn visible_recent(st: &Value, allow_unread: bool) -> Vec<&Value> {
+    let unread = list(&st["unread"]);
+    let recent = list(&st["recentMessages"]);
+    if allow_unread || unread.is_empty() {
+        return recent.iter().collect();
+    }
+    let seqs: HashSet<_> = unread
+        .iter()
+        .filter_map(|m| safe_seq_i64(m.get("seq")))
+        .collect();
+    let mid = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| v.as_number().map(|v| v.to_string()))
+    };
+    let ids: HashSet<_> = unread.iter().filter_map(|m| mid(&m["messageId"])).collect();
+    recent
+        .iter()
+        .filter(|m| {
+            !safe_seq_i64(m.get("seq")).is_some_and(|seq| seqs.contains(&seq))
+                && !["messageId", "replyToMessageId"]
+                    .iter()
+                    .any(|&k| mid(&m[k]).is_some_and(|id| ids.contains(&id)))
+        })
+        .collect()
 }

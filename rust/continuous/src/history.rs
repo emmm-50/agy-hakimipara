@@ -101,12 +101,23 @@ pub(crate) fn record_incoming(db: &Connection, input: &Value) -> rusqlite::Resul
 }
 
 pub(crate) fn record_sent(db: &Connection, input: &Value, output: &Value) -> rusqlite::Result<()> {
+    record_sent_rows(
+        db,
+        input,
+        message::confirmed_messages(&input["turn"], &output["result"]["direct"]),
+    )
+}
+pub(crate) fn record_sent_rows(
+    db: &Connection,
+    input: &Value,
+    rows: &[Value],
+) -> rusqlite::Result<()> {
     let key = input["key"].as_str().unwrap_or_default();
     let name = input["selfDisplayName"]
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or("我");
-    for text in message::confirmed_messages(&input["turn"], &output["result"]["direct"]) {
+    for text in rows {
         history_store::record(
             db,
             &json!({
@@ -134,6 +145,7 @@ pub(crate) fn transaction<'a>(
                     | "deliver"
                     | "complete"
                     | "confirm"
+                    | "confirmSend"
                     | "appendMemory"
                     | "prepare"
             )

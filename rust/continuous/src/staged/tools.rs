@@ -1,0 +1,130 @@
+use super::{Flight, Output, Result};
+use serde_json::Value;
+
+pub(super) fn tool(
+    mut input: Value,
+    f: &mut Flight,
+    db: Option<&rusqlite::Connection>,
+) -> Result<Output> {
+    if f.pending.is_some() {
+        return Err("invalid_stage");
+    }
+    for field in [
+        "canAtMention",
+        "canWaitMessages",
+        "canReadMyRecent",
+        "canReadMessageDetail",
+        "canReadUnread",
+        "canReadRecent",
+        "canMarkRead",
+        "canSetWakeConfig",
+        "canAppendMemory",
+        "allowLegacyMarkAll",
+    ] {
+        input[field] = (f.basis[field] == true && input[field] == true).into();
+    }
+    for name in [
+        "wake",
+        "context",
+        "selfUserId",
+        "selfDisplayName",
+        "wait",
+        "clientLsMode",
+    ] {
+        input[name] = f.basis[name].clone();
+    }
+
+    input["frozenThroughSeq"] = f.through.into();
+    f.expose(&mut input["st"]);
+    if input["op"] == "confirmSend" {
+        return confirm_send(input, f, db);
+    }
+    let (mut reply, escapes) = if matches!(
+        input["op"].as_str(),
+        Some("waitForMessages" | "getMyRecent" | "getMessageDetail")
+    ) {
+        // The wait belongs to this flight, never to caller-visible or durable state.
+        if let Some(wait) = f.wait.take() {
+            input["st"]["activeMessageWait"] = wait;
+        }
+        let result = crate::wait_tool::process(&mut input);
+        f.wait = input["st"]
+            .as_object_mut()
+            .unwrap()
+            .remove("activeMessageWait");
+        (result, vec![])
+    } else if input["op"] == "sendMessage" {
+        if !f.send_plan.is_null() {
+            return Err("pending_send");
+        }
+        input["canSendMessage"] = input["toolSendAllowed"].clone();
+        let now = input["now"].as_i64().ok_or("invalid_request")?;
+        let result = crate::send_tool::reserve(&mut input, &f.basis, now);
+        if result["ok"] == true {
+            f.send_plan = result["plan"].clone();
+        }
+        (result, vec![])
+    } else if input["op"] == "appendMemory" {
+        crate::session_memory::append(&mut input)
+    } else {
+        (crate::session_tools::process(&mut input), vec![])
+    };
+    if reply["ok"] == true {
+        if input["op"] == "appendMemory" && input["persistFact"] == true {
+            let db = db.ok_or("history_disabled")?;
+            crate::facts::init(db)
+                .and_then(|_| crate::facts::append(db, &input))
+                .map_err(|_| "history_failed")?;
+        }
+        if let Some(n) = reply["readThroughSeq"].as_i64() {
+            // Only an explicitly authorized additional read can grant a
+            // higher cursor. Eviction or a self-only view cannot grant it.
+            let read = matches!(
+                input["op"].as_str(),
+                Some("getUnread" | "getRecent" | "waitForMessages")
+            );
+            if read && input["canReadUnread"] == true {
+                f.through = f.through.max(n);
+            } else if read || input["op"] == "getMyRecent" {
+                reply["readThroughSeq"] = n.min(f.through).into();
+            }
+        }
+        f.marked |= input["op"] == "markRead";
+        f.configured |= input["op"] == "setWakeConfig";
+        reply["st"] = input["st"].take();
+    }
+    Ok((reply, escapes))
+}
+
+fn confirm_send(
+    mut input: Value,
+    f: &mut Flight,
+    db: Option<&rusqlite::Connection>,
+) -> Result<Output> {
+    let plan = f.send_plan.take();
+    let mut reply = crate::send_tool::confirm(&mut input, &plan, &f.basis)?;
+    let sent = reply["sentMessages"].take();
+    let ids = reply["sentMessageIds"].take();
+    let sent = sent.as_array().ok_or("invalid_confirmation")?;
+    let mut escapes = vec![];
+    if !sent.is_empty() {
+        f.tool_sent = true;
+        f.marked |= reply["markedRead"] == true;
+        if let Some(db) = db {
+            crate::history::record_sent_rows(db, &input, sent).map_err(|_| "history_failed")?;
+        }
+        let mut cuts = crate::PreviewCuts::new(&input);
+        cuts.reserve(&plan.to_string());
+        let records = crate::incoming::sent_rows(&input, sent, &ids, &mut cuts);
+        escapes = cuts.escapes;
+        let mut st = input["st"].take();
+        crate::incoming::store_sent(&input, &mut st, records);
+        input["st"] = st;
+    }
+    reply
+        .as_object_mut()
+        .unwrap()
+        .retain(|name, _| !matches!(name.as_str(), "sentMessages" | "sentMessageIds"));
+    reply["st"] = input["st"].take();
+    Ok((reply, escapes))
+}

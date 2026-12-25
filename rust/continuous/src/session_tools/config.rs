@@ -168,7 +168,7 @@ pub(super) fn update(
     Ok(())
 }
 
-pub(super) fn wait_error(st: &Value, next: &Value, wake: &Value, now: i64) -> Option<Value> {
+pub(crate) fn wait_error(st: &Value, next: &Value, wake: &Value, now: i64) -> Option<Value> {
     if wake["preSleepWaitEnabled"] == false
         || next["mode"] == "active"
         || js_truthy(&next["triggers"]["anyMessage"])

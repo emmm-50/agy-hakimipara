@@ -254,8 +254,17 @@ pub(crate) fn schedule(
 }
 
 pub(crate) fn sent_records(input: &Value, turn: &Value, cuts: &mut PreviewCuts<'_>) -> Vec<Value> {
-    let now = raw_number(input.get("now"));
     let sent = message::confirmed_messages(&input["turn"], &turn["result"]["direct"]);
+    sent_rows(input, sent, &input["turn"]["sentMessageIds"], cuts)
+}
+
+pub(crate) fn sent_rows(
+    input: &Value,
+    sent: &[Value],
+    ids: &Value,
+    cuts: &mut PreviewCuts<'_>,
+) -> Vec<Value> {
+    let now = raw_number(input.get("now"));
     sent.iter()
         .enumerate()
         .map(|(index, value)| {
@@ -270,11 +279,7 @@ pub(crate) fn sent_records(input: &Value, turn: &Value, cuts: &mut PreviewCuts<'
                 "isSelf": true,
                 "time": num_json(now + index as f64 * 1000.0),
             });
-            if let Some(id) = input["turn"]["sentMessageIds"]
-                .get(index)
-                .map(js_to_string)
-                .filter(|id| !id.is_empty())
-            {
+            if let Some(id) = ids.get(index).map(js_to_string).filter(|id| !id.is_empty()) {
                 record["messageId"] = Value::String(id);
             }
             record
@@ -307,13 +312,7 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
         }
     }
     if !sent.is_empty() {
-        if let Some(recent) = st["recentMessages"].as_array_mut() {
-            recent.extend(sent);
-            recent.drain(..message::recent_evictions(&input, recent.len()));
-        }
-        st["lastSelfSentAt"] = input["now"].clone();
-        st["lastAiReplyAt"] = input["now"].clone();
-        st["lastActionAt"] = input["now"].clone();
+        store_sent(&input, &mut st, sent);
     } else if result["direct"]["kind"] == "silent" {
         st["lastActionAt"] = input["now"].clone();
     }
@@ -351,4 +350,14 @@ fn response(mut input: Value, stored: bool, field: &str, value: Value) -> Value 
         ("related".into(), input["related"].take()),
         (field.into(), value),
     ]))
+}
+
+pub(crate) fn store_sent(input: &Value, st: &mut Value, sent: Vec<Value>) {
+    if let Some(recent) = st["recentMessages"].as_array_mut() {
+        recent.extend(sent);
+        recent.drain(..message::recent_evictions(input, recent.len()));
+    }
+    st["lastSelfSentAt"] = input["now"].clone();
+    st["lastAiReplyAt"] = input["now"].clone();
+    st["lastActionAt"] = input["now"].clone();
 }

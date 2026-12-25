@@ -1,5 +1,6 @@
 //! One process-local, single-use snapshot receipt per session. No prompt or
 //! authority is re-imported from the client on complete / confirm.
+mod tools;
 use crate::{event, history, incoming, message, PreviewCuts};
 use serde_json::{json, Value};
 use std::collections::hash_map::RandomState;
@@ -21,6 +22,8 @@ pub(crate) struct Flight {
     pending: Option<(Value, Value)>,
     send_plan: Value,
     cli: Option<crate::cli_events::CliEvents>,
+    wait: Option<Value>,
+    tool_sent: bool,
     marked: bool,
     configured: bool,
 }
@@ -35,7 +38,7 @@ impl Flight {
     }
 
     pub(crate) fn awaiting_confirmation(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.send_plan["sendId"].is_string()
     }
 
     pub(crate) fn discard_cli(&mut self) {
@@ -50,6 +53,7 @@ impl Flight {
             cli.reserve(cuts);
         }
         cuts.reserve(&self.basis.to_string());
+        cuts.reserve(&self.send_plan.to_string());
         if let Some((turn, candidate)) = &self.pending {
             cuts.reserve(&turn.to_string());
             cuts.reserve(&candidate.to_string());
@@ -124,10 +128,15 @@ fn prepare(
     let mut result = message::process_with_turn(&input, &meta, &mut cuts);
     let escapes = cuts.escapes;
     let mut patch = json!({});
-    let mut basis =
-        json!({"directReplyEnabled":enabled,"canSendMessage":input["canSendMessage"]!=false});
+    let mut basis = json!({"directReplyEnabled":enabled,"directAllowed":input["canSendMessage"]!=false,"canSendMessage":input["toolSendAllowed"]==true});
     for field in [
         "send",
+        "canAtMention",
+        "wait",
+        "clientLsMode",
+        "canWaitMessages",
+        "canReadMyRecent",
+        "canReadMessageDetail",
         "contextGuard",
         "wake",
         "context",
@@ -181,6 +190,8 @@ fn prepare(
         pending: None,
         send_plan: Value::Null,
         cli: None,
+        wait: None,
+        tool_sent: false,
         marked: false,
         configured: false,
     });
@@ -266,11 +277,15 @@ pub(crate) fn run(
         *active = None;
         return Ok((output, vec![]));
     }
-    if input["op"] != "confirm" && incoming::paused(&input) {
+    if !matches!(input["op"].as_str(), Some("confirm" | "confirmSend")) && incoming::paused(&input)
+    {
         return Err("session_denied");
     }
     if crate::session_tools::handles(input["op"].as_str().unwrap_or_default()) {
-        return tool(input, f, db);
+        return tools::tool(input, f, db);
+    }
+    if f.send_plan["sendId"].is_string() && input["op"] != "cliStream" {
+        return Err("pending_send");
     }
     let confirm = input["op"] == "confirm";
     if confirm != f.pending.is_some() {
@@ -293,6 +308,7 @@ pub(crate) fn run(
         }
         (turn, direct)
     } else {
+        f.wait = None;
         crate::cli_events::project(&mut f.cli, &mut input["turn"])?;
         if !input["turn"]["events"].is_array() && !input["turn"]["completed"].is_boolean() {
             return Err("invalid_result");
@@ -301,6 +317,9 @@ pub(crate) fn run(
         if f.basis["contextGuard"].is_object() {
             crate::rotation::event_result(&input["turn"]["events"], &mut model);
             model["guardEndedAt"] = now.into();
+        }
+        if f.tool_sent {
+            model["sendToolSucceeded"] = true.into();
         }
         if f.marked {
             model["hadExplicitMarkRead"] = true.into();
@@ -319,7 +338,7 @@ pub(crate) fn run(
         };
         (model, direct)
     };
-    let may_send = f.basis["canSendMessage"] == true && input["canSendMessage"] != false;
+    let may_send = f.basis["directAllowed"] == true && input["canSendMessage"] != false;
     let mut candidate = candidate;
     if !confirm {
         f.send_plan =
@@ -393,43 +412,4 @@ pub(crate) fn run(
     output["status"] = "finished".into();
     *active = None;
     Ok((output, escapes))
-}
-
-fn tool(mut input: Value, f: &mut Flight, db: Option<&rusqlite::Connection>) -> Result<Output> {
-    if f.pending.is_some() {
-        return Err("invalid_stage");
-    }
-    for field in [
-        "canReadUnread",
-        "canReadRecent",
-        "canMarkRead",
-        "canSetWakeConfig",
-        "canAppendMemory",
-        "allowLegacyMarkAll",
-    ] {
-        input[field] = (f.basis[field] == true && input[field] == true).into();
-    }
-    input["wake"] = f.basis["wake"].clone();
-    input["frozenThroughSeq"] = f.through.into();
-    f.expose(&mut input["st"]);
-    let (mut reply, escapes) = if input["op"] == "appendMemory" {
-        crate::session_memory::append(&mut input)
-    } else {
-        (crate::session_tools::process(&mut input), vec![])
-    };
-    if reply["ok"] == true {
-        if input["op"] == "appendMemory" && input["persistFact"] == true {
-            let db = db.ok_or("history_disabled")?;
-            crate::facts::init(db)
-                .and_then(|_| crate::facts::append(db, &input))
-                .map_err(|_| "history_failed")?;
-        }
-        if let Some(n) = reply["readThroughSeq"].as_i64() {
-            f.through = f.through.max(n);
-        }
-        f.marked |= input["op"] == "markRead";
-        f.configured |= input["op"] == "setWakeConfig";
-        reply["st"] = input["st"].take();
-    }
-    Ok((reply, escapes))
 }

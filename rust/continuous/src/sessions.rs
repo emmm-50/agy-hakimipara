@@ -190,14 +190,21 @@ impl Sessions {
         input["key"] = Value::String(key.clone());
         // A revoked policy stays revoked even if this operation is denied.
         let mut policy = self.policies.get(&key).cloned();
+        let send_explicit = input["canSendMessage"] == true;
+        let mention_explicit = input["canAtMention"] == true;
+        if input["op"] == "confirmSend" && input.get("canMarkRead").is_none() {
+            input["canMarkRead"] = true.into();
+        }
         let allowed = crate::session_policy::apply(&mut input, &mut policy);
+        input["toolSendAllowed"] = (send_explicit && input["canSendMessage"] == true).into();
+        input["canAtMention"] = (mention_explicit && input["canAtMention"] == true).into();
         if input["policy"].is_object() {
             if let Some(p) = policy {
                 self.policies.insert(key.clone(), p);
             }
         }
         if !allowed
-            || (input["op"] != "confirm"
+            || (!matches!(input["op"].as_str(), Some("confirm" | "confirmSend"))
                 && (input["sessionAllowed"] == false || input["enabled"] == false))
         {
             return reject("session_denied");
@@ -237,36 +244,7 @@ impl Sessions {
         }
         let now = input["now"].as_f64().unwrap_or_default() as i64;
         if fact {
-            let Some(db) = db else {
-                return reject("history_disabled");
-            };
-            let flag = if input["op"] == "recallFacts" {
-                "canRecallFacts"
-            } else {
-                "canAppendMemory"
-            };
-            if input[flag] != true
-                || crate::incoming::paused(&input)
-                || match self.active.get(&key) {
-                    Some(f) => !f.allows(&input, flag, now),
-                    None => input.get("turnId").is_some(),
-                }
-            {
-                return reject("tool_denied");
-            }
-            let Ok(tx) = db.unchecked_transaction() else {
-                return reject("history_failed");
-            };
-            let Ok(result) = crate::facts::init(db)
-                .and_then(|_| crate::facts::run(db, input["op"].as_str().unwrap(), &input))
-            else {
-                return reject("history_failed");
-            };
-            let encoded = serde_json::to_string(&result)?;
-            if tx.commit().is_err() {
-                return reject("history_failed");
-            }
-            return Ok(encoded);
+            return self.fact(&input, &key, now, db);
         }
         let mut flight = self.active.get(&key).cloned();
         let wake = flight.as_ref().map_or(&input["wake"], |f| f.wake()).clone();
@@ -299,34 +277,8 @@ impl Sessions {
                 wake_config::ensure(&mut state, &wake, &key, now);
                 Saved { state, tails }.restore(&mut input, None)
             } else {
-                if let Some(seed) = input.get("st") {
-                    if !seed.is_object()
-                        || [
-                            "agentToken",
-                            "auth",
-                            "authorization",
-                            "token",
-                            "credentials",
-                            "apiKey",
-                            "lastInjectedAgentToken",
-                            "sessionId",
-                            "seenMessageIds",
-                            "conversations",
-                            "readyWake",
-                        ]
-                        .iter()
-                        .any(|&f| seed.get(f).is_some())
-                        || ["unread", "recentMessages"].iter().any(|&f| {
-                            seed.get(f).is_some_and(|v| {
-                                v.as_array()
-                                    .is_none_or(|items| items.iter().any(|m| !bound_to(m, &key)))
-                            })
-                        })
-                    {
-                        return reject("invalid_seed");
-                    }
-                } else {
-                    input["st"] = initial(&input["wake"]);
+                if !initialize(&mut input, &key) {
+                    return reject("invalid_seed");
                 }
                 Vec::new()
             }
@@ -377,6 +329,10 @@ impl Sessions {
             input["seenMessageIds"] = json!([scoped]);
         }
         let accounting_only = redact && input["op"] == "confirm";
+        let accounting_tool = redact && input["op"] == "confirmSend";
+        if accounting_tool {
+            input["canMarkRead"] = false.into();
+        }
         if redact && matches!(input["op"].as_str(), Some("incoming" | "deliver")) {
             // A one-shot turn never issued a send candidate. Preserve completion
             // for outcome accounting, but do not admit caller-claimed direct sends.
@@ -424,7 +380,7 @@ impl Sessions {
             };
             v
         };
-        if tool && output["ok"] == false {
+        if tool && !output["st"].is_object() {
             escapes.extend(new_escapes);
             return crate::encode(&output, escapes);
         }
@@ -452,7 +408,13 @@ impl Sessions {
         output.as_object_mut().unwrap().remove("seenMessageIds");
         output["key"] = Value::String(key.clone());
         let tool_state = tool.then(|| output.as_object_mut().unwrap().remove("st").unwrap());
-        let wire = if let Some(error) = output.get("error") {
+        let wire = if accounting_tool {
+            Some(
+                json!({"key":key,"ok":output["ok"],"sent":output["sent"],"failed":output["failed"]}),
+            )
+        } else if tool {
+            None
+        } else if let Some(error) = output.get("error") {
             Some(json!({"error":error}))
         } else if output["status"] == "streaming" {
             Some(json!({"key":key,"turnId":output["turnId"],"status":"streaming"}))
@@ -489,6 +451,81 @@ impl Sessions {
             self.active.remove(&key);
         }
         self.states.insert(key, saved);
+        Ok(encoded)
+    }
+}
+
+fn initialize(input: &mut Value, key: &str) -> bool {
+    if let Some(seed) = input.get("st") {
+        if !seed.is_object()
+            || [
+                "agentToken",
+                "auth",
+                "authorization",
+                "token",
+                "credentials",
+                "apiKey",
+                "lastInjectedAgentToken",
+                "sessionId",
+                "seenMessageIds",
+                "conversations",
+                "readyWake",
+                "activeMessageWait",
+            ]
+            .iter()
+            .any(|&f| seed.get(f).is_some())
+            || ["unread", "recentMessages"].iter().any(|&f| {
+                seed.get(f).is_some_and(|v| {
+                    v.as_array()
+                        .is_none_or(|items| items.iter().any(|m| !bound_to(m, key)))
+                })
+            })
+        {
+            return false;
+        }
+    } else {
+        input["st"] = initial(&input["wake"]);
+    }
+    true
+}
+
+impl Sessions {
+    fn fact(
+        &self,
+        input: &Value,
+        key: &str,
+        now: i64,
+        db: Option<&rusqlite::Connection>,
+    ) -> serde_json::Result<String> {
+        let Some(db) = db else {
+            return reject("history_disabled");
+        };
+        let flag = if input["op"] == "recallFacts" {
+            "canRecallFacts"
+        } else {
+            "canAppendMemory"
+        };
+        if input[flag] != true
+            || crate::incoming::paused(&input)
+            || match self.active.get(key) {
+                Some(f) => !f.allows(&input, flag, now),
+                None => input.get("turnId").is_some(),
+            }
+        {
+            return reject("tool_denied");
+        }
+        let Ok(tx) = db.unchecked_transaction() else {
+            return reject("history_failed");
+        };
+        let Ok(result) = crate::facts::init(db)
+            .and_then(|_| crate::facts::run(db, input["op"].as_str().unwrap(), &input))
+        else {
+            return reject("history_failed");
+        };
+        let encoded = serde_json::to_string(&result)?;
+        if tx.commit().is_err() {
+            return reject("history_failed");
+        }
         Ok(encoded)
     }
 }

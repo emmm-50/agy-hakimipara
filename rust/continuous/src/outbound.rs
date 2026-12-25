@@ -5,7 +5,7 @@ use hakimi_bm25::text::split_for_qq_cuts;
 use serde_json::{json, Value};
 use std::{collections::hash_map::RandomState, hash::BuildHasher};
 
-fn number(v: &Value, default: f64) -> f64 {
+pub(crate) fn number(v: &Value, default: f64) -> f64 {
     let n = js_to_number(v);
     if n.is_finite() && n != 0.0 {
         n
@@ -24,7 +24,7 @@ pub(crate) fn max_bubbles(send: &Value) -> f64 {
 
 // The direct path always uses computeGapsV2(..., "auto"). Draw once per
 // reservation so clients never need to reconstruct the schedule on confirm.
-fn delays(send: &Value, count: usize) -> Vec<Value> {
+pub(crate) fn delays(send: &Value, count: usize) -> Vec<Value> {
     let min = number(&send["burstIntervalMinMs"], 300.0).max(100.0);
     let max = number(&send["maxGapMs"], 10000.0).max(min);
     let probability = number(&send["longGapProbability"], 0.0).clamp(0.0, 1.0);
@@ -56,7 +56,7 @@ fn delays(send: &Value, count: usize) -> Vec<Value> {
         .collect()
 }
 
-fn remaining(times: &[Value], now: i64, limit: &Value, window: f64) -> f64 {
+pub(crate) fn remaining(times: &[Value], now: i64, limit: &Value, window: f64) -> f64 {
     let limit = js_to_number(limit);
     if limit > 0.0 {
         limit
@@ -131,10 +131,7 @@ pub(crate) fn reserve(
     if count as f64 > available {
         return json!({"status":429,"error":"发送频率超限，请稍后再试"});
     }
-    let kept = times.len().saturating_sub(500usize.saturating_sub(count));
-    let mut reserved = times[kept..].to_vec();
-    reserved.resize((reserved.len() + count).min(500), now.into());
-    input["st"]["sendTimes"] = Value::Array(reserved);
+    charge(&mut input["st"], now, count);
     *candidate = direct;
     json!({"now":now,"messages":candidate["messages"],"delays":delays(send, count)})
 }
@@ -154,4 +151,15 @@ pub(crate) fn rollback(st: &mut Value, plan: &Value, sent_count: usize) {
             true
         }
     });
+}
+
+pub(crate) fn charge(st: &mut Value, now: i64, count: usize) {
+    let times = st["sendTimes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let kept = times.len().saturating_sub(500usize.saturating_sub(count));
+    let mut reserved = times[kept..].to_vec();
+    reserved.resize((reserved.len() + count).min(500), now.into());
+    st["sendTimes"] = Value::Array(reserved);
 }
