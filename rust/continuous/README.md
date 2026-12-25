@@ -174,3 +174,9 @@ prepare 和 complete 之间可凭同 key 和 turnId 调用 getUnread、getRecent
 ## 可选的分条和发送限额
 
 prepare 时显式传 send 对象，可指定 burstEnabled、burstMaxMessages、maxMessageChars、maxSendPerMinute、maxSendPerHour 和间隔范围。complete 的 turn.result.sendPlan 给出本次候选和相邻间隔。它只预占限额，不执行发送。可信上层可通过 send.auditAllowed=false 或 complete 的 auditAllowed=false 拒绝。确认须按实际规划后的候选校验。已验证两条间隔 420 毫秒时只确认第二条，sendTimes 从两项回退到一项。未确认即退出时，重新打开同一隔离库不承接该次预占。
+
+## 显式隔离事实库
+
+仅 `--sessions --history-db 文件名` 下按 key 隔离读写。addFact、archiveFact、restoreFact 需 canAppendMemory=true，recallFacts 需 canRecallFacts=true。若当前有活动回合，操作还要带相同 turnId，并与 prepare 权限求交。appendMemory 显式传 persistFact=true 可在成功时联动写库。prepare 的 contextRequest.recallFacts=true 仅在根部具备 canRecallFacts 时注入，权限不足不会回退至外部 sqliteMemory。可显式启用 localVector 本地向量通道，不调用模型服务。
+
+临时库验证同内容合并、异群无结果、归档后不返回、恢复后可注入，且无权限时伪造的预拼接文本未出现在结果。该隔离表不导入既有生产库，也未覆盖原引擎的全部维护操作。

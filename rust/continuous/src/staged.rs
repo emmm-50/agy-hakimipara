@@ -25,6 +25,14 @@ pub(crate) struct Flight {
 }
 
 impl Flight {
+    pub(crate) fn allows(&self, input: &Value, flag: &str, now: i64) -> bool {
+        input["turnId"] == self.id.as_str()
+            && self.basis[flag] == true
+            && self.pending.is_none()
+            && now >= self.started
+            && !self.expired(now)
+    }
+
     pub(crate) fn expired(&self, now: i64) -> bool {
         now >= self.started.saturating_add(TTL)
     }
@@ -70,7 +78,12 @@ fn response(input: &mut Value, id: &str, status: &str, turn: Value) -> Value {
     output
 }
 
-fn prepare(mut input: Value, now: i64, active: &mut Option<Flight>) -> Result<Output> {
+fn prepare(
+    mut input: Value,
+    now: i64,
+    active: &mut Option<Flight>,
+    db: Option<&rusqlite::Connection>,
+) -> Result<Output> {
     if active.is_some() {
         return Err("session_busy");
     }
@@ -80,6 +93,15 @@ fn prepare(mut input: Value, now: i64, active: &mut Option<Flight>) -> Result<Ou
     let Some((Some(reason), direct, _, _)) = incoming::consume_ready(&mut input, true) else {
         return Ok((response(&mut input, "", "not_ready", Value::Null), vec![]));
     };
+    if input["contextRequest"]["recallFacts"] == true {
+        input["contextRequest"]["sqliteMemory"] = Value::Null;
+        if input["canRecallFacts"] == true {
+            let db = db.ok_or("history_disabled")?;
+            crate::facts::init(db)
+                .and_then(|_| crate::facts::inject(db, &mut input))
+                .map_err(|_| "history_failed")?;
+        }
+    }
     let enabled = input["directReplyEnabled"] != false
         && input["contextRequest"]["directReplyEnabled"] != false;
     if !enabled && input["contextRequest"].is_object() {
@@ -105,6 +127,7 @@ fn prepare(mut input: Value, now: i64, active: &mut Option<Flight>) -> Result<Ou
         "canMarkRead",
         "canSetWakeConfig",
         "canAppendMemory",
+        "canRecallFacts",
         "allowLegacyMarkAll",
     ] {
         if let Some(v) = input.get(field) {
@@ -214,7 +237,7 @@ pub(crate) fn run(
     db: Option<&rusqlite::Connection>,
 ) -> Result<Output> {
     if input["op"] == "prepare" {
-        return prepare(input, now, active);
+        return prepare(input, now, active, db);
     }
     let f = active.as_mut().ok_or("invalid_turn")?;
     if input["turnId"] != f.id.as_str() || now < f.started {
@@ -230,7 +253,7 @@ pub(crate) fn run(
         return Err("session_denied");
     }
     if crate::session_tools::handles(input["op"].as_str().unwrap_or_default()) {
-        return tool(input, f);
+        return tool(input, f, db);
     }
     let confirm = input["op"] == "confirm";
     if confirm != f.pending.is_some() {
@@ -340,7 +363,7 @@ pub(crate) fn run(
     Ok((output, escapes))
 }
 
-fn tool(mut input: Value, f: &mut Flight) -> Result<Output> {
+fn tool(mut input: Value, f: &mut Flight, db: Option<&rusqlite::Connection>) -> Result<Output> {
     if f.pending.is_some() {
         return Err("invalid_stage");
     }
@@ -363,6 +386,12 @@ fn tool(mut input: Value, f: &mut Flight) -> Result<Output> {
         (crate::session_tools::process(&mut input), vec![])
     };
     if reply["ok"] == true {
+        if input["op"] == "appendMemory" && input["persistFact"] == true {
+            let db = db.ok_or("history_disabled")?;
+            crate::facts::init(db)
+                .and_then(|_| crate::facts::append(db, &input))
+                .map_err(|_| "history_failed")?;
+        }
         if let Some(n) = reply["readThroughSeq"].as_i64() {
             f.through = f.through.max(n);
         }

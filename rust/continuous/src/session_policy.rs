@@ -206,6 +206,7 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         ("canMarkRead", "markRead"),
         ("canSetWakeConfig", "setWakeConfig"),
         ("canAppendMemory", "memory"),
+        ("canRecallFacts", "memory"),
         ("canReadImages", "getImages"),
         ("canWaitMessages", "waitMessages"),
         ("allowLegacyMarkAll", "markRead"),

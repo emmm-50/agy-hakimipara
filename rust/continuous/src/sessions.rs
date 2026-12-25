@@ -151,13 +151,18 @@ impl Sessions {
     ) -> serde_json::Result<String> {
         let owner = self.owner.as_ref().map(|(db, _)| db);
         let db = owner.or(db);
+        let fact = matches!(
+            input["op"].as_str(),
+            Some("addFact" | "archiveFact" | "restoreFact" | "recallFacts")
+        );
         let tool = crate::session_tools::handles(input["op"].as_str().unwrap_or_default());
         let staged = tool
             || matches!(
                 input["op"].as_str(),
                 Some("prepare" | "complete" | "confirm" | "cancel")
             );
-        if !staged
+        if !fact
+            && !staged
             && !matches!(
                 input["op"].as_str(),
                 Some(
@@ -224,6 +229,38 @@ impl Sessions {
             input["wake"]["preSleepWaitEnabled"] = false.into();
         }
         let now = input["now"].as_f64().unwrap_or_default() as i64;
+        if fact {
+            let Some(db) = db else {
+                return reject("history_disabled");
+            };
+            let flag = if input["op"] == "recallFacts" {
+                "canRecallFacts"
+            } else {
+                "canAppendMemory"
+            };
+            if input[flag] != true
+                || crate::incoming::paused(&input)
+                || match self.active.get(&key) {
+                    Some(f) => !f.allows(&input, flag, now),
+                    None => input.get("turnId").is_some(),
+                }
+            {
+                return reject("tool_denied");
+            }
+            let Ok(tx) = db.unchecked_transaction() else {
+                return reject("history_failed");
+            };
+            let Ok(result) = crate::facts::init(db)
+                .and_then(|_| crate::facts::run(db, input["op"].as_str().unwrap(), &input))
+            else {
+                return reject("history_failed");
+            };
+            let encoded = serde_json::to_string(&result)?;
+            if tx.commit().is_err() {
+                return reject("history_failed");
+            }
+            return Ok(encoded);
+        }
         let mut flight = self.active.get(&key).cloned();
         let wake = flight.as_ref().map_or(&input["wake"], |f| f.wake()).clone();
         let compact = input["replyMode"] == "compact";
