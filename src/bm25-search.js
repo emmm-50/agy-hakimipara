@@ -250,7 +250,8 @@ export function buildPrivateCrossGroupMemory({
   maxMessages = 4,
   maxChars = 900,
   nowMs = Date.now(),
-} = {}) {
+} = {}, memoryOps = {}) {
+  const select = memoryOps.selectHybridMemories ?? selectHybridMemories;
   const m = /^private:(\d+)$/.exec(String(privateKey ?? '').trim());
   if (!m) return '';
   const targetUid = m[1];
@@ -307,13 +308,13 @@ export function buildPrivateCrossGroupMemory({
   if (candidates.length === 0) return '';
 
   // 结合 BM25 话题相关度与最近活跃时间筛选出最相关的前 N 个群
-  const pickedGroups = selectHybridMemories(candidates, {
+  const pickedGroups = select(candidates, {
     queryText: String(contextQuery || '').trim(),
     limit: groupLimit,
     getText: (g) => g.searchCorpus,
     isPinned: () => false,
     getTime: (g) => g.lastActiveAt,
-  });
+  }, memoryOps.rankByBm25);
 
   const blocks = [];
   for (const g of pickedGroups) {
@@ -322,13 +323,13 @@ export function buildPrivateCrossGroupMemory({
 
     // 1. 话题摘要（最多 2 条）
     if (g.topics.length > 0) {
-      const topTopics = selectHybridMemories(g.topics, {
+      const topTopics = select(g.topics, {
         queryText: String(contextQuery || '').trim(),
         limit: 2,
         getText: (t) => `${t.text} ${t.pendingQuestion || ''}`,
         isPinned: () => false,
         getTime: (t) => Number(t.lastMentionAt) || 0,
-      });
+      }, memoryOps.rankByBm25);
       const topicStr = topTopics
         .map((t) => compactOneLine(sanitize(t.text), 48))
         .filter(Boolean)

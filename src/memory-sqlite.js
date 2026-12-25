@@ -495,6 +495,7 @@ export function createSqliteMemoryEngine({
   const {
     cosineSimilarity: cosine = cosineSimilarity,
     tokenizeMultilingual: tokenize = tokenizeMultilingual,
+    selectHybridMemories: select = selectHybridMemories,
     jaccardBigram: similarity = jaccardBigram,
   } = memoryOps;
   fs.mkdirSync(stateDir, { recursive: true });
@@ -960,7 +961,7 @@ export function createSqliteMemoryEngine({
       return { ok: true, scope: sc, query: q, total: 0, hasMore: false, nextOffset: off, items: [] };
     }
 
-    const ranked = selectHybridMemories(allMatched, {
+    const ranked = select(allMatched, {
       queryText: q,
       limit: allMatched.length,
       getText: (r) => `${r.nickname ? r.nickname + ' ' : ''}${r.text || ''}`,

@@ -9,7 +9,7 @@ import { createSemanticAuxClient } from './src/semantic-backend.js';
 import * as memoryOps from './rust/node/index.mjs';
 import { computeLocalSemanticVector } from './rust/node/local-vector.mjs';
 
-const store = createSharedMemoryStore({ filePath, ranker: memoryOps.rankByBm25 });
+const store = createSharedMemoryStore({ filePath, memoryOps });
 const engine = createSqliteMemoryEngine({ stateDir, memoryOps });
 const client = createSemanticAuxClient({
   getConfig: () => ({ enabled: true, embeddingEnabled: true, embeddingBackend: 'local-hash' }),
@@ -48,7 +48,7 @@ Node 负责提取文本及还原对象。为跳过空查询与纯停词的文本
 
 Node 22.23.5 直接对照原函数，布偶猫样例仍为下标 1、得分 1.0302。按共享记忆的 content、category、source 拼接、阈值 0.12，含混合文字、非 BMP、NUL 与孤立代理码元的样例返回下标 0、1、2，分数依次为 0.7004、0.7004、0.206，均保留原对象。空查询及纯停词均为空，查询“猫”后接 x0 到 x64 时，对候选“猫”、x63、x64 仅命中 x63，得分 0.1226。字符串参数和 null 转数字的样例也一致。
 
-不传 `ranker` 时沿用 JS。评分函数由构造器接收，查询与提示词复用，桥接和生产入口未改。查询仍先过滤权限和类别，再排除精确命中。精确匹配拼接 content、source、category，评分拼接 content、category、source。
+不传 `memoryOps` 和 `ranker` 时沿用 JS。评分函数由构造器接收，查询与提示词复用，桥接和生产入口未改。查询仍先过滤权限和类别，再排除精确命中。精确匹配拼接 content、source、category，评分拼接 content、category、source。
 
 隔离 Node 22 下，现有 `scripts/test-shared-memory.mjs` 和 `scripts/test-bm25-and-cards.mjs` 通过。同一临时账本对照默认 JS 与显式 Rust，四组查询及四份提示词完全一致。公开和主人分别命中 3 和 4 条，精确优先、模糊补齐，note 限 1 条时总数仍为 2。提示词限 3 条时依次保留置顶、相关旧记忆、最新记忆，限 12 条时仅主人可见私密项。通过 Node 的 `performance.timerify` 观察到扩展入口分别收到 0.12、0.08、0.05 三种阈值。
 
@@ -108,3 +108,11 @@ Node 22 通过 `computeLocalSemanticVector` 与 `upsertFactEmbedding` 写入 7 �
 `tokenizeMultilingual` 用于历史事件和事实的两处分词预筛。冲突判断、写入合并和夜间整理使用 `jaccardBigram`，与 MMR 复用同一套 Rust 分词和集合相似度。SQL、阈值、可见范围与归属过滤仍由原入口处理。
 
 临时 SQLite 两路实测，50 个不同词元中重叠 18 个时不冲突，19 个（0.38）和 38 个（0.76）时产生冲突，39 个（0.78）时合并。两条记录经编辑变为近重复后，夜间整理合并一条。历史搜索、65 条更新记录后的旧中文事实召回、同步和异步结果一致。未测外部向量服务，未切换默认实现。
+
+## 混合召回
+
+上面的 `memoryOps` 同时用于共享记忆提示词与 SQLite 历史搜索。跨群摘要可在代码中调用 `buildPrivateCrossGroupMemory(options, memoryOps)`，筛选群与话题共用同一选择器，原有权限过滤在 JS 中完成。单独传入自定义 `ranker` 时沿用原 JS 混合逻辑以保留回调语义。
+
+Rust 负责置顶、BM25 配额和近期补齐。短列表保留重复引用，超限时按原对象身份去重。JS 在进入扩展前读取置顶与时间，回调应是无副作用的取值函数，调用次数和顺序可能与 JS 比较器不同。
+
+14 组直接调用在两端返回相同对象和顺序，包含空查询、纯停词、同分、重复引用、置顶占满与小数上限。观察到 `selectHybrid` 在两页 SQLite 历史、四组共享记忆提示词、跨群选群和话题筛选实际执行。主人和普通好友各自的摘要均与原 JS 一致，未加入任何群的陌生人得到空串。

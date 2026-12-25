@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { selectHybridMemories as selectWithRanker } from '../../src/bm25-search.js';
 
 const native = createRequire(import.meta.url)('./target/release/hakimi_bm25.node');
 
@@ -79,4 +80,34 @@ export function tokenizeMultilingual(text) {
 
 export function jaccardBigram(a, b) {
   return native.jaccardBigram(String(a ?? ''), String(b ?? ''));
+}
+
+export function selectHybridMemories(allItems, opts = {}, ranker = rankByBm25) {
+  // An explicitly supplied scorer keeps the original callback-based selection path.
+  if (ranker !== rankByBm25) return selectWithRanker(allItems, opts, ranker);
+  const list = Array.isArray(allItems) ? allItems : [];
+  const limit = Math.max(0, Number(opts.limit) || 12);
+  if (!list.length || limit <= 0) return [];
+  const isPinned = typeof opts.isPinned === 'function' ? opts.isPinned : (x) => Boolean(x?.pinned);
+  const getTime = typeof opts.getTime === 'function' ? opts.getTime : (x) => x?.updatedAt ?? x?.createdAt ?? 0;
+  const getText = typeof opts.getText === 'function' ? opts.getText : (x) => x?.content ?? x?.text ?? '';
+  const query = String(opts.queryText || '').trim();
+  const overflow = list.length > limit;
+  const keys = new Map();
+  const pins = new Set();
+  // Rows carry identity, pin status, timestamp and text. Do not extract text for
+  // pinned items removed from the scoring pool, or when pins fill every slot.
+  const rows = Array.from(list, (item) => {
+    if (!keys.has(item)) keys.set(item, keys.size + 1);
+    const key = overflow && !item ? 0 : keys.get(item);
+    const pinned = Boolean(isPinned(item));
+    if (overflow && pinned && key) pins.add(key);
+    return [key, pinned, Number(getTime(item)) || 0, ''];
+  });
+  if (pins.size < limit && query && native.hasTokens(query)) {
+    for (let i = 0; i < rows.length; i += 1) {
+      if (!pins.has(rows[i][0])) rows[i][3] = String(getText(list[i]) ?? '');
+    }
+  }
+  return native.selectHybrid(rows, query, limit).map((i) => list[i]);
 }

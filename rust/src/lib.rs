@@ -1,5 +1,6 @@
 //! Pure text ranking and local semantic features.
 pub mod fusion;
+pub mod hybrid;
 pub mod semantic;
 use std::collections::HashMap;
 

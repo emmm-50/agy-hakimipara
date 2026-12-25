@@ -85,8 +85,10 @@ function normalizeEntry(raw) {
 export function createSharedMemoryStore({
   filePath,
   getConfig = () => DEFAULT_SHARED_MEMORY_CONFIG,
-  ranker = rankByBm25,
+  memoryOps = {},
+  ranker = memoryOps.rankByBm25 ?? rankByBm25,
 } = {}) {
+  const select = memoryOps.selectHybridMemories ?? selectHybridMemories;
   if (!filePath) throw new Error('shared-memory filePath is required');
 
   let cache = null;
@@ -388,7 +390,7 @@ export function createSharedMemoryStore({
     });
     if (!visiblePool.length) return '';
 
-    const items = selectHybridMemories(visiblePool, {
+    const items = select(visiblePool, {
       queryText: contextQuery,
       limit: cfg.promptInjectMax,
       getText: (it) => it.content,

@@ -67,3 +67,21 @@ pub fn tokenize_text(text: String) -> Vec<String> {
 pub fn jaccard_bigram(a: String, b: String) -> f64 {
     hakimi_bm25::fusion::jaccard_bigram(&a, &b)
 }
+
+#[napi]
+pub fn select_hybrid(rows: Vec<(u32, bool, f64, String)>, query: String, limit: f64) -> Vec<u32> {
+    use hakimi_bm25::hybrid::{select, Item};
+    let items: Vec<_> = rows
+        .into_iter()
+        .map(|(key, pinned, time, text)| Item {
+            key,
+            pinned,
+            time,
+            text,
+        })
+        .collect();
+    select(&items, &query, limit)
+        .into_iter()
+        .map(|i| i as u32)
+        .collect()
+}
