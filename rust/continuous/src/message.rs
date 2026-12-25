@@ -146,6 +146,19 @@ pub(crate) fn process_with_turn(
 
     // Build the wake snapshot exactly once.
     let snapshot = crate::chain::snapshot(input, cuts);
+    if input["delivered"] == false {
+        // Planning a snapshot does not authorize receipts until delivery succeeds.
+        return Value::Object(Map::from_iter([
+            ("blocked".into(), Value::Bool(false)),
+            ("snapshot".into(), snapshot),
+            ("direct".into(), Value::Null),
+            ("markedCount".into(), Value::from(0)),
+            (
+                "state".into(),
+                original_state(unread_seq_values, last_read_through_seq, st),
+            ),
+        ]));
+    }
 
     // Collect only actually displayed messages: messages + recent + non-preview trigger.
     let mut visible: Vec<&Value> = Vec::new();

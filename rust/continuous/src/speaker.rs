@@ -108,35 +108,29 @@ fn pick_label_raw<'a>(
         .filter(|v| js_truthy(v))
 }
 
-/// Evaluates a configured speaker wake rule.
-///
-/// Returns `None` if `id` has no finite entry in `wake.speakerProbabilities`.
-/// Returns `Some((reason, next_speaker_wake_batch))` when configured.
-pub fn choose(
+fn resolve_policy(
     input: &Value,
+    st: &Value,
     id: &str,
     related: bool,
-    directed: bool,
-) -> Option<(Option<String>, Value)> {
+    base_probability: f64,
+) -> Option<hakimi_bm25::wake::SpeakerWakePolicy> {
     let wake = input.get("wake");
-    let base_probability = configured_speaker_probability(wake, id)?;
-
-    let st = input.get("st");
     let now = num(input.get("now"));
     let before_seq = match input.get("triggerSeq") {
         Some(Value::Null) => 0.0,
         Some(v) => js_to_number(v),
-        None => match st.and_then(|s| s.get("lastUnreadSeq")) {
+        None => match st.get("lastUnreadSeq") {
             Some(Value::Null) | None => 0.0,
             Some(v) => js_to_number(v),
         },
     };
 
-    let last_sent = last_self_sent_at_ms(&input["st"]);
+    let last_sent = last_self_sent_at_ms(st);
     let warm_at = if related {
         last_sent
     } else {
-        st.and_then(|s| s.get("recentMessages"))
+        st.get("recentMessages")
             .and_then(Value::as_array)
             .and_then(|list| {
                 list.iter().rev().find(|m| {
@@ -153,10 +147,8 @@ pub fn choose(
             })
     };
 
-    let activity = st
-        .and_then(|s| s.get("speakerActivity"))
-        .and_then(|m| m.get(id));
-    let policy = speaker_wake_policy(&SpeakerWakePolicyInput {
+    let activity = st.get("speakerActivity").and_then(|m| m.get(id));
+    speaker_wake_policy(&SpeakerWakePolicyInput {
         base_probability,
         related_probability: opt_num(
             wake.and_then(|w| w.get("speakerRelatedProbabilities"))
@@ -187,7 +179,31 @@ pub fn choose(
         now,
         related,
         warm_at,
-    });
+    })
+}
+
+pub(crate) fn policy_streak(input: &Value, st: &Value, id: &str) -> f64 {
+    configured_speaker_probability(input.get("wake"), id)
+        .and_then(|base| resolve_policy(input, st, id, false, base))
+        .map_or(0.0, |policy| policy.streak)
+}
+
+/// Evaluates a configured speaker wake rule.
+///
+/// Returns `None` if `id` has no finite entry in `wake.speakerProbabilities`.
+/// Returns `Some((reason, next_speaker_wake_batch))` when configured.
+pub fn choose(
+    input: &Value,
+    id: &str,
+    related: bool,
+    directed: bool,
+) -> Option<(Option<String>, Value)> {
+    let wake = input.get("wake");
+    let base_probability = configured_speaker_probability(wake, id)?;
+
+    let st = input.get("st");
+    let now = num(input.get("now"));
+    let policy = resolve_policy(input, &input["st"], id, related, base_probability);
 
     let label = if policy.is_some() {
         sanitize_display_name(pick_label_raw(wake, input.get("event"), id))

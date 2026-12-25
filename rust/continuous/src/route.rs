@@ -199,13 +199,10 @@ pub fn decide(input: &Value) -> (Option<String>, bool, bool, Value) {
         });
         crate::speaker::sanitize_display_name(raw)
     };
-    let post_input = PostSpeakerInput {
+    let mut post_input = PostSpeakerInput {
         any_message: tr.and_then(|t| t.get("anyMessage")).is_some_and(js_truthy),
         question: tr.and_then(|t| t.get("question")).is_some_and(js_truthy),
-        directed_at_ai: Some(
-            turn.and_then(|t| t.get("directedAtAi"))
-                .is_some_and(js_truthy),
-        ),
+        directed_at_ai: turn.and_then(|t| t.get("directedAtAi")).map(js_truthy),
         speaker_id,
         speaker_ids,
         speaker_display,
@@ -217,7 +214,12 @@ pub fn decide(input: &Value) -> (Option<String>, bool, bool, Value) {
             .and_then(Value::as_f64)
             .filter(|r| r.is_finite()),
     };
-    let reason = match decide_post_speaker(&post_input) {
+    let mut decision = decide_post_speaker(&post_input);
+    if matches!(decision, PostSpeakerDecision::NeedDirectedAtAi) {
+        post_input.directed_at_ai = Some(crate::address::directed_at_ai(&pre_input.plain_content));
+        decision = decide_post_speaker(&post_input);
+    }
+    let reason = match decision {
         PostSpeakerDecision::Return(reason) => reason,
         PostSpeakerDecision::NeedDirectedAtAi | PostSpeakerDecision::NeedRandom => None,
     };

@@ -71,7 +71,31 @@ fn related(input: &Value) -> Value {
 
 pub(crate) fn append(input: &mut Value) -> bool {
     input["related"] = related(input);
-    ingest::append(input)
+    if !ingest::append(input) {
+        return false;
+    }
+
+    // Use only the verified, stored source. A caller-supplied focus cannot
+    // select another person's history or override the private-chat boundary.
+    let st = &input["st"];
+    let source = st["unread"].as_array().and_then(|items| items.last());
+    let focus = source
+        .and_then(|msg| {
+            msg["relatedSpeaker"]["id"]
+                .as_str()
+                .or_else(|| msg["userId"].as_str())
+        })
+        .filter(|id| {
+            group(input)
+                && speaker::configured_speaker_probability(input.get("wake"), id)
+                    .is_some_and(|probability| probability > 0.0)
+        });
+    let first_wake = !js_truthy(&st["bootstrapSent"]);
+    input["focusId"] = Value::from(focus);
+    if input.get("includeRecent").is_none() {
+        input["includeRecent"] = Value::Bool(first_wake);
+    }
+    true
 }
 
 pub(crate) fn turn(input: &Value, stored: bool, cuts: &mut PreviewCuts<'_>) -> Value {
@@ -133,6 +157,11 @@ pub(crate) fn sent_records(input: &Value, turn: &Value, cuts: &mut PreviewCuts<'
 
 pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Value>) -> Value {
     let mut st = input["st"].take();
+    let result = &turn["result"];
+    let delivered = result["blocked"] == false && input["delivered"] != false;
+    if delivered {
+        crate::activity::apply(&input, &mut st, &turn);
+    }
     if !turn.is_null() {
         if turn["reason"] == "bootstrap" {
             st["bootstrapSent"] = true.into();
@@ -143,11 +172,10 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
         if js_truthy(&st["postMuteWaitExplicitAt"]) && turn["postMuteWaitExplicitAt"] == false {
             st["postMuteWaitExplicitAt"] = false.into();
         }
-        if turn["outcome"]["countChanged"] == true {
+        if delivered && turn["outcome"]["countChanged"] == true {
             st["wakeConfig"]["noActionCount"] = turn["outcome"]["noActionCount"].clone();
         }
     }
-    let result = &turn["result"];
     if !sent.is_empty() {
         if let Some(recent) = st["recentMessages"].as_array_mut() {
             recent.extend(sent);
@@ -159,7 +187,7 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
     } else if result["direct"]["kind"] == "silent" {
         st["lastActionAt"] = input["now"].clone();
     }
-    if let Some(state) = result.get("state").filter(|_| result["blocked"] == false) {
+    if let Some(state) = result.get("state").filter(|_| delivered) {
         for key in ["lastReadThroughSeq", "modelSeenSeqs", "shownContextSeqs"] {
             st[key] = state[key].clone();
         }

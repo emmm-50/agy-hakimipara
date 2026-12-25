@@ -1,4 +1,6 @@
 //! Local message and snapshot processing. One complete JSON request per call.
+mod activity;
+mod address;
 mod budget;
 mod chain;
 mod delay;

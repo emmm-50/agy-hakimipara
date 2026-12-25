@@ -51,10 +51,12 @@ pub(crate) fn process_routed(
             let (plan, outcome) = if blocked {
                 (Value::Null, Value::Null)
             } else {
-                (
-                    crate::delay::plan(input, &reason),
-                    crate::finish::plan(input, &turn, &result),
-                )
+                let outcome = if input["delivered"] == false {
+                    Value::Null
+                } else {
+                    crate::finish::plan(input, &turn, &result)
+                };
+                (crate::delay::plan(input, &reason), outcome)
             };
             (Value::String(reason), plan, result, outcome)
         }

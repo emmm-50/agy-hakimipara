@@ -141,9 +141,17 @@ pub fn plan(input: &Value, reason: &str) -> Value {
         None => "",
     };
 
-    let role_call = input
-        .get("roleCall")
-        .is_some_and(|v| v.as_bool() == Some(true));
+    let role_call = input.get("roleCall").map(js_truthy).unwrap_or_else(|| {
+        reason.starts_with("keyword:")
+            && msg.is_some_and(|m| {
+                crate::address::role_call(
+                    plain,
+                    input["sessionRole"].as_str().unwrap_or(""),
+                    js_truthy(&m["replyToMessageId"]),
+                    js_truthy(&m["quoteTargetIsSelf"]),
+                )
+            })
+    });
     let direct = key.starts_with("private:")
         || is_directed_wake_reason(reason)
         || reason == "bootstrap"

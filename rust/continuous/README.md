@@ -1,5 +1,7 @@
 # C 路径 · 本地连续 JSONL
 
+上层只能提供已获授权的合成输入。当前程序只读写标准输入输出，不启动服务，不连接真实会话。
+
 从独立副本根目录构建。本机隔离目录已缓存 x86_64 Linux 所需依赖。包有自己的锁文件，复用上层 Rust 核心，不加载 Node 或连接服务。
 
 ```sh
@@ -34,12 +36,16 @@
 
 ### 输入
 
-- `key`、`st`、`triggerSeq` 对应同一会话和已入队消息。`event` 提供发送者、身份和消息段，`selfUserId`、`selfNickname` 标识自己。上层解析引用目标 `quoteTargetIsSelf`、关联发言人 `related`（含 `id` 和 `directed`，无关联可省略）、`turn.directedAtAi` 和点名判断 `roleCall`，并提供 `muted`、`replayed`。
+- `key`、`st`、`triggerSeq` 对应同一会话和已入队消息。`event` 提供发送者、身份和消息段，`selfUserId`、`selfNickname` 标识自己。上层解析引用目标 `quoteTargetIsSelf`、关联发言人 `related`（含 `id` 和 `directed`，无关联可省略），并提供 `muted`、`replayed`。
 - `st.wakeConfig` 提供会话触发规则，`wake` 提供发言人概率、别名及时间窗口等配置。快照沿用 `context`、`includeRecent`、`canReadUnread` 和 `canReadRecent`。回放固定 `now`、`turn.turnStart`（毫秒）与 `randomRoll`（[0, 1)）。实时调用时应由上层按实际时钟和随机抽样给值，不能沿用样例常量。
 - `turn.plain`、`turn.mode`、`turn.threshold` 用于判断静默。`turn.events` 数组按顺序提供 `turn/start`、`assistant/message`、工具事件和 `turn/end`，轮次号在 `data.turn`，正文在 `data.message.content`，结束原因在 `data.reason.kind`。数组存在时从已结束的轮次收集文本，直出分类前将 Markdown 转成纯文本，收集结果覆盖 `turn.completed` 和 `turn.finalText`，省略数组时可直接提供这两项。路由计算覆盖 `turn.reason`、`turn.isDirect`。
 - `turn.sentMessages` 是上层确认已发出的直出文本数组，优先于 `turn.sent`。失败传空数组，部分成功仅传已发部分。缺省时兼容布尔值 `turn.sent=true`，表示候选直出消息均已发出。工具发送成功单独传 `turn.sendToolSucceeded`。工具事件本身不能代替发送确认。
 
+`event` 和 `incoming` 均可显式指定 `turn.directedAtAi` 和 `roleCall`，传 false 也生效。省略前者时，仅在提问触发规则需要时使用未裁剪的 `turn.plain` 判断。省略后者时，关键词触发可根据 `sessionRole`、对应消息正文及引用对象判断点名，决定是否采用直接唤醒的等待窗口。
+
 ### 输出与回执
+
+根字段 `delivered` 表示本轮提示是否已投递，省略时沿用已投递的回放语义。它与本轮回复的发送确认 `turn.sent` 不同。显式传 `delivered=false` 时仍可计算快照与延迟计划，但不按已展示处理，不直出，不确认已读，不更新发言人活动或无行动计数。此时 `direct` 和 `outcome` 为 null，`markedCount` 为 0。
 
 顶层返回 `reason`、`isDirect`、`postMuteWaitExplicitAt`、`speakerWakeBatch` 和以下三项。未唤醒时 `reason` 和三项均为 null。静默拦截时 `result.blocked=true`，`plan` 与 `outcome` 均为 null。
 
@@ -61,7 +67,9 @@
 
 输入 `st` 是本条消息**尚未入队**时的状态，包含会话已有的未读、近期消息、读水位、`bootstrapSent` 和唤醒配置。`seenMessageIds` 是按插入顺序排列的 `会话键:消息ID` 字符串数组。非空消息 ID 同时检查此数组和本会话近期记录，新增后最多保留 500 个去重键。空 ID 可重复入队。
 
-上层传入解析后的 `event`、`textContent`、`turn.plain`、`isOwner`、`ownerQQ`、结构化 `media` 和已核验的 `forwardIds`。可选 `quote` 必须由上层确认同群，含 `messageId`、`userId`、`sender`、`text`。本入口先匹配引用或 @，再匹配正文别名，算出 `related`。多位发言人同时符合条件时，沿用 JS 的 `Object.keys(wake.speakerAliases)` 顺序。规范数组索引键（0 至 4294967294）按数值升序排在前面，其余键（包括更大的 QQ 号）按传入顺序匹配。上层仍提供 `quoteTargetIsSelf`、`turn.directedAtAi`、`roleCall`、暂停和禁言状态，以及实际轮次与发送结果。
+上层传入解析后的 `event`、`textContent`、`turn.plain`、`isOwner`、`ownerQQ`、结构化 `media` 和已核验的 `forwardIds`。可选 `quote` 必须由上层确认同群，含 `messageId`、`userId`、`sender`、`text`。本入口先匹配引用或 @，再匹配正文别名，算出 `related`。多位发言人同时符合条件时，沿用 JS 的 `Object.keys(wake.speakerAliases)` 顺序。规范数组索引键（0 至 4294967294）按数值升序排在前面，其余键（包括更大的 QQ 号）按传入顺序匹配。上层仍提供 `quoteTargetIsSelf`、暂停和禁言状态，以及本轮的合成事件与发送确认。
+
+入队成功后只在群聊计算 `focusId`，优先取已确认的关联发言人，否则取入库消息作者。其配置概率须大于 0。私聊不聚焦。省略 `includeRecent` 时，首次唤醒包含近期历史，已完成首次唤醒的会话默认省略；冷场聚焦仍可按读取权限补入相关前情。投递确认且未被静默规则拦截时，根据唤醒原因更新聚焦、本人概率唤醒和关联发言人的时间及沉默退避。收尾仅在计数变化时更新 `st.wakeConfig.noActionCount`，配置重置由上层处理。
 
 响应含 `stored`、`st`、`seenMessageIds`、`related`、`turn`。重复或无效输入返回 `stored=false`。暂停、群禁言或首次仅 @全体时仍可入队，`turn` 为 null。普通首次唤醒可返回 `bootstrap`。进入事件计算后，`turn` 为上述 `event` 响应，静默拦截看 `turn.result.blocked`。
 
@@ -74,6 +82,12 @@
 [固定输入](../perf/2026-12-25-abc.jsonl) 首行只有 `base`，后续各行是 `id` 和 `patch`。每例均在原始 base 的独立副本上按 RFC 7396 合并 patch，对象按字段递归，null 删除键，数组整体替换。只将合并后的完整请求发给进程，不传 id、base 或 patch 包装。JS 对照需将 `st.modelSeenSeqs` 和 `st.shownContextSeqs` 转回 Set，并固定 `TZ=Asia/Shanghai` 与输入时钟。
 
 基线 `b0063e7` 的原 JS 纯函数与 C 比较了 12 个快照和 16 个消息请求，解析 JSON 后一致。基础状态有 12 条未读、36 条历史，含重叠记录；预算 3800 个 UTF-16 码元，显示上限为 12 条未读和 4 条近期消息。低预算预览水位 32、断点水位 28，对应标读 8 条与 4 条。发送成功及静默标记各确认 12 条，失败、拦截和工具已发各确认 0 条。
+
+## 行为验收范围
+
+本次原 JS（A）、Node + N-API（B）和独立 Rust（C）共对照 249 组合成请求，离线纯函数结果及约定的 JSON 状态均一致。57 组固定输入含 12 组快照、16 组消息、12 组事件和 17 组入站请求。另 192 组一次性变化输入覆盖 UTF-16 边界、预算裁剪、重放、角色称呼、本人及关联发言人、展示与已读回执等，未另存为固定数据。
+
+另测 `delivered=false`，新消息仍入队，保留 5 条未读，已读水位保持 24，未产生新回执或发送记录。本轮未与实际网关、模型、数据库或定时器联调，不据此推断线上行为或性能。
 
 ## 输入边界
 
