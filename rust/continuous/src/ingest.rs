@@ -78,7 +78,7 @@ fn sender(event: &Value, group: bool) -> String {
     }
 }
 
-fn push_bounded(slot: &mut Value, item: Value, limit: f64, default: usize) {
+pub(crate) fn push_bounded(slot: &mut Value, item: Value, limit: f64, default: usize) {
     let max = if limit.is_nan() || limit == 0.0 {
         default
     } else {
@@ -92,7 +92,7 @@ fn push_bounded(slot: &mut Value, item: Value, limit: f64, default: usize) {
     items.drain(..items.len().saturating_sub(max));
 }
 
-fn mention_topics(topics: &mut Value, plain: &str, now: &Value) {
+pub(crate) fn mention_topics(topics: &mut Value, plain: &str, now: &Value) {
     let Some(topics) = topics.as_array_mut() else {
         return;
     };

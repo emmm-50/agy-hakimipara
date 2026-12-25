@@ -180,3 +180,7 @@ prepare 时显式传 send 对象，可指定 burstEnabled、burstMaxMessages、m
 仅 `--sessions --history-db 文件名` 下按 key 隔离读写。addFact、archiveFact、restoreFact 需 canAppendMemory=true，recallFacts 需 canRecallFacts=true。若当前有活动回合，操作还要带相同 turnId，并与 prepare 权限求交。appendMemory 显式传 persistFact=true 可在成功时联动写库。prepare 的 contextRequest.recallFacts=true 仅在根部具备 canRecallFacts 时注入，权限不足不会回退至外部 sqliteMemory。可显式启用 localVector 本地向量通道，不调用模型服务。
 
 临时库验证同内容合并、异群无结果、归档后不返回、恢复后可注入，且无权限时伪造的预拼接文本未出现在结果。该隔离表不导入既有生产库，也未覆盖原引擎的全部维护操作。
+
+## 合成会话通知
+
+`--sessions` 的 notice 读取经过授权且匹配 key 的 event。禁言会清理唤醒队列、取消尚无候选的回合，禁言中普通消息仍记录。解禁保留等待显式点名。撤回在 unread 和 recentMessages 中原位替换为占位，保留序号，不改写独立 L0 历史。拍一拍与新人入群按当前策略和忙碌状态排队，欢迎模板仅返回候选。已实测回合期间拍一拍 queued、撤回替换、禁言后旧回合拒绝及解禁后等待点名。

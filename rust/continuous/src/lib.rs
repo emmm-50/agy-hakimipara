@@ -22,6 +22,7 @@ mod incoming;
 mod ingest;
 mod js;
 mod message;
+mod notice;
 mod outbound;
 mod plain;
 mod recall;

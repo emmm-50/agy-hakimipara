@@ -33,6 +33,10 @@ impl Flight {
             && !self.expired(now)
     }
 
+    pub(crate) fn awaiting_confirmation(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(crate) fn expired(&self, now: i64) -> bool {
         now >= self.started.saturating_add(TTL)
     }

@@ -151,6 +151,7 @@ impl Sessions {
     ) -> serde_json::Result<String> {
         let owner = self.owner.as_ref().map(|(db, _)| db);
         let db = owner.or(db);
+        let notice = crate::notice::handles(input["op"].as_str().unwrap_or_default());
         let fact = matches!(
             input["op"].as_str(),
             Some("addFact" | "archiveFact" | "restoreFact" | "recallFacts")
@@ -161,7 +162,8 @@ impl Sessions {
                 input["op"].as_str(),
                 Some("prepare" | "complete" | "confirm" | "cancel")
             );
-        if !fact
+        if !notice
+            && !fact
             && !staged
             && !matches!(
                 input["op"].as_str(),
@@ -200,7 +202,12 @@ impl Sessions {
         {
             return reject("session_denied");
         }
-        let redact = input["canSendMessage"] == false
+        if notice {
+            if let Some(policy) = self.policies.get(&key) {
+                input["policy"] = policy.clone();
+            }
+        }
+        let mut redact = input["canSendMessage"] == false
             || input["sessionAllowed"] == false
             || input["enabled"] == false
             || crate::incoming::paused(&input);
@@ -325,12 +332,23 @@ impl Sessions {
             }
         };
 
+        if key.starts_with("group:") {
+            if let Some(until) = input["st"]["mutedUntil"].as_f64().filter(|n| *n > 0.) {
+                if until > now as f64 {
+                    input["muted"] = true.into();
+                    input["canSendMessage"] = false.into();
+                    redact = true;
+                } else {
+                    input["st"]["mutedUntil"] = 0.into();
+                }
+            }
+        }
         let expired = flight.as_ref().is_some_and(|f| f.expired(now));
         if expired {
             flight.take().unwrap().abandon(&mut input["st"]);
         }
         if flight.is_some() && !staged {
-            if input["op"] != "enqueue" {
+            if !notice && input["op"] != "enqueue" {
                 return reject("session_busy");
             }
             input["busy"] = json!({"promptRunning":true});
@@ -374,7 +392,16 @@ impl Sessions {
         let explicit = input["turn"]["hadExplicitWakeConfig"] == true
             || input["turn"]["hadExplicitMarkRead"] == true;
         let delivered = input["delivered"] != false;
-        let (mut output, new_escapes) = if expired && staged {
+        let (mut output, new_escapes) = if notice {
+            let mut response = crate::notice::process(&mut input);
+            if response["action"] == "muted"
+                && flight.as_ref().is_some_and(|f| !f.awaiting_confirmation())
+            {
+                flight.take().unwrap().abandon(&mut input["st"]);
+            }
+            response["st"] = input["st"].take();
+            (response, vec![])
+        } else if expired && staged {
             (
                 json!({"st":input["st"].take(),"error":"turn_expired"}),
                 vec![],
