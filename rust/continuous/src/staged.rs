@@ -19,6 +19,7 @@ pub(crate) struct Flight {
     exposure: Option<Value>,
     through: i64,
     pending: Option<(Value, Value)>,
+    send_plan: Value,
     marked: bool,
     configured: bool,
 }
@@ -49,6 +50,9 @@ impl Flight {
     }
 
     pub(crate) fn abandon(&self, st: &mut Value) {
+        if !self.send_plan.is_null() {
+            crate::outbound::rollback(st, &self.send_plan, 0);
+        }
         if self.exposure.is_some() {
             if let Some(times) = st["wakeTimes"].as_array_mut() {
                 if let Some(pos) = times.iter().rposition(|v| v.as_i64() == Some(self.started)) {
@@ -89,6 +93,7 @@ fn prepare(mut input: Value, now: i64, active: &mut Option<Flight>) -> Result<Ou
     let mut basis =
         json!({"directReplyEnabled":enabled,"canSendMessage":input["canSendMessage"]!=false});
     for field in [
+        "send",
         "wake",
         "context",
         "focusId",
@@ -138,6 +143,7 @@ fn prepare(mut input: Value, now: i64, active: &mut Option<Flight>) -> Result<Ou
         exposure: Some(patch),
         through,
         pending: None,
+        send_plan: Value::Null,
         marked: false,
         configured: false,
     });
@@ -250,6 +256,9 @@ pub(crate) fn run(
             model["hadExplicitWakeConfig"] = true.into();
         }
         model["turnStart"] = f.started.into();
+        if f.basis["send"].is_object() {
+            model["maxBubbles"] = crate::outbound::max_bubbles(&f.basis["send"]).into();
+        }
         let direct = if f.basis["directReplyEnabled"] == true {
             message::classify(&input, &model)
         } else {
@@ -258,17 +267,23 @@ pub(crate) fn run(
         (model, direct)
     };
     let may_send = f.basis["canSendMessage"] == true && input["canSendMessage"] != false;
-    let candidate = if !may_send && !confirm && candidate["kind"] == "reply" {
-        Value::Null
-    } else {
-        candidate
-    };
+    let mut candidate = candidate;
+    if !confirm {
+        f.send_plan =
+            crate::outbound::reserve(&mut input, &f.basis["send"], &mut candidate, now, may_send);
+        if !may_send && candidate["kind"] == "reply" {
+            candidate = Value::Null;
+        }
+    }
     let done = confirmed(&mut model, &candidate)?;
     if confirm && !done {
         return Err("invalid_confirmation");
     }
     f.expose(&mut input["st"]);
     let mut turn = json!({"reason":f.reason,"isDirect":f.direct,"result":{"blocked":false,"direct":candidate,"markedCount":0}});
+    if !confirm && !f.send_plan.is_null() {
+        turn["result"]["sendPlan"] = f.send_plan.clone();
+    }
     if model["usage"].is_object() {
         turn["usage"] = crate::audit::usage(&model["usage"], &model["model"]);
     }
@@ -291,14 +306,18 @@ pub(crate) fn run(
     }
     input["turn"] = model;
     let sent = message::confirmed_messages(&input["turn"], &candidate);
-    if !sent.is_empty() || candidate["kind"] == "silent" {
+    let sent_count = sent.len();
+    if !f.send_plan.is_null() {
+        crate::outbound::rollback(&mut input["st"], &f.send_plan, sent_count);
+    }
+    if sent_count > 0 || candidate["kind"] == "silent" {
         let st = input["st"].as_object();
         let (count, state) = message::acknowledge(
             &input,
             f.through,
             &message::raw_seq_array(st, "shownContextSeqs"),
             &message::raw_seq_array(st, "modelSeenSeqs"),
-            sent.len(),
+            sent_count,
         );
         turn["result"]["markedCount"] = count.into();
         turn["result"]["state"] = state;

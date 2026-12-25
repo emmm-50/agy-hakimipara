@@ -394,9 +394,9 @@ impl Sessions {
         };
         let encoded = crate::encode(wire.as_ref().unwrap_or(&output), escapes.clone())?;
         let saved = Saved::capture(tool_state.unwrap_or_else(|| output["st"].take()), &escapes);
-        if owner
-            .is_some_and(|db| session_store::save(db, &key, &saved.state, &saved.tails).is_err())
-        {
+        if owner.is_some_and(|db| {
+            session_store::save(db, &key, &saved.state, &saved.tails, flight.as_ref()).is_err()
+        }) {
             return reject("history_failed");
         }
         if tx.is_some_and(|t| t.commit().is_err()) {

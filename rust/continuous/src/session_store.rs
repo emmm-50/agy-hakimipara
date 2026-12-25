@@ -278,12 +278,22 @@ fn split_tail(msg: &Value) -> bool {
             .is_some_and(|s| s.encode_utf16().count() == 199)
 }
 
-pub(crate) fn save(db: &Connection, key: &str, st: &Value, tails: &[(usize, u16)]) -> Result<()> {
+pub(crate) fn save(
+    db: &Connection,
+    key: &str,
+    st: &Value,
+    tails: &[(usize, u16)],
+    active: Option<&crate::staged::Flight>,
+) -> Result<()> {
     check_key(key)?;
     if !st.is_object() {
         return Err(Error::InvalidParameterName("st".into()));
     }
     let mut snapshot = durable(key, st);
+    // A restart cannot resume an active turn or its provisional rate reservations.
+    if let Some(flight) = active {
+        flight.abandon(&mut snapshot);
+    }
     // Bind the unit to the retained message, not its pre-eviction position.
     if !tails.is_empty() {
         let recent = st["recentMessages"].as_array().unwrap();

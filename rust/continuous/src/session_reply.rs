@@ -50,6 +50,9 @@ pub(crate) fn compact(output: &Value) -> Value {
         let mut decision = pick(turn, &["reason", "isDirect", "plan", "outcome", "usage"]);
         if result.is_object() {
             decision["blocked"] = result["blocked"].clone();
+            if let Some(plan) = result.get("sendPlan") {
+                decision["sendPlan"] = plan.clone();
+            }
             // Proposed messages do not imply a send. Only outcome.turnReplied
             // reports the turn outcome; it may also reflect a tool reply.
             decision["direct"] = if result["direct"].is_object() {

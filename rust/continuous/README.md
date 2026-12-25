@@ -170,3 +170,7 @@
 prepare 和 complete 之间可凭同 key 和 turnId 调用 getUnread、getRecent、markRead、setWakeConfig、appendMemory。相应的 canReadUnread、canReadRecent、canMarkRead、canSetWakeConfig、canAppendMemory 须在 prepare 和调用时均为 true。工具只返回操作结果，不返回内部 st。markRead 省略 throughSeq 时最多确认已展示的连续水位，仅双方明确开启 allowLegacyMarkAll 才使用旧的全部标读。定制版 preSleepWaitEnabled 默认关闭。
 
 实测准备后新增 30，直接标读 30 被拒，按 afterSeq=29 补拉后可确认 30。完成回合保留工具更新。未授权发送的一次性回合不能用自报的 sentMessages 标读。已发候选在撤权后追认只返回关联标识、状态和回执。
+
+## 可选的分条和发送限额
+
+prepare 时显式传 send 对象，可指定 burstEnabled、burstMaxMessages、maxMessageChars、maxSendPerMinute、maxSendPerHour 和间隔范围。complete 的 turn.result.sendPlan 给出本次候选和相邻间隔。它只预占限额，不执行发送。可信上层可通过 send.auditAllowed=false 或 complete 的 auditAllowed=false 拒绝。确认须按实际规划后的候选校验。已验证两条间隔 420 毫秒时只确认第二条，sendTimes 从两项回退到一项。未确认即退出时，重新打开同一隔离库不承接该次预占。
