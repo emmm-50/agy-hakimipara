@@ -1,12 +1,15 @@
 //! Process-local state for the explicit JSONL sessions mode.
-use crate::js::{js_to_string, js_trim, num, num_json};
+use crate::js::{js_to_string, js_trim};
+pub(crate) use crate::wake_config::initial;
 use crate::PreviewCuts;
+use crate::{session_store, wake_config};
 use hakimi_bm25::receipt::MAX_SAFE_INTEGER;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 
 #[derive(Default)]
 pub struct Sessions {
+    owner: Option<(rusqlite::Connection, std::fs::File)>,
     states: HashMap<String, Saved>,
     seen: VecDeque<String>,
 }
@@ -18,55 +21,6 @@ fn canonical(raw: &str) -> Option<String> {
     }
     let n = digits.parse::<u64>().ok()?;
     (n > 0 && n <= MAX_SAFE_INTEGER as u64).then(|| format!("{kind}:{n}"))
-}
-
-fn initial(wake: &Value) -> Value {
-    let setting = |field: &str, fallback: f64| {
-        let n = num(wake.get(field));
-        if n.is_nan() || n == 0. {
-            fallback
-        } else {
-            n
-        }
-    };
-    let active = wake["defaultMode"] == "active";
-    let keywords: Vec<_> = wake["recommendedKeywords"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|v| {
-            if v.is_null() {
-                "null".into()
-            } else {
-                js_to_string(v)
-            }
-        })
-        .collect();
-    let config = json!({
-        "mode":if active {"active"} else {"diving"}, "infinite":true, "sleepUntil":null,
-        "triggers":{
-            "atMention":wake["recommendedAtMention"] != false,
-            "nameMention":wake["recommendedNameMention"] != false,
-            "speakerIds":[], "keywords":keywords,
-            "question":wake["recommendedQuestion"] != false,
-            "poke":wake["recommendedPoke"] != false, "anyMessage":active,
-            "probability":num_json(setting("recommendedProbability",0.).clamp(0.,1.))
-        },
-        "batchWindowMs":num_json(setting("batchWindowMs",8000.).max(1000.)),
-        "directBatchWindowMs":num_json(setting("directBatchWindowMs",1500.).clamp(300.,8000.)),
-        "lastWakeAt":0, "wakeCount":0, "noActionCount":0, "confirmedAt":0, "confirmedBy":"default"
-    });
-    json!({
-        "wakeConfig":config, "recentMessages":[], "unread":[], "lastWakeReason":"",
-        "lastAiReplyAt":0, "lastActionAt":0, "bootstrapSent":false,
-        "wakeTimes":[], "sendTimes":[], "stickerCollectTimes":[],
-        "pendingWakeTimer":null, "pendingWakeFirstAt":0, "sleepTimer":null,
-        "replyCheckTimer":null, "proactiveTimer":null, "rateLimitRetryTimer":null,
-        "lastIncomingAt":0, "preSleepWaitSatisfiedAt":0, "preSleepWaitObservedAt":0,
-        "preSleepWaitAccumMs":0, "lastUnreadSeq":0, "lastReadThroughSeq":0,
-        "modelSeenSeqs":[], "activeTopics":[], "pendingThoughts":[], "memberImpressions":{},
-        "mutedUntil":0, "postMuteWaitExplicitAt":false
-    })
 }
 
 fn bound_to(value: &Value, key: &str) -> bool {
@@ -168,11 +122,24 @@ fn reject(code: &str) -> serde_json::Result<String> {
 }
 
 impl Sessions {
+    // Keep the lock for the lifetime of this in-memory owner. SQLite alone
+    // serializes writers but cannot invalidate another process's stale state.
+    pub fn persistent(db: rusqlite::Connection) -> Result<Self, Box<dyn std::error::Error>> {
+        let lock = std::fs::File::open(db.path().ok_or("missing database path")?)?;
+        lock.try_lock()?;
+        session_store::init(&db)?;
+        Ok(Self {
+            owner: Some((db, lock)),
+            ..Self::default()
+        })
+    }
     pub fn process(
         &mut self,
         mut input: Value,
         db: Option<&rusqlite::Connection>,
     ) -> serde_json::Result<String> {
+        let owner = self.owner.as_ref().map(|(db, _)| db);
+        let db = owner.or(db);
         if !matches!(
             input["op"].as_str(),
             Some(
@@ -210,42 +177,68 @@ impl Sessions {
         {
             return reject("invalid_request");
         }
+        let now = input["now"].as_f64().unwrap_or_default() as i64;
+        let wake = input["wake"].clone();
+        let compact = input["replyMode"] == "compact";
+        let tx = match owner {
+            Some(db) => db.unchecked_transaction().map(Some),
+            None => crate::history::transaction(&input, db),
+        };
+        let Ok(tx) = tx else {
+            return reject("history_failed");
+        };
         let mut escapes = if let Some(saved) = self.states.get(&key) {
             if input.get("st").is_some() {
                 return reject("state_override");
             }
             saved.restore(&mut input)
         } else {
-            if let Some(seed) = input.get("st") {
-                if !seed.is_object()
-                    || [
-                        "agentToken",
-                        "auth",
-                        "authorization",
-                        "token",
-                        "credentials",
-                        "apiKey",
-                        "lastInjectedAgentToken",
-                        "sessionId",
-                        "seenMessageIds",
-                        "conversations",
-                        "readyWake",
-                    ]
-                    .iter()
-                    .any(|&f| seed.get(f).is_some())
-                    || ["unread", "recentMessages"].iter().any(|&f| {
-                        seed.get(f).is_some_and(|v| {
-                            v.as_array()
-                                .is_none_or(|items| items.iter().any(|m| !bound_to(m, &key)))
-                        })
-                    })
-                {
-                    return reject("invalid_seed");
+            let stored = match owner {
+                Some(db) => match session_store::load(db, &key, now) {
+                    Ok(st) => st,
+                    Err(_) => return reject("history_failed"),
+                },
+                None => None,
+            };
+            if let Some((mut state, tails)) = stored {
+                if input.get("st").is_some() {
+                    return reject("state_override");
                 }
+                session_store::apply_wake(&mut state, &wake);
+                wake_config::ensure(&mut state, &wake, &key, now);
+                Saved { state, tails }.restore(&mut input)
             } else {
-                input["st"] = initial(&input["wake"]);
+                if let Some(seed) = input.get("st") {
+                    if !seed.is_object()
+                        || [
+                            "agentToken",
+                            "auth",
+                            "authorization",
+                            "token",
+                            "credentials",
+                            "apiKey",
+                            "lastInjectedAgentToken",
+                            "sessionId",
+                            "seenMessageIds",
+                            "conversations",
+                            "readyWake",
+                        ]
+                        .iter()
+                        .any(|&f| seed.get(f).is_some())
+                        || ["unread", "recentMessages"].iter().any(|&f| {
+                            seed.get(f).is_some_and(|v| {
+                                v.as_array()
+                                    .is_none_or(|items| items.iter().any(|m| !bound_to(m, &key)))
+                            })
+                        })
+                    {
+                        return reject("invalid_seed");
+                    }
+                } else {
+                    input["st"] = initial(&input["wake"]);
+                }
+                Vec::new()
             }
-            Vec::new()
         };
 
         let st = &input["st"];
@@ -270,20 +263,37 @@ impl Sessions {
         if let Some(scoped) = id.as_ref().filter(|id| self.seen.contains(id)) {
             input["seenMessageIds"] = json!([scoped]);
         }
-        let Ok(tx) = crate::history::transaction(&input, db) else {
-            return reject("history_failed");
-        };
+        let explicit = input["turn"]["hadExplicitWakeConfig"] == true
+            || input["turn"]["hadExplicitMarkRead"] == true;
+        let delivered = input["delivered"] != false;
         let Ok((mut output, new_escapes)) = crate::process_value(input, db) else {
             return reject("history_failed");
         };
         if !output["st"].is_object() {
             return reject("processing_failed");
         }
+        if delivered && output["turn"]["result"]["blocked"] == false {
+            if output["turn"]["outcome"]["resetWakeConfig"] == true {
+                output["st"]["wakeConfig"] = wake_config::default_config(&wake);
+                output["st"]["bootstrapSent"] = true.into();
+            } else if explicit
+                || output["turn"]["result"]["direct"]["kind"] == "silent"
+                || output["turn"]["outcome"]["turnReplied"] == true
+            {
+                wake_config::ensure(&mut output["st"], &wake, &key, now);
+            }
+        }
         escapes.extend(new_escapes);
         output.as_object_mut().unwrap().remove("seenMessageIds");
         output["key"] = Value::String(key.clone());
-        let encoded = crate::encode(&output, escapes.clone())?;
+        let wire = compact.then(|| crate::session_reply::compact(&output));
+        let encoded = crate::encode(wire.as_ref().unwrap_or(&output), escapes.clone())?;
         let saved = Saved::capture(output["st"].take(), &escapes);
+        if owner
+            .is_some_and(|db| session_store::save(db, &key, &saved.state, &saved.tails).is_err())
+        {
+            return reject("history_failed");
+        }
         if tx.is_some_and(|t| t.commit().is_err()) {
             return reject("history_failed");
         }

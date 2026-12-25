@@ -7,10 +7,13 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut sessions = None;
     let mut path = None;
+    let mut persist = false;
     let invalid = || io::Error::other("invalid arguments");
     while let Some(arg) = args.next() {
         if arg == "--sessions" && sessions.is_none() {
             sessions = Some(hakimi_continuous::Sessions::default());
+        } else if arg == "--persist-sessions" && !persist {
+            persist = true;
         } else if arg == "--history-db" && path.is_none() {
             path = Some(
                 args.next()
@@ -21,10 +24,19 @@ fn main() -> io::Result<()> {
             return Err(invalid());
         }
     }
-    let db = path
+    if persist && (sessions.is_none() || path.is_none()) {
+        return Err(invalid());
+    }
+    let mut db = path
         .map(|p| hakimi_continuous::open_history(std::path::Path::new(&p)))
         .transpose()
         .map_err(|_| io::Error::other("history_open_failed"))?;
+    if persist {
+        sessions = Some(
+            hakimi_continuous::Sessions::persistent(db.take().ok_or_else(invalid)?)
+                .map_err(|_| io::Error::other("session_store_unavailable"))?,
+        );
+    }
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = Vec::new();
