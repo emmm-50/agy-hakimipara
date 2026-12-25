@@ -1,0 +1,10 @@
+[package]
+name = "hakimi-continuous"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+hakimi-bm25 = { path = ".." }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

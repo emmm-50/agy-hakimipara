@@ -1,0 +1,73 @@
+//! Local message and snapshot processing. One complete JSON request per call.
+mod budget;
+mod chain;
+mod js;
+mod message;
+mod view;
+
+use serde_json::Value;
+use std::collections::HashSet;
+
+/// Return encoded JSON because a JS preview may end in an isolated high surrogate.
+pub fn process(input: &Value) -> serde_json::Result<String> {
+    let mut cuts = PreviewCuts {
+        input,
+        escapes: Vec::new(),
+    };
+    let output = if input.get("op").and_then(Value::as_str) == Some("message") {
+        message::process(input, &mut cuts)
+    } else {
+        chain::snapshot(input, &mut cuts)
+    };
+    let mut encoded = serde_json::to_string(&output)?;
+    for (marker, unit) in cuts.escapes {
+        encoded = encoded.replace(marker, &format!("\\u{unit:04x}"));
+    }
+    Ok(encoded)
+}
+
+// Budgeting must count a split surrogate as one code unit. A marker lives only
+// for this request, is absent from all decoded keys and values, and is never
+// exposed outside the JSON encoder. Normal previews need no substitution.
+struct PreviewCuts<'a> {
+    input: &'a Value,
+    escapes: Vec<(char, u16)>,
+}
+
+impl PreviewCuts<'_> {
+    fn slice(&mut self, text: &str, max_units: usize) -> String {
+        let mut remaining = max_units;
+        for (offset, ch) in text.char_indices() {
+            if remaining < ch.len_utf16() {
+                let mut prefix = text[..offset].to_owned();
+                if remaining == 1 {
+                    let high = ch.encode_utf16(&mut [0; 2])[0];
+                    prefix.push(self.marker(high));
+                }
+                return prefix;
+            }
+            remaining -= ch.len_utf16();
+        }
+        text.to_owned()
+    }
+
+    fn marker(&mut self, high: u16) -> char {
+        if let Some(&(marker, _)) = self.escapes.iter().find(|(_, unit)| *unit == high) {
+            return marker;
+        }
+        // serde_json emits private-use characters literally, including inputs
+        // that originally used JSON escapes.
+        let occupied: HashSet<_> = self
+            .input
+            .to_string()
+            .chars()
+            .filter(|c| ('\u{e000}'..='\u{f8ff}').contains(c))
+            .chain(self.escapes.iter().map(|&(c, _)| c))
+            .collect();
+        let marker = ('\u{e000}'..='\u{f8ff}')
+            .find(|c| !occupied.contains(c))
+            .expect("no free BMP preview marker");
+        self.escapes.push((marker, high));
+        marker
+    }
+}
