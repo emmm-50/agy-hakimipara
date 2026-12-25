@@ -16,6 +16,7 @@ struct Output {
     result: String,
     effects: Vec<String>,
     next: Option<i64>,
+    timer: bool,
 }
 impl Output {
     fn due(&mut self, at: i64) {
@@ -31,8 +32,13 @@ impl Output {
         } else {
             &self.result
         };
+        let tag = if self.timer {
+            r#""event":"timer","#
+        } else {
+            ""
+        };
         format!(
-            r#"{{"ok":true,"now":{now},"nextDueAt":{},"result":{result},"effects":[{}]}}"#,
+            r#"{{{tag}"ok":true,"now":{now},"nextDueAt":{},"result":{result},"effects":[{}]}}"#,
             json!(self.next),
             self.effects.join(",")
         )
@@ -51,6 +57,7 @@ pub struct Host {
     limit: usize,
     now: i64,
     cooldown: i64,
+    next: Option<i64>,
 }
 impl Host {
     pub fn new(sessions: Sessions) -> Self {
@@ -65,13 +72,35 @@ impl Host {
             limit: 2,
             now: 0,
             cooldown: 0,
+            next: None,
         }
     }
     pub fn process(&mut self, value: Value, db: Option<&Connection>) -> serde_json::Result<String> {
         match self.handle(value, db) {
-            Ok(out) => Ok(out.render(self.now)),
+            Ok(out) => {
+                self.next = out.next;
+                Ok(out.render(self.now))
+            }
             Err(error) => serde_json::to_string(&json!({"ok":false,"error":error})),
         }
+    }
+    pub fn next_due_at(&self) -> Option<i64> {
+        self.next
+    }
+    pub fn advance_clock(&mut self, now: i64, db: Option<&Connection>) -> Option<String> {
+        // Consume the old deadline before doing work. A failed timer cannot
+        // keep waking the process on the same stale timestamp.
+        self.next.take()?;
+        self.now = self.now.max(now);
+        let mut out = Output {
+            timer: true,
+            ..Default::default()
+        };
+        if self.pump(db, &mut out).is_err() {
+            return Some(r#"{"event":"timer","ok":false,"error":"processing_failed"}"#.into());
+        }
+        self.next = out.next;
+        (!out.effects.is_empty()).then(|| out.render(self.now))
     }
     fn call(&mut self, input: Value, db: Option<&Connection>) -> Result<Reply> {
         let meta=matches!(input["op"].as_str(),Some("toolCall"|"prepare")).then(||json!({"op":input["op"],"now":self.now,"key":input["key"],"tool":{"name":input["tool"]["name"]},"recordUsage":input["recordUsage"]}));
@@ -158,14 +187,7 @@ impl Host {
                 let read = v["request"]["method"] == "GET";
                 out.result = self.console(v, db, &mut out)?;
                 if read {
-                    for at in self.due.values().flatten() {
-                        out.due(*at)
-                    }
-                    for key in &self.keys {
-                        if let Some(f) = self.sessions.flight(key) {
-                            out.due(f.deadline());
-                        }
-                    }
+                    out.next = self.next;
                     return Ok(out);
                 }
             }

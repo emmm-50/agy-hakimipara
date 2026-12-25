@@ -1,3 +1,4 @@
+mod realtime;
 use std::io::{self, BufRead, Write};
 use std::panic;
 
@@ -9,11 +10,14 @@ fn main() -> io::Result<()> {
     let mut host_mode = false;
     let mut path = None;
     let mut persist = false;
+    let mut realtime = false;
     let invalid = || io::Error::other("invalid arguments");
     while let Some(arg) = args.next() {
         if (arg == "--host" || arg == "--sessions") && sessions.is_none() {
             host_mode = arg == "--host";
             sessions = Some(hakimi_continuous::Sessions::default());
+        } else if arg == "--realtime" && !realtime {
+            realtime = true;
         } else if arg == "--persist-sessions" && !persist {
             persist = true;
         } else if arg == "--history-db" && path.is_none() {
@@ -26,7 +30,7 @@ fn main() -> io::Result<()> {
             return Err(invalid());
         }
     }
-    if persist && (sessions.is_none() || path.is_none()) {
+    if realtime && !host_mode || persist && (sessions.is_none() || path.is_none()) {
         return Err(invalid());
     }
     let mut db = path
@@ -44,6 +48,9 @@ fn main() -> io::Result<()> {
     } else {
         None
     };
+    if realtime {
+        return realtime::run(host.unwrap(), db.as_ref());
+    }
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = Vec::new();
