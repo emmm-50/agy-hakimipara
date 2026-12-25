@@ -2,6 +2,7 @@
 pub mod fusion;
 pub mod hybrid;
 pub mod semantic;
+pub mod usage;
 use std::collections::HashMap;
 
 const STOP_CHARS: &[char] = &[
