@@ -43,7 +43,7 @@ fn normalize_silence_config(turn: &Value) -> (&str, f64) {
     (mode, threshold)
 }
 
-fn raw_seq_array(st: Option<&Map<String, Value>>, field: &str) -> Vec<f64> {
+pub(crate) fn raw_seq_array(st: Option<&Map<String, Value>>, field: &str) -> Vec<f64> {
     st.and_then(|o| o.get(field))
         .and_then(Value::as_array)
         .map(|arr| arr.iter().map(|v| raw_number(Some(v))).collect())
@@ -119,7 +119,6 @@ pub(crate) fn process_with_turn(
     turn: &Value,
     cuts: &mut crate::PreviewCuts<'_>,
 ) -> Value {
-    let key = js_to_string(&input["key"]);
     let st = input.get("st").and_then(Value::as_object);
 
     let unread = st
@@ -143,7 +142,9 @@ pub(crate) fn process_with_turn(
 
     let reason = js_to_string(&turn["reason"]);
     let is_direct = js_truthy(&turn["isDirect"]);
-    if input["op"] != "deliver" && blocked(input, turn, &reason, is_direct) {
+    if !matches!(input["op"].as_str(), Some("deliver" | "prepare"))
+        && blocked(input, turn, &reason, is_direct)
+    {
         return json!({
             "blocked": true,
             "snapshot": Value::Null,
@@ -203,11 +204,10 @@ pub(crate) fn process_with_turn(
         }
     }
 
-    let mut recent_seqs: Vec<f64> = Vec::with_capacity(recent_messages.len());
+    let recent_seqs = message_seqs_of(&input["st"]["recentMessages"]);
     let mut quoted_recent_seqs: Vec<f64> = Vec::new();
     for msg in recent_messages {
         let seq = raw_number(msg.get("seq"));
-        recent_seqs.push(seq);
         if !quoted.is_empty() {
             if let Some(mid_key) = truthy_id_key(msg.get("messageId")) {
                 if quoted.contains(&mid_key) {
@@ -260,51 +260,7 @@ pub(crate) fn process_with_turn(
             .collect();
     }
 
-    let completed = js_truthy(&turn["completed"]);
-    let send_tool_succeeded = js_truthy(&turn["sendToolSucceeded"]);
-    let had_explicit_mark_read = js_truthy(&turn["hadExplicitMarkRead"]);
-    let had_explicit_wake_config = js_truthy(&turn["hadExplicitWakeConfig"]);
-    let is_silent_turn = js_truthy(&turn["isSilentTurn"]);
-    let final_text_raw = js_to_string(&turn["finalText"]);
-
-    let consider_direct = outcome::should_consider_direct_reply(&DirectReplyInput {
-        current_mode: "reserved2",
-        direct_reply_enabled: true,
-        completed,
-        key: &key,
-        is_silent_turn,
-        send_tool_succeeded,
-        had_explicit_mark_read,
-        had_explicit_wake_config,
-        final_text: js_trim(&final_text_raw),
-    });
-
-    let direct_classification = if consider_direct {
-        let max_bubbles = match turn.get("maxBubbles") {
-            None | Some(Value::Null) => DEFAULT_MAX_BUBBLES,
-            Some(v) => js_to_number(v),
-        };
-        let text = if matches!(input["op"].as_str(), Some("event" | "incoming" | "deliver"))
-            && input["turn"]["events"].is_array()
-        {
-            crate::plain::md_to_plain(&final_text_raw)
-        } else {
-            final_text_raw
-        };
-        Some(direct::classify_direct_reply_v2(&text, max_bubbles))
-    } else {
-        None
-    };
-
-    let direct_json = match &direct_classification {
-        Some(res) => json!({
-            "kind": res.kind.as_str(),
-            "cleaned": res.cleaned,
-            "messages": res.messages,
-        }),
-        None => Value::Null,
-    };
-
+    let direct_json = classify(input, turn);
     let sent = confirmed_messages(turn, &direct_json);
     let should_ack = direct_json["kind"] == "silent" || !sent.is_empty();
     let (marked_count, state) = if should_ack {
@@ -315,46 +271,7 @@ pub(crate) fn process_with_turn(
             last_unread_seq,
             last_read_through_seq as f64,
         );
-        // Self messages have no seq. Drop evicted recent references before acknowledgement.
-        if !sent.is_empty() {
-            let evicted = recent_evictions(input, recent_seqs.len() + sent.len());
-            recent_seqs.drain(..evicted.min(recent_seqs.len()));
-        }
-        let ack = receipt::acknowledge_messages(
-            &unread_raw_seqs,
-            Some(watermark as f64),
-            last_unread_seq,
-            last_read_through_seq as f64,
-        );
-        let kept_unread_raw: Vec<f64> = ack
-            .keep_indices
-            .iter()
-            .map(|&idx| unread_raw_seqs[idx as usize])
-            .collect();
-        let kept_unread_values: Vec<Value> = ack
-            .keep_indices
-            .iter()
-            .map(|&idx| unread_seq_values[idx as usize].clone())
-            .collect();
-        let refreshed = receipt::note_model_messages(ModelMessagesInput {
-            recent_seqs: &recent_seqs,
-            shown_context_seqs: &shown,
-            message_seqs: &[],
-            quoted_recent_seqs: &[],
-            unread_seqs: &kept_unread_raw,
-            model_seen_seqs: &seen,
-            last_unread_seq,
-            last_read_through_seq: ack.last_read_through_seq as f64,
-        });
-        (
-            ack.removed_count,
-            json!({
-                "unreadSeqs": kept_unread_values,
-                "lastReadThroughSeq": ack.last_read_through_seq,
-                "modelSeenSeqs": refreshed.model_seen_seqs,
-                "shownContextSeqs": refreshed.shown_context_seqs,
-            }),
-        )
+        acknowledge(input, watermark, &shown, &seen, sent.len())
     } else if snapshot["packet"].is_null() {
         (
             0,
@@ -405,4 +322,138 @@ pub(crate) fn recent_evictions(input: &Value, length: usize) -> usize {
         raw
     };
     ((length as f64 - limit) as usize).min(length)
+}
+
+pub(crate) fn classify(input: &Value, turn: &Value) -> Value {
+    let key = js_to_string(&input["key"]);
+    let completed = js_truthy(&turn["completed"]);
+    let send_tool_succeeded = js_truthy(&turn["sendToolSucceeded"]);
+    let had_explicit_mark_read = js_truthy(&turn["hadExplicitMarkRead"]);
+    let had_explicit_wake_config = js_truthy(&turn["hadExplicitWakeConfig"]);
+    let is_silent_turn = js_truthy(&turn["isSilentTurn"]);
+    let final_text_raw = js_to_string(&turn["finalText"]);
+
+    let consider_direct = outcome::should_consider_direct_reply(&DirectReplyInput {
+        current_mode: "reserved2",
+        direct_reply_enabled: true,
+        completed,
+        key: &key,
+        is_silent_turn,
+        send_tool_succeeded,
+        had_explicit_mark_read,
+        had_explicit_wake_config,
+        final_text: js_trim(&final_text_raw),
+    });
+
+    let direct_classification = if consider_direct {
+        let max_bubbles = match turn.get("maxBubbles") {
+            None | Some(Value::Null) => DEFAULT_MAX_BUBBLES,
+            Some(v) => js_to_number(v),
+        };
+        let text = if matches!(
+            input["op"].as_str(),
+            Some("event" | "incoming" | "deliver" | "complete")
+        ) && input["turn"]["events"].is_array()
+        {
+            crate::plain::md_to_plain(&final_text_raw)
+        } else {
+            final_text_raw
+        };
+        Some(direct::classify_direct_reply_v2(&text, max_bubbles))
+    } else {
+        None
+    };
+
+    match &direct_classification {
+        Some(res) => json!({
+            "kind": res.kind.as_str(),
+            "cleaned": res.cleaned,
+            "messages": res.messages,
+        }),
+        None => Value::Null,
+    }
+}
+
+fn message_seqs_of(messages: &Value) -> Vec<f64> {
+    messages
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| raw_number(m.get("seq")))
+        .collect()
+}
+
+pub(crate) fn watermark(st: &Value, seen: &Value) -> i64 {
+    receipt::read_through_seq(
+        &seen
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| raw_number(Some(v)))
+            .collect::<Vec<_>>(),
+        &[],
+        &message_seqs_of(&st["unread"]),
+        raw_number(st.get("lastUnreadSeq")),
+        raw_number(st.get("lastReadThroughSeq")),
+    )
+}
+
+pub(crate) fn acknowledge(
+    input: &Value,
+    watermark: i64,
+    shown: &[f64],
+    seen: &[f64],
+    sent_count: usize,
+) -> (u32, Value) {
+    let st = &input["st"];
+    let unread_raw_seqs = message_seqs_of(&st["unread"]);
+    let last_unread_seq = raw_number(st.get("lastUnreadSeq"));
+    let last_read_through_seq = safe_seq_i64(st.get("lastReadThroughSeq")).unwrap_or_default();
+    let unread_seq_values: Vec<_> = st["unread"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| m["seq"].clone())
+        .collect();
+    let mut recent_seqs = message_seqs_of(&st["recentMessages"]);
+    // Self messages have no seq. Drop evicted recent references before acknowledgement.
+    if sent_count > 0 {
+        let evicted = recent_evictions(input, recent_seqs.len() + sent_count);
+        recent_seqs.drain(..evicted.min(recent_seqs.len()));
+    }
+    let ack = receipt::acknowledge_messages(
+        &unread_raw_seqs,
+        Some(watermark as f64),
+        last_unread_seq,
+        last_read_through_seq as f64,
+    );
+    let kept_unread_raw: Vec<f64> = ack
+        .keep_indices
+        .iter()
+        .map(|&idx| unread_raw_seqs[idx as usize])
+        .collect();
+    let kept_unread_values: Vec<Value> = ack
+        .keep_indices
+        .iter()
+        .map(|&idx| unread_seq_values[idx as usize].clone())
+        .collect();
+    let refreshed = receipt::note_model_messages(ModelMessagesInput {
+        recent_seqs: &recent_seqs,
+        shown_context_seqs: &shown,
+        message_seqs: &[],
+        quoted_recent_seqs: &[],
+        unread_seqs: &kept_unread_raw,
+        model_seen_seqs: &seen,
+        last_unread_seq,
+        last_read_through_seq: ack.last_read_through_seq as f64,
+    });
+    (
+        ack.removed_count,
+        json!({
+            "unreadSeqs": kept_unread_values,
+            "lastReadThroughSeq": ack.last_read_through_seq,
+            "modelSeenSeqs": refreshed.model_seen_seqs,
+            "shownContextSeqs": refreshed.shown_context_seqs,
+        }),
+    )
 }

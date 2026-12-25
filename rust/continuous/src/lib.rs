@@ -33,6 +33,7 @@ mod wake_rate;
 pub use sessions::Sessions;
 mod shared;
 mod speaker;
+mod staged;
 mod stream;
 mod view;
 

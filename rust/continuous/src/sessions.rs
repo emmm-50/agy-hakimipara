@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 #[derive(Default)]
 pub struct Sessions {
     owner: Option<(rusqlite::Connection, std::fs::File)>,
+    active: HashMap<String, crate::staged::Flight>,
     states: HashMap<String, Saved>,
     seen: VecDeque<String>,
 }
@@ -97,10 +98,19 @@ impl Saved {
         Self { state, tails }
     }
 
-    fn restore(&self, input: &mut Value) -> Vec<(char, u16)> {
+    fn restore(
+        &self,
+        input: &mut Value,
+        active: Option<&crate::staged::Flight>,
+    ) -> Vec<(char, u16)> {
         // Keep the committed state intact until processing and encoding succeed.
         input["st"] = self.state.clone();
         let mut cuts = PreviewCuts::new(input);
+        if !self.tails.is_empty() {
+            if let Some(flight) = active {
+                flight.reserve(&mut cuts);
+            }
+        }
         for &(_, unit) in &self.tails {
             cuts.marker(unit);
         }
@@ -140,19 +150,25 @@ impl Sessions {
     ) -> serde_json::Result<String> {
         let owner = self.owner.as_ref().map(|(db, _)| db);
         let db = owner.or(db);
-        if !matches!(
+        let staged = matches!(
             input["op"].as_str(),
-            Some(
-                "incoming"
-                    | "enqueue"
-                    | "fire"
-                    | "resume"
-                    | "deliver"
-                    | "searchHistory"
-                    | "listHistoryPage"
-                    | "getHistoryContext"
+            Some("prepare" | "complete" | "confirm" | "cancel")
+        );
+        if !staged
+            && !matches!(
+                input["op"].as_str(),
+                Some(
+                    "incoming"
+                        | "enqueue"
+                        | "fire"
+                        | "resume"
+                        | "deliver"
+                        | "searchHistory"
+                        | "listHistoryPage"
+                        | "getHistoryContext"
+                )
             )
-        ) {
+        {
             return reject("invalid_operation");
         }
         if input["sessionAllowed"] == false || input["enabled"] == false {
@@ -178,7 +194,8 @@ impl Sessions {
             return reject("invalid_request");
         }
         let now = input["now"].as_f64().unwrap_or_default() as i64;
-        let wake = input["wake"].clone();
+        let mut flight = self.active.get(&key).cloned();
+        let wake = flight.as_ref().map_or(&input["wake"], |f| f.wake()).clone();
         let compact = input["replyMode"] == "compact";
         let tx = match owner {
             Some(db) => db.unchecked_transaction().map(Some),
@@ -191,7 +208,7 @@ impl Sessions {
             if input.get("st").is_some() {
                 return reject("state_override");
             }
-            saved.restore(&mut input)
+            saved.restore(&mut input, flight.as_ref())
         } else {
             let stored = match owner {
                 Some(db) => match session_store::load(db, &key, now) {
@@ -206,7 +223,7 @@ impl Sessions {
                 }
                 session_store::apply_wake(&mut state, &wake);
                 wake_config::ensure(&mut state, &wake, &key, now);
-                Saved { state, tails }.restore(&mut input)
+                Saved { state, tails }.restore(&mut input, None)
             } else {
                 if let Some(seed) = input.get("st") {
                     if !seed.is_object()
@@ -241,6 +258,16 @@ impl Sessions {
             }
         };
 
+        let expired = flight.as_ref().is_some_and(|f| f.expired(now));
+        if expired {
+            flight.take().unwrap().abandon(&mut input["st"]);
+        }
+        if flight.is_some() && !staged {
+            if input["op"] != "enqueue" {
+                return reject("session_busy");
+            }
+            input["busy"] = json!({"promptRunning":true});
+        }
         let st = &input["st"];
         if input["op"] == "incoming"
             && (st["readyWake"].is_object()
@@ -267,13 +294,29 @@ impl Sessions {
         let explicit = input["turn"]["hadExplicitWakeConfig"] == true
             || input["turn"]["hadExplicitMarkRead"] == true;
         let delivered = input["delivered"] != false;
-        let Ok((mut output, new_escapes)) = crate::process_value(input, db, true) else {
-            return reject("history_failed");
+        let (mut output, new_escapes) = if expired && staged {
+            (
+                json!({"st":input["st"].take(),"error":"turn_expired"}),
+                vec![],
+            )
+        } else if staged {
+            match crate::staged::run(input, now, &mut flight, db) {
+                Ok(v) => v,
+                Err(code) => return reject(code),
+            }
+        } else {
+            let Ok(v) = crate::process_value(input, db, true) else {
+                return reject("history_failed");
+            };
+            v
         };
         if !output["st"].is_object() {
             return reject("processing_failed");
         }
-        if delivered && output["turn"]["result"]["blocked"] == false {
+        if delivered
+            && (!staged || output["status"] == "finished")
+            && output["turn"]["result"]["blocked"] == false
+        {
             if output["turn"]["outcome"]["resetWakeConfig"] == true {
                 output["st"]["wakeConfig"] = wake_config::default_config(&wake);
                 output["st"]["bootstrapSent"] = true.into();
@@ -287,7 +330,11 @@ impl Sessions {
         escapes.extend(new_escapes);
         output.as_object_mut().unwrap().remove("seenMessageIds");
         output["key"] = Value::String(key.clone());
-        let wire = compact.then(|| crate::session_reply::compact(&output));
+        let wire = if let Some(error) = output.get("error") {
+            Some(json!({"error":error}))
+        } else {
+            compact.then(|| crate::session_reply::compact(&output))
+        };
         let encoded = crate::encode(wire.as_ref().unwrap_or(&output), escapes.clone())?;
         let saved = Saved::capture(output["st"].take(), &escapes);
         if owner
@@ -305,6 +352,11 @@ impl Sessions {
                     self.seen.pop_front();
                 }
             }
+        }
+        if let Some(f) = flight {
+            self.active.insert(key.clone(), f);
+        } else {
+            self.active.remove(&key);
         }
         self.states.insert(key, saved);
         Ok(encoded)

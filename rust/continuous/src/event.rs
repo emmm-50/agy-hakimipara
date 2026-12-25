@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-fn build_turn(input: &Value, reason: &str, is_direct: bool) -> Value {
+pub(crate) fn build_turn(input: &Value, reason: &str, is_direct: bool) -> Value {
     let src = input.get("turn").and_then(Value::as_object);
     let events = src.and_then(|o| o.get("events")).filter(|v| v.is_array());
     let mut map = Map::new();

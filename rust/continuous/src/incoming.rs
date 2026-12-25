@@ -73,7 +73,7 @@ fn permitted(input: &Value) -> bool {
     input["enabled"] != false && input["sessionAllowed"] != false
 }
 
-fn paused(input: &Value) -> bool {
+pub(crate) fn paused(input: &Value) -> bool {
     js_truthy(&input["paused"]) || (group(input) && js_truthy(&input["muted"]))
 }
 
@@ -294,12 +294,14 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
         }
     }
     if !turn.is_null() {
-        apply_route(
-            &mut st,
-            turn["reason"].as_str(),
-            js_truthy(&turn["postMuteWaitExplicitAt"]),
-            &turn["speakerWakeBatch"],
-        );
+        if input["op"] != "complete" && input["op"] != "confirm" {
+            apply_route(
+                &mut st,
+                turn["reason"].as_str(),
+                js_truthy(&turn["postMuteWaitExplicitAt"]),
+                &turn["speakerWakeBatch"],
+            );
+        }
         if delivered && turn["outcome"]["countChanged"] == true {
             st["wakeConfig"]["noActionCount"] = turn["outcome"]["noActionCount"].clone();
         }
@@ -326,7 +328,10 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
             }
         }
     }
-    if input["op"] == "deliver" {
+    if matches!(
+        input["op"].as_str(),
+        Some("deliver" | "complete" | "confirm")
+    ) {
         return Value::Object(Map::from_iter([("st".into(), st), ("turn".into(), turn)]));
     }
     input["st"] = st;

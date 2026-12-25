@@ -128,7 +128,7 @@ pub(crate) fn transaction<'a>(
     db.filter(|_| {
         matches!(
             input["op"].as_str(),
-            Some("incoming" | "enqueue" | "deliver")
+            Some("incoming" | "enqueue" | "deliver" | "complete" | "confirm")
         )
     })
     .map(Connection::unchecked_transaction)

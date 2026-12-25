@@ -14,7 +14,18 @@ pub(crate) fn compact(output: &Value) -> Value {
     if output.get("error").is_some() || !output["st"].is_object() {
         return output.clone();
     }
-    let mut reply = pick(output, &["key", "stored", "related", "dispatch"]);
+    let mut reply = pick(
+        output,
+        &[
+            "key",
+            "stored",
+            "related",
+            "dispatch",
+            "turnId",
+            "status",
+            "expiresAt",
+        ],
+    );
     let st = &output["st"];
     let turn = &output["turn"];
     let result = &turn["result"];

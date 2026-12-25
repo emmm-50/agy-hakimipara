@@ -146,4 +146,15 @@
 
 仅 `--sessions` 的 enqueue、fire、deliver 链启用限频。fire 按 wake.maxWakePerMinute 与每会话优先的 maxWakePerHour 检查，私聊和直接唤醒放宽。普通超限返回 retry 和 dueAt，届时再传 now 调 fire。概率发言人候选超限放弃。待重试期间 incoming 返回 session_busy。实际 deliver 才记入 wakeTimes 和 wakeCount，投递失败撤销本次频率记录，保留累计唤醒次数与原未读。
 
-本地验证覆盖分钟和小时窗口、关键词放宽、到期前 1 毫秒与到期时刻，以及失败后再次入队。原 28 组无状态快照和消息逐项与 JS 一致。下一步要把模型调用前的快照准备和模型返回后的确认回执分开。当前 turn 是调用方提供的离线回合结果，尚未接入真实模型或消息收发。
+本地验证覆盖分钟和小时窗口、关键词放宽、到期前 1 毫秒与到期时刻，以及失败后再次入队。原 28 组无状态快照和消息逐项与 JS 一致。已有 deliver 仍接受调用方提供的离线回合结果。分阶段入口见下文。
+
+## 分阶段回合
+
+仅 `--sessions`。同一会话 enqueue、fire 选中 ready 后，可用下列协议替代 deliver。每行携带 key 和当前毫秒 now，仍不连接模型或收发服务。
+
+- prepare 传本轮快照权限和可选 contextRequest。结果为 prepared，含 turnId、expiresAt 与 turn.result 的 snapshot、context。程序只组装一次，私下保存展示序号和可连续确认的上限，准备时不标读。根部或 contextRequest 的 directReplyEnabled 显式 false 会禁用本轮直出和静默标读。
+- complete 带 turnId 和 turn.events 或 turn.completed、turn.finalText。返回的 turn.result.direct 是候选。普通回复等待确认时状态为 awaiting_confirmation，已明确给出发送结果、静默或无候选时直接 finished。
+- confirm 传相同 turnId 及 turn.sent，或 turn.sentMessages 表示实际成功的有序子序列。可选 turn.sentMessageIds 须与成功条数相同。错误的顺序、次数、正文和 ID 数量不会消耗候选。发送失败用 false 或空数组。
+- cancel 或 delivered=false 放弃本轮，15 分钟后按传入时钟过期。turnId 仅作进程内关联，重启不恢复。确认前可继续 enqueue，新消息排队，不进入本次准备时冻结的回执。
+
+两气泡仅第二条成功时实测读至 29，期间新入站的 30 仍未读。跨群、重复确认、取消、过期及关闭直出均未误标读。完整响应的 st 用于获授权的离线调用方，不能直接转交模型。精简模式保留 turnId 与状态。
