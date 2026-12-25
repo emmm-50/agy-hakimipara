@@ -265,6 +265,9 @@ fn durable(key: &str, st: &Value) -> Value {
                 .collect(),
         );
     }
+    if st["contextStats"].is_object() {
+        out["contextStats"] = crate::rotation::stats(&st["contextStats"]);
+    }
     memories(st, &mut out);
     out
 }

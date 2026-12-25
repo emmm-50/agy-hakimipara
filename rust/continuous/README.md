@@ -184,3 +184,7 @@ prepare 时显式传 send 对象，可指定 burstEnabled、burstMaxMessages、m
 ## 合成会话通知
 
 `--sessions` 的 notice 读取经过授权且匹配 key 的 event。禁言会清理唤醒队列、取消尚无候选的回合，禁言中普通消息仍记录。解禁保留等待显式点名。撤回在 unread 和 recentMessages 中原位替换为占位，保留序号，不改写独立 L0 历史。拍一拍与新人入群按当前策略和忙碌状态排队，欢迎模板仅返回候选。已实测回合期间拍一拍 queued、撤回替换、禁言后旧回合拒绝及解禁后等待点名。
+
+## 显式上下文轮转
+
+prepare 的 contextGuard 对象开启轮转判断，可设 maxContextTokens、maxTurnsPerConv、idleResetMinutes、idleMinTokens 和 carryoverMessages。需要轮转时返回 rotationReason，已有 contextRequest 走首轮前情逻辑。计数提案只在回合结束时提交，不写模型正文、真实会话标识或令牌日志。实测 70500 超过 65000 后，确认前保留旧计数，确认后新会话计 1 轮、18000 输入用量，结束时间取 complete 的时钟。

@@ -27,6 +27,7 @@ mod outbound;
 mod plain;
 mod recall;
 mod role;
+mod rotation;
 mod route;
 mod segments;
 mod session_memory;

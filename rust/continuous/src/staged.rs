@@ -97,6 +97,7 @@ fn prepare(
     let Some((Some(reason), direct, _, _)) = incoming::consume_ready(&mut input, true) else {
         return Ok((response(&mut input, "", "not_ready", Value::Null), vec![]));
     };
+    crate::rotation::apply(&mut input);
     if input["contextRequest"]["recallFacts"] == true {
         input["contextRequest"]["sqliteMemory"] = Value::Null;
         if input["canRecallFacts"] == true {
@@ -120,6 +121,7 @@ fn prepare(
         json!({"directReplyEnabled":enabled,"canSendMessage":input["canSendMessage"]!=false});
     for field in [
         "send",
+        "contextGuard",
         "wake",
         "context",
         "focusId",
@@ -175,6 +177,9 @@ fn prepare(
         configured: false,
     });
     let mut output = response(&mut input, &id, "prepared", turn);
+    if let Some(reason) = input["contextGuard"]["reason"].as_str() {
+        output["rotationReason"] = reason.into();
+    }
     output["expiresAt"] = now.saturating_add(TTL).into();
     Ok((output, escapes))
 }
@@ -276,6 +281,10 @@ pub(crate) fn run(
             return Err("invalid_result");
         }
         let mut model = event::build_turn(&input, &f.reason, f.direct);
+        if f.basis["contextGuard"].is_object() {
+            crate::rotation::event_result(&input["turn"]["events"], &mut model);
+            model["guardEndedAt"] = now.into();
+        }
         if f.marked {
             model["hadExplicitMarkRead"] = true.into();
         }
@@ -322,6 +331,7 @@ pub(crate) fn run(
         ));
     }
     for name in [
+        "contextGuard",
         "context",
         "wake",
         "focusId",
@@ -332,6 +342,7 @@ pub(crate) fn run(
         input[name] = f.basis[name].take();
     }
     input["turn"] = model;
+    crate::rotation::finish(&mut input, &turn["usage"], now);
     let sent = message::confirmed_messages(&input["turn"], &candidate);
     let sent_count = sent.len();
     if !f.send_plan.is_null() {

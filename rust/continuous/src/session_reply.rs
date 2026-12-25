@@ -29,6 +29,7 @@ pub(crate) fn compact(output: &Value) -> Value {
             "turnId",
             "status",
             "expiresAt",
+            "rotationReason",
         ],
     );
     let st = &output["st"];
