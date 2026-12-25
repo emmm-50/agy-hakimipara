@@ -29,6 +29,7 @@ mod session_reply;
 mod session_store;
 mod sessions;
 mod wake_config;
+mod wake_rate;
 pub use sessions::Sessions;
 mod shared;
 mod speaker;
@@ -55,7 +56,7 @@ pub fn process_with_history(
     let Ok(tx) = history::transaction(&input, db) else {
         return Ok(ERROR.into());
     };
-    let Ok((output, escapes)) = process_value(input, db) else {
+    let Ok((output, escapes)) = process_value(input, db, false) else {
         return Ok(ERROR.into());
     };
     let encoded = encode(&output, escapes)?;
@@ -68,13 +69,14 @@ pub fn process_with_history(
 pub(crate) fn process_value(
     mut input: Value,
     db: Option<&rusqlite::Connection>,
+    session: bool,
 ) -> rusqlite::Result<(Value, Vec<(char, u16)>)> {
     if matches!(input["op"].as_str(), Some("enqueue" | "resume" | "fire")) {
-        return Ok((incoming::schedule(input, db)?, Vec::new()));
+        return Ok((incoming::schedule(input, db, session)?, Vec::new()));
     }
     let incoming = input["op"] == "incoming";
     let delivery = if input["op"] == "deliver" {
-        let Some(route) = incoming::consume_ready(&mut input) else {
+        let Some(route) = incoming::consume_ready(&mut input, session) else {
             return Ok((
                 serde_json::json!({"st":input["st"].take(),"turn":null}),
                 Vec::new(),

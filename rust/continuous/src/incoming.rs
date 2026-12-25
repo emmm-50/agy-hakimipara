@@ -120,7 +120,10 @@ fn prepare_context(input: &mut Value, first_wake: bool) {
     }
 }
 
-pub(crate) fn consume_ready(input: &mut Value) -> Option<(Option<String>, bool, bool, Value)> {
+pub(crate) fn consume_ready(
+    input: &mut Value,
+    session: bool,
+) -> Option<(Option<String>, bool, bool, Value)> {
     let ready = &input["st"]["readyWake"];
     let key = input["key"].as_str()?;
     if !permitted(input) || paused(input) || ready["key"] != key {
@@ -132,6 +135,9 @@ pub(crate) fn consume_ready(input: &mut Value) -> Option<(Option<String>, bool, 
     input["st"].as_object_mut()?.remove("readyWake");
     if !backlog::relevant(input, &reason, seq) {
         return None;
+    }
+    if session {
+        crate::wake_rate::finish(input, &reason);
     }
     input["triggerSeq"] = seq.into();
     prepare_context(input, reason == "bootstrap");
@@ -208,6 +214,7 @@ fn enqueue(input: &mut Value, stored: bool) -> Value {
 pub(crate) fn schedule(
     mut input: Value,
     db: Option<&rusqlite::Connection>,
+    session: bool,
 ) -> rusqlite::Result<Value> {
     if input["op"] == "enqueue" {
         let stored = append(&mut input);
@@ -220,15 +227,22 @@ pub(crate) fn schedule(
         return Ok(response(input, stored, "dispatch", dispatch));
     }
     // Never consume a timer or remove queued entries before these checks.
-    let dispatch = if !permitted(&input) || paused(&input) {
+    let mut dispatch = if !permitted(&input) || paused(&input) {
         dispatch::empty("ignored")
     } else if input["st"]["readyWake"].is_object() {
         dispatch::empty("idle")
     } else if input["op"] == "fire" {
-        backlog::fire(&mut input)
+        if session {
+            crate::wake_rate::fire(&mut input)
+        } else {
+            backlog::fire(&mut input)
+        }
     } else {
         backlog::resume(&mut input)
     };
+    if session {
+        crate::wake_rate::admit(&mut input, &mut dispatch);
+    }
     if dispatch["action"] == "ready" {
         input["st"]["readyWake"] =
             json!({"key":input["key"],"reason":dispatch["reason"],"seq":dispatch["seq"]});

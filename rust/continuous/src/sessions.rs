@@ -245,6 +245,7 @@ impl Sessions {
         if input["op"] == "incoming"
             && (st["readyWake"].is_object()
                 || crate::js::js_truthy(&st["pendingWakeTimer"])
+                || st["rateLimitRetryTimer"].is_object()
                 || st["pendingWakeReasons"]
                     .as_array()
                     .is_some_and(|items| !items.is_empty()))
@@ -266,7 +267,7 @@ impl Sessions {
         let explicit = input["turn"]["hadExplicitWakeConfig"] == true
             || input["turn"]["hadExplicitMarkRead"] == true;
         let delivered = input["delivered"] != false;
-        let Ok((mut output, new_escapes)) = crate::process_value(input, db) else {
+        let Ok((mut output, new_escapes)) = crate::process_value(input, db, true) else {
             return reject("history_failed");
         };
         if !output["st"].is_object() {

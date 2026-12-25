@@ -64,6 +64,7 @@ fn wake_config(w: &Value, private: bool) -> Value {
             "mode",
             "batchWindowMs",
             "directBatchWindowMs",
+            "maxWakePerHour",
             "lastWakeAt",
             "wakeCount",
             "noActionCount",

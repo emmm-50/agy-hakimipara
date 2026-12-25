@@ -17,7 +17,7 @@ fn pending(st: &Value, action: &str) -> Value {
            "seq":st["pendingWakeSeq"], "dueAt":st["pendingWakeDueAt"]})
 }
 
-fn busy(signals: &Value, now: f64) -> bool {
+pub(crate) fn busy(signals: &Value, now: f64) -> bool {
     let started = num(signals.get("turnStartedAt"));
     js_truthy(&signals["pendingWake"])
         || js_truthy(&signals["promptRunning"])

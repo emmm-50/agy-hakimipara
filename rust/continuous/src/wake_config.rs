@@ -104,7 +104,7 @@ pub(crate) fn speaker_ids(value: &Value) -> Vec<String> {
 
 // Legacy finite sleeps may survive in a supplied snapshot. ISO dates use
 // UTC, while date-times without an offset use the caller's local timezone.
-fn sleep_ms(value: &Value) -> Option<i64> {
+pub(crate) fn sleep_ms(value: &Value) -> Option<i64> {
     let s = js_trim(value.as_str()?);
     if let Ok(ts) = DateTime::parse_from_rfc3339(s) {
         return Some(ts.timestamp_millis());
