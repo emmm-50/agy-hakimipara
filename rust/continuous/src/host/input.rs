@@ -61,6 +61,7 @@ pub(super) fn validate(input: &Value) -> Result<(&str, i64)> {
             "affectionEval",
             "sent",
             "sentMessages",
+            "deliveryUnknown",
             "sentMessageIds",
         ],
         "fail" => &["op", "now", "turnId", "kind"],

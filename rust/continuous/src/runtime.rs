@@ -1,0 +1,414 @@
+//! Explicit local transports, one serialized owner of all application state.
+mod model;
+use crate::{
+    http_console::{random_hex, Console},
+    mcp::Admin,
+    platform::Platform,
+};
+use hakimi_continuous::{Host, HostOutput};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs,
+    io::{self, BufRead, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+type Result<T> = std::result::Result<T, &'static str>;
+type Response = SyncSender<Result<String>>;
+pub(crate) fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .join(".local-rust/r")
+}
+#[derive(Default)]
+pub struct Options {
+    pub binary: Option<PathBuf>,
+    pub script: Option<PathBuf>,
+    pub auth: Option<PathBuf>,
+}
+impl Options {
+    pub fn empty(&self) -> bool {
+        self.binary.is_none() && self.script.is_none() && self.auth.is_none()
+    }
+    fn validate(&self) -> Result<()> {
+        if let Some(bin) = &self.binary {
+            if !bin.is_absolute() || !bin.is_file() {
+                return Err("invalid_model_binary");
+            }
+        }
+        if let Some(script) = &self.script {
+            if self.binary.as_deref() != Some(Path::new("/home/c/.local/node-v22/bin/node"))
+                || !local_file(script)
+                || !matches!(
+                    script.extension().and_then(|s| s.to_str()),
+                    Some("mjs" | "js" | "cjs")
+                )
+            {
+                return Err("invalid_model_script");
+            }
+        }
+        Ok(())
+    }
+}
+fn local_file(path: &Path) -> bool {
+    path.starts_with(root().parent().unwrap().join("tmp"))
+        && path.canonicalize().ok().as_deref() == Some(path)
+        && path.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1)
+}
+struct Workspace(PathBuf);
+impl Workspace {
+    fn create() -> Result<Self> {
+        let base = root();
+        if base.parent().unwrap().canonicalize().ok().as_deref() != base.parent() {
+            return Err("invalid_runtime_root");
+        }
+        let mut d = fs::DirBuilder::new();
+        d.mode(0o700);
+        if !base.exists() {
+            d.create(&base).map_err(|_| "runtime_directory_failed")?;
+        }
+        if base.canonicalize().ok().as_ref() != Some(&base) {
+            return Err("invalid_runtime_root");
+        }
+        let dir = base.join(random_hex::<5>()?);
+        d.create(&dir).map_err(|_| "runtime_directory_failed")?;
+        Ok(Self(dir))
+    }
+}
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+enum Event {
+    Input(Value),
+    Eof,
+    Invalid,
+    Platform(Value),
+    Rpc(Value, Response),
+    Model(u64, model::Line),
+}
+#[derive(Clone)]
+pub(crate) struct Handle(SyncSender<Event>);
+impl Handle {
+    fn emit(&self, event: Event) -> bool {
+        self.0.send(event).is_ok()
+    }
+    pub(crate) fn request(&self, input: Value) -> Result<String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.0
+            .try_send(Event::Rpc(input, tx))
+            .map_err(|_| "runtime_busy")?;
+        rx.recv_timeout(Duration::from_secs(915))
+            .map_err(|_| "runtime_closed")?
+    }
+}
+fn output(raw: &str) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{raw}")
+        .and_then(|_| out.flush())
+        .map_err(|_| "output_closed")
+}
+struct Runtime<'a> {
+    host: Host,
+    db: Option<&'a Connection>,
+    config: Value,
+    pending: HashMap<String, Response>,
+    pool: Option<model::Pool>,
+    platform: Option<Platform>,
+    _console: Option<Console>,
+    _admin: Option<Admin>,
+    _dir: Workspace,
+    queue: VecDeque<Event>,
+}
+impl<'a> Runtime<'a> {
+    fn open(
+        mut host: Host,
+        db: Option<&'a Connection>,
+        mut init: Value,
+        opts: Options,
+        handle: Handle,
+        now: i64,
+    ) -> Result<Self> {
+        opts.validate()?;
+        if init["op"] != "init" || init.get("now").is_some() || init["runtime"]["synthetic"] != true
+        {
+            return Err("synthetic_init_required");
+        }
+        let mut cfg = init.as_object_mut().unwrap().remove("runtime").unwrap();
+        if cfg.as_object().unwrap().keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "synthetic" | "model" | "onebot" | "console" | "adminMcp"
+            )
+        }) {
+            return Err("invalid_runtime_options");
+        }
+        if cfg["onebot"].get("_auth").is_some() {
+            return Err("invalid_platform_auth");
+        }
+        if let Some(path) = &opts.auth {
+            if !cfg["onebot"].is_object()
+                || !local_file(path)
+                || !path
+                    .metadata()
+                    .is_ok_and(|m| m.mode() & 0o777 == 0o600 && m.len() <= 257)
+            {
+                return Err("invalid_platform_auth");
+            }
+            let value = fs::read_to_string(path).map_err(|_| "invalid_platform_auth")?;
+            cfg["onebot"]["_auth"] = value.trim_end_matches('\n').into();
+        }
+        init["now"] = now.into();
+        let config = init["config"].clone();
+        host.dispatch(init, db)?;
+        let dir = Workspace::create()?;
+        let pool = if cfg["model"].is_object() {
+            Some(model::Pool::new(
+                &opts,
+                &cfg["model"],
+                &dir.0,
+                handle.clone(),
+            )?)
+        } else {
+            None
+        };
+        let admin = if cfg["adminMcp"] == true {
+            Some(Admin::start(&dir.0, handle.clone())?)
+        } else {
+            None
+        };
+        let console = if cfg["console"].is_object() {
+            Some(Console::start(&cfg["console"], handle.clone())?)
+        } else {
+            None
+        };
+        let platform = if cfg["onebot"].is_object() {
+            Some(Platform::start(&cfg["onebot"], move |v| {
+                handle.emit(Event::Platform(v));
+            })?)
+        } else {
+            None
+        };
+        output(&json!({"ok":true,"event":"runtime_ready","model":pool.as_ref().map(model::Pool::info),
+            "console":console.as_ref().map(Console::info),"onebot":platform.as_ref().map(Platform::info),
+            "adminMcp":admin.as_ref().map(|v|json!({"path":v.path()}))}).to_string())?;
+        Ok(Self {
+            host,
+            db,
+            config,
+            pending: HashMap::new(),
+            pool,
+            platform,
+            _console: console,
+            _admin: admin,
+            _dir: dir,
+            queue: VecDeque::new(),
+        })
+    }
+    fn finish_rpc(&mut self, id: &str, r: Result<String>) {
+        if let Some(tx) = self.pending.remove(id) {
+            let _ = tx.try_send(r);
+        }
+    }
+    fn stop(&mut self, id: &str) {
+        self.finish_rpc(id, Err("turn_cancelled"));
+        if let Some(p) = &self.platform {
+            p.cancel(id);
+        }
+        if let Some(m) = &mut self.pool {
+            m.cancel(id);
+        }
+    }
+    fn effects(&mut self, out: &HostOutput) {
+        for e in &out.effects {
+            let id = e.value["turnId"].as_str().unwrap_or_default();
+            match e.value["type"].as_str() {
+                Some("cancelled") => self.stop(id),
+                Some("toolResult") => {
+                    let body = hakimi_continuous::encode_effect_result(e);
+                    self.finish_rpc(id, Ok(body));
+                }
+                Some("model") => {
+                    if let Some(m) = &mut self.pool {
+                        if m.start(e, &self.config["permissions"]).is_err() {
+                            m.cancel(id);
+                            self.queue.push_back(Event::Input(
+                                json!({"op":"fail","kind":"failed","turnId":id}),
+                            ));
+                        }
+                    }
+                }
+                Some("send" | "toolSend") => {
+                    if let Some(p) = &self.platform {
+                        if !matches!(p.effect(&e.value), Ok(true)) {
+                            let mut fail = json!({"op":"confirm","turnId":id,"sent":false});
+                            if e.value["type"] == "toolSend" {
+                                fail["op"] = "confirmSend".into();
+                                fail["sendId"] = e.value["plan"]["sendId"].clone();
+                            }
+                            self.queue.push_back(Event::Platform(fail));
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    fn event(&mut self, event: Event, now: i64) -> Result<()> {
+        let (mut req, rpc, external) = match event {
+            Event::Input(v) => (v, None, true),
+            Event::Rpc(v, tx) => (v, Some(tx), false),
+            Event::Platform(v) => (v, None, false),
+            Event::Model(serial, line) => {
+                let Some(v) = self.pool.as_mut().and_then(|p| p.event(serial, line)) else {
+                    return Ok(());
+                };
+                (v, None, false)
+            }
+            Event::Invalid => return output(r#"{"ok":false,"error":"invalid_json"}"#),
+            Event::Eof => return Ok(()),
+        };
+        let id = req["turnId"].as_str().unwrap_or_default().to_owned();
+        let op = req["op"].as_str().unwrap_or_default().to_owned();
+        let configure = (op == "configure").then(|| req["config"].clone());
+        if req.get("now").is_some()
+            || !req.is_object()
+            || external && req.get("deliveryUnknown").is_some()
+        {
+            return output(r#"{"ok":false,"error":"invalid_runtime_request"}"#);
+        }
+        if rpc.is_some() && op == "toolCall" && self.pending.contains_key(&id) {
+            let _ = rpc.unwrap().try_send(Err("tool_pending"));
+            return Ok(());
+        }
+        req["now"] = now.into();
+        let out = match self.host.dispatch(req, self.db) {
+            Ok(out) => out,
+            Err(error) => {
+                if let Some(tx) = rpc {
+                    let _ = tx.try_send(Err(error));
+                    return Ok(());
+                }
+                if !external && matches!(op.as_str(), "complete" | "cliStream") {
+                    self.queue
+                        .push_back(Event::Input(json!({"op":"cancel","turnId":id})));
+                }
+                return output(&json!({"ok":false,"error":error}).to_string());
+            }
+        };
+        if let Some(cfg) = configure {
+            self.config = cfg;
+        }
+        if let Some(tx) = rpc {
+            if op == "toolCall"
+                && (out.pending || out.effects.iter().any(|e| e.value["type"] == "toolSend"))
+            {
+                self.pending.insert(id.clone(), tx);
+            } else {
+                let _ = tx.try_send(Ok(out.result.clone()));
+            }
+        } else if external || op != "cliStream" || !out.effects.is_empty() {
+            output(&out.render(now))?;
+        }
+        if op == "confirmSend" {
+            self.finish_rpc(&id, Ok(out.result.clone()));
+        }
+        if matches!(op.as_str(), "cancel" | "fail") {
+            self.stop(&id);
+        }
+        self.effects(&out);
+        Ok(())
+    }
+}
+pub(super) fn run(host: Host, db: Option<&Connection>, opts: Options) -> io::Result<()> {
+    let (tx, rx) = mpsc::sync_channel(32);
+    let handle = Handle(tx);
+    let reader = handle.clone();
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().split(b'\n') {
+            let Ok(line) = line else {
+                break;
+            };
+            if !reader.emit(
+                serde_json::from_slice(&line)
+                    .map(Event::Input)
+                    .unwrap_or(Event::Invalid),
+            ) {
+                return;
+            }
+        }
+        reader.emit(Event::Eof);
+    });
+    let result = drive(host, db, opts, handle, rx);
+    if let Err(e) = result {
+        output(&json!({"ok":false,"error":e}).to_string()).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+fn drive(
+    host: Host,
+    db: Option<&Connection>,
+    opts: Options,
+    h: Handle,
+    rx: Receiver<Event>,
+) -> Result<()> {
+    let start = Instant::now();
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "clock_failed")?
+        .as_millis();
+    let now = || (epoch + start.elapsed().as_millis()) as i64;
+    let Ok(Event::Input(init)) = rx.recv() else {
+        return Err("init_required");
+    };
+    let mut rt = Runtime::open(host, db, init, opts, h, now())?;
+    let run = (|| {
+        loop {
+            let time = now();
+            if let Some(pool) = &mut rt.pool {
+                rt.queue.extend(pool.expire().into_iter().map(Event::Input));
+            }
+            if rt.host.next_due_at().is_some_and(|at| at <= time) {
+                let out = rt.host.dispatch(json!({"op":"tick","now":time}), db)?;
+                if !out.effects.is_empty() {
+                    output(&out.render(time))?;
+                }
+                rt.effects(&out);
+            }
+            let event = if let Some(e) = rt.queue.pop_front() {
+                e
+            } else {
+                let deadline = rt
+                    .host
+                    .next_due_at()
+                    .map(|at| Duration::from_millis(at.saturating_sub(now()).max(0) as u64));
+                let process = rt
+                    .pool
+                    .as_ref()
+                    .and_then(model::Pool::deadline)
+                    .map(|t| t.saturating_duration_since(Instant::now()));
+                let wait = deadline.into_iter().chain(process).min();
+                match wait.map_or_else(
+                    || rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    |d| rx.recv_timeout(d),
+                ) {
+                    Ok(Event::Eof) | Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(e) => e,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                }
+            };
+            rt.event(event, now())?;
+        }
+        Ok(())
+    })();
+    drop(rx);
+    rt.pending.clear();
+    run
+}

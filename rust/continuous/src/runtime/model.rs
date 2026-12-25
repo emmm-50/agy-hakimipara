@@ -1,0 +1,568 @@
+//! One stream-json process per conversation, never reused across keys.
+use super::{Event, Handle, Options, Result};
+use crate::mcp::Bridge;
+use hakimi_continuous::HostEffect;
+use nix::{
+    sys::signal::{killpg, Signal},
+    unistd::Pid,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::{fs::DirBuilderExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{sync_channel, SyncSender},
+    time::{Duration, Instant},
+};
+
+fn usage(v: &Value) -> Value {
+    let mut out = json!({});
+    for k in [
+        "input_tokens",
+        "uncached_input_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "output_tokens",
+        "thinking_tokens",
+        "total_tokens",
+        "promptTokenCount",
+    ] {
+        if let Some(n) = v[k].as_u64() {
+            out[k] = n.into();
+        }
+    }
+    if out.as_object().unwrap().is_empty() {
+        Value::Null
+    } else {
+        out
+    }
+}
+
+fn conversation(v: &Value) -> Option<String> {
+    [v, &v["init"], &v["step_update"], &v["result"]]
+        .iter()
+        .find_map(|row| {
+            row["conversation_id"]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 160
+                        && s.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+                })
+                .map(str::to_owned)
+        })
+}
+
+fn failure(raw: &str) -> &'static str {
+    let text = raw.to_ascii_lowercase();
+    if ["429", "resource_exhausted", "rate limit", "quota exceeded"]
+        .iter()
+        .any(|s| text.contains(s))
+    {
+        "rateLimited"
+    } else if ["unauthenticated", "401", "403", "invalid api key"]
+        .iter()
+        .any(|s| text.contains(s))
+    {
+        "upstream"
+    } else {
+        "failed"
+    }
+}
+
+// No thought text, tool arguments, tool output, paths or raw diagnostics
+// cross this boundary. A tool step is never a receipt.
+fn project(v: &Value) -> Option<Value> {
+    match v["event"].as_str()? {
+        "init" => Some(json!({"event":"init"})),
+        "step_update" => {
+            let s = &v["step_update"];
+            let kind = s["step_type"].as_str()?;
+            if !matches!(kind, "agent_response" | "tool") {
+                return None;
+            }
+            let state = match s["state"].as_str()? {
+                "ACTIVE" => "ACTIVE",
+                "DONE" => "DONE",
+                "ERROR" => "ERROR",
+                _ => return None,
+            };
+            let mut row = json!({"step_type":kind,"state":state,"step_index":s["step_index"].as_u64().unwrap_or(0)});
+            if kind == "tool" {
+                row["tool_name"] = "tool".into();
+            } else {
+                if let Some(t) = s["text_delta"].as_str() {
+                    row["text_delta"] = t.into();
+                }
+                if state == "DONE" {
+                    row["usage"] = usage(&s["usage"]);
+                }
+            }
+            Some(json!({"event":"step_update","step_update":row}))
+        }
+        "result" => {
+            let r = &v["result"];
+            if !r.is_object() {
+                return None;
+            }
+            if r["status"]
+                .as_str()
+                .is_some_and(|s| !s.eq_ignore_ascii_case("SUCCESS"))
+            {
+                return Some(json!({"failure":failure(r["error"].as_str().unwrap_or_default())}));
+            }
+            Some(
+                json!({"event":"result","result":{"status":"SUCCESS","response":r["response"].as_str().unwrap_or_default(),"usage":usage(&r["usage"])}}),
+            )
+        }
+        _ => None,
+    }
+}
+
+pub(super) enum Line {
+    Record(Value, Option<String>),
+    Closed,
+    Failed(&'static str),
+}
+
+fn read(stdout: impl std::io::Read, handle: Handle, serial: u64) {
+    let mut reader = BufReader::new(stdout);
+    let mut data = Vec::new();
+    loop {
+        data.clear();
+        use std::io::Read;
+        match (&mut reader).take(4_194_305).read_until(b'\n', &mut data) {
+            Ok(0) => break,
+            Ok(n) if n <= 4_194_304 => (),
+            _ => {
+                let _ = handle.emit(Event::Model(serial, Line::Failed("failed")));
+                return;
+            }
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&data) else {
+            continue;
+        };
+        if let Some(row) = project(&v) {
+            if !handle.emit(Event::Model(serial, Line::Record(row, conversation(&v)))) {
+                return;
+            }
+        }
+    }
+    handle.emit(Event::Model(serial, Line::Closed));
+}
+
+struct Worker {
+    process: Child,
+    serial: u64,
+    turn: Option<String>,
+    deadline: Instant,
+    writer: Option<SyncSender<String>>,
+    bridge: Option<Bridge>,
+    previous: Value,
+    final_result: Option<Value>,
+    closed: bool,
+    error: std::sync::Arc<std::sync::Mutex<&'static str>>,
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(b) = &self.bridge {
+            b.clear();
+        }
+        self.writer.take();
+        if self.process.try_wait().ok().flatten().is_none() {
+            let _ = killpg(Pid::from_raw(self.process.id() as i32), Signal::SIGKILL);
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+}
+
+pub(super) struct Pool {
+    binary: PathBuf,
+    script: Option<PathBuf>,
+    dir: PathBuf,
+    workers: HashMap<String, Worker>,
+    conversations: HashMap<String, String>,
+    homes: HashMap<String, PathBuf>,
+    model: String,
+    effort: Option<String>,
+    stream: bool,
+    mcp: bool,
+    timeout: Duration,
+    idle: Duration,
+    max_idle: usize,
+    counter: u64,
+    handle: Handle,
+}
+impl Pool {
+    pub fn new(opt: &Options, cfg: &Value, dir: &Path, handle: Handle) -> Result<Self> {
+        let model = cfg["model"].as_str().unwrap_or("gemini-3.8-flash-medium");
+        if model.is_empty()
+            || model.starts_with('-')
+            || model.len() > 128
+            || !model
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.:/-".contains(&c))
+        {
+            return Err("invalid_model");
+        }
+        let mode = cfg["mode"].as_str().unwrap_or("stream");
+        if !matches!(mode, "stream" | "print") {
+            return Err("invalid_model_mode");
+        }
+        let effort = cfg["effort"]
+            .as_str()
+            .filter(|e| {
+                matches!(*e, "low" | "medium" | "high" | "xhigh")
+                    && !matches!(
+                        model.rsplit('-').next(),
+                        Some("low" | "medium" | "high" | "xhigh" | "max")
+                    )
+            })
+            .map(str::to_owned);
+        Ok(Self {
+            binary: opt.binary.clone().ok_or("missing_model_binary")?,
+            script: opt.script.clone(),
+            dir: dir.into(),
+            workers: HashMap::new(),
+            conversations: HashMap::new(),
+            homes: HashMap::new(),
+            model: model.into(),
+            effort,
+            stream: mode == "stream",
+            mcp: cfg["mcp"] != false,
+            timeout: Duration::from_millis(
+                cfg["timeoutMs"]
+                    .as_u64()
+                    .unwrap_or(180000)
+                    .clamp(100, 900000),
+            ),
+            idle: Duration::from_millis(
+                cfg["warmIdleTtlMs"]
+                    .as_u64()
+                    .filter(|v| *v != 0)
+                    .unwrap_or(7200000)
+                    .max(10000),
+            ),
+            max_idle: cfg["maxWarmProcesses"]
+                .as_f64()
+                .filter(|n| *n != 0.)
+                .unwrap_or(4.)
+                .round()
+                .clamp(1., 12.) as usize,
+            counter: 0,
+            handle,
+        })
+    }
+    pub fn info(&self) -> Value {
+        json!({"mode":if self.stream{"stream"}else{"print"},"mcp":self.mcp})
+    }
+    fn spawn(&mut self, key: &str, id: &str, text: &str, permissions: &Value) -> Result<Worker> {
+        self.counter += 1;
+        let serial = self.counter;
+        let home = self
+            .homes
+            .entry(key.to_owned())
+            .or_insert_with(|| self.dir.join(format!("h{serial:x}")))
+            .clone();
+        let workspace = home.join("cat-workspace");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&workspace)
+            .map_err(|_| "workspace_failed")?;
+        let bridge = if self.mcp {
+            // The conversation home survives an idle eviction; the old RPC
+            // endpoint never does. Each child gets its own socket directory.
+            let endpoint = self.dir.join(format!("p{serial:x}"));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&endpoint)
+                .map_err(|_| "workspace_failed")?;
+            let bridge = Bridge::start(&endpoint, self.handle.clone())?;
+            bridge.bind(id, permissions);
+            let plugin = workspace.join(".agents/plugins/qq-cat-runtime");
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&plugin)
+                .map_err(|_| "workspace_failed")?;
+            let exe = std::env::current_exe().map_err(|_| "workspace_failed")?;
+            let config =
+                json!({"mcpServers":{"onebot":{"command":exe,"args":["--mcp",bridge.path()]}}});
+            fs::write(plugin.join("mcp_config.json"), config.to_string())
+                .map_err(|_| "workspace_failed")?;
+            Some(bridge)
+        } else {
+            None
+        };
+        let mut cmd = Command::new(&self.binary);
+        cmd.current_dir(&workspace)
+            .env_clear()
+            .process_group(0)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TZ", "Asia/Shanghai")
+            .env("LANG", "C.UTF-8")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("TMPDIR", &home)
+            .env("AGY_HOME", &home)
+            .env("BOT_AGY_HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("QQ_BRIDGE_SELF_KEY", key)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(script) = &self.script {
+            cmd.arg(script);
+        }
+        if self.stream {
+            cmd.args(["--input-format", "stream-json"]);
+        }
+        cmd.args(["--output-format", "stream-json", "--model", &self.model]);
+        if let Some(effort) = &self.effort {
+            cmd.args(["--effort", effort]);
+        }
+        if let Some(conv) = self.conversations.get(key) {
+            cmd.args(["--conversation", conv]);
+        }
+        cmd.arg("--disable-slash-commands");
+        if !self.stream {
+            cmd.arg(format!("--print={text}"));
+        }
+        let mut child = cmd.spawn().map_err(|_| "model_spawn_failed")?;
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let error = std::sync::Arc::new(std::sync::Mutex::new("failed"));
+        let mut worker = Worker {
+            process: child,
+            serial,
+            turn: Some(id.into()),
+            deadline: Instant::now() + self.timeout,
+            writer: None,
+            bridge,
+            previous: Value::Null,
+            final_result: None,
+            closed: false,
+            error: error.clone(),
+        };
+        let handle = self.handle.clone();
+        std::thread::Builder::new()
+            .spawn(move || read(stdout, handle, serial))
+            .map_err(|_| "model_reader_failed")?;
+        std::thread::Builder::new()
+            .spawn(move || {
+                use std::io::Read;
+                let mut stream = stderr;
+                let mut bytes = [0; 4096];
+                while let Ok(n) = stream.read(&mut bytes) {
+                    if n == 0 {
+                        break;
+                    }
+                    let reason = failure(&String::from_utf8_lossy(&bytes[..n]));
+                    if reason != "failed" {
+                        *error.lock().unwrap() = reason;
+                    }
+                }
+            })
+            .map_err(|_| "model_reader_failed")?;
+        if self.stream {
+            let (tx, rx) = sync_channel::<String>(1);
+            worker.writer = Some(tx);
+            let handle = self.handle.clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    while let Ok(line) = rx.recv() {
+                        if writeln!(stdin, "{line}")
+                            .and_then(|_| stdin.flush())
+                            .is_err()
+                        {
+                            handle.emit(Event::Model(serial, Line::Failed("failed")));
+                            break;
+                        }
+                    }
+                })
+                .map_err(|_| "model_writer_failed")?;
+        }
+        Ok(worker)
+    }
+    pub fn start(&mut self, e: &HostEffect, permissions: &Value) -> Result<()> {
+        let key = e.value["key"].as_str().ok_or("invalid_scope")?;
+        let id = e.value["turnId"].as_str().ok_or("invalid_turn")?;
+        if e.reset {
+            self.forget(key);
+        }
+        let text = e.value["text"].as_str().unwrap_or_default();
+        if text.encode_utf16().count() > 24000 {
+            return Err("model_prompt_too_long");
+        }
+        if self
+            .workers
+            .get(key)
+            .is_some_and(|w| w.turn.is_some() || w.closed)
+        {
+            self.workers.remove(key);
+        }
+        if !self.workers.contains_key(key) {
+            if self.workers.len() >= self.max_idle {
+                if let Some(old) = self
+                    .workers
+                    .iter()
+                    .filter(|(_, w)| w.turn.is_none())
+                    .min_by_key(|(_, w)| w.deadline)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.workers.remove(&old);
+                }
+            }
+            let worker = self.spawn(key, id, text, permissions)?;
+            self.workers.insert(key.into(), worker);
+        }
+        let w = self.workers.get_mut(key).unwrap();
+        if let Some(b) = &w.bridge {
+            b.bind(id, permissions);
+        }
+        w.turn = Some(id.into());
+        w.deadline = Instant::now() + self.timeout;
+        if let Some(tx) = &w.writer {
+            let payload = format!(
+                r#"{{"event":"user","message":{{"content":{}}}}}"#,
+                e.text_json.as_deref().unwrap_or("\"\"")
+            );
+            tx.try_send(payload).map_err(|_| "model_write_failed")?;
+        }
+        Ok(())
+    }
+    pub fn forget(&mut self, key: &str) {
+        self.workers.remove(key);
+        self.conversations.remove(key);
+        self.homes.remove(key);
+    }
+    pub fn cancel(&mut self, id: &str) {
+        self.workers.retain(|_, w| w.turn.as_deref() != Some(id));
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.workers
+            .values()
+            .map(|w| {
+                if w.closed {
+                    w.deadline.min(Instant::now() + Duration::from_millis(10))
+                } else {
+                    w.deadline
+                }
+            })
+            .min()
+    }
+    pub fn expire(&mut self) -> Vec<Value> {
+        // An EOF on stdout alone is not a successful exit. Check only those
+        // children that already closed their pipe, keeping all other keys live.
+        let closing: Vec<_> = self
+            .workers
+            .values()
+            .filter(|w| w.closed)
+            .map(|w| w.serial)
+            .collect();
+        let mut out: Vec<_> = closing
+            .into_iter()
+            .filter_map(|serial| self.event(serial, Line::Closed))
+            .collect();
+        let now = Instant::now();
+        self.workers.retain(|_, w| {
+            if w.deadline > now {
+                return true;
+            }
+            if let Some(id) = &w.turn {
+                out.push(json!({"op":"fail","kind":"failed","turnId":id}));
+            }
+            false
+        });
+        out
+    }
+    pub fn event(&mut self, serial: u64, line: Line) -> Option<Value> {
+        let key = self
+            .workers
+            .iter()
+            .find(|(_, w)| w.serial == serial)?
+            .0
+            .clone();
+        let w = self.workers.get_mut(&key)?;
+        if w.turn.is_none() {
+            if matches!(line, Line::Closed | Line::Failed(_)) {
+                self.workers.remove(&key);
+            }
+            return None;
+        }
+        let id = w.turn.clone()?;
+        let mut done = false;
+        let event = match line {
+            Line::Record(mut record, conversation) => {
+                if let Some(conv) = conversation {
+                    self.conversations.insert(key.clone(), conv);
+                }
+                if let Some(kind) = record["failure"].as_str() {
+                    let failure = json!({"op":"fail","turnId":id,"kind":kind});
+                    self.workers.remove(&key);
+                    return Some(failure);
+                }
+                if record["event"] == "result" {
+                    if !self.stream {
+                        w.final_result = Some(record);
+                        return None;
+                    }
+                    done = true;
+                    let usage = &mut record["result"]["usage"];
+                    if usage.is_object() {
+                        let prev = std::mem::replace(&mut w.previous, usage.clone());
+                        for (k, v) in usage.as_object_mut().unwrap() {
+                            *v = v
+                                .as_u64()
+                                .unwrap_or_default()
+                                .saturating_sub(prev[k].as_u64().unwrap_or_default())
+                                .into();
+                        }
+                    }
+                }
+                record
+            }
+            Line::Closed => {
+                w.closed = true;
+                let success = match w.process.try_wait() {
+                    Ok(None) => return None,
+                    Ok(Some(status)) => status.success(),
+                    Err(_) => false,
+                };
+                if let Some(result) = w.final_result.take().filter(|_| success) {
+                    done = true;
+                    result
+                } else {
+                    let kind = *w.error.lock().unwrap();
+                    self.workers.remove(&key);
+                    return Some(json!({"op":"fail","turnId":id,"kind":kind}));
+                }
+            }
+            Line::Failed(kind) => {
+                self.workers.remove(&key);
+                return Some(json!({"op":"fail","turnId":id,"kind":kind}));
+            }
+        };
+        if done {
+            if let Some(b) = &w.bridge {
+                b.clear();
+            }
+            w.turn = None;
+            w.deadline = Instant::now() + self.idle;
+            if !self.stream {
+                self.workers.remove(&key);
+            }
+        }
+        Some(
+            json!({"op":if done{"complete"}else{"cliStream"},"turnId":id,"turn":{"model":self.model,"cliEvents":[event]}}),
+        )
+    }
+}

@@ -1,0 +1,230 @@
+//! Newline JSON-RPC on stdio. The private listener, not request parameters,
+//! selects either the operator application or a single conversation's tools.
+mod admin;
+mod rpc;
+mod tools;
+use crate::{
+    http_console::random_hex,
+    runtime::{root, Handle},
+};
+use serde_json::Value;
+use std::{
+    fs,
+    io::{self, BufRead, BufReader, Write},
+    net::Shutdown,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
+    thread,
+};
+
+#[derive(Clone)]
+struct Turn {
+    id: String,
+    permissions: Value,
+}
+type Binding = Arc<RwLock<Option<Turn>>>;
+struct Endpoint {
+    handle: Handle,
+    model: Option<Binding>,
+    closed: AtomicBool,
+    peers: Mutex<Vec<Arc<UnixStream>>>,
+}
+struct Listener {
+    path: PathBuf,
+    ep: Arc<Endpoint>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+pub(crate) struct Bridge {
+    socket: Listener,
+    binding: Binding,
+}
+pub(crate) struct Admin(Listener);
+
+fn valid_dir(dir: &Path) -> bool {
+    dir.starts_with(root())
+        && dir.canonicalize().ok().as_deref() == Some(dir)
+        && dir
+            .metadata()
+            .is_ok_and(|m| m.is_dir() && m.mode() & 0o077 == 0)
+}
+impl Bridge {
+    pub(crate) fn start(dir: &Path, handle: Handle) -> Result<Self, &'static str> {
+        let binding = Binding::default();
+        let socket = Listener::start(dir, handle, Some(binding.clone()))?;
+        Ok(Self { socket, binding })
+    }
+    pub(crate) fn path(&self) -> &Path {
+        &self.socket.path
+    }
+    pub(crate) fn bind(&self, turn_id: &str, permissions: &Value) {
+        if let Ok(mut slot) = self.binding.write() {
+            *slot = Some(Turn {
+                id: turn_id.to_owned(),
+                permissions: permissions.clone(),
+            });
+        }
+    }
+    pub(crate) fn clear(&self) {
+        if let Ok(mut slot) = self.binding.write() {
+            *slot = None;
+        }
+    }
+}
+impl Admin {
+    pub(crate) fn start(dir: &Path, handle: Handle) -> Result<Self, &'static str> {
+        Listener::start(dir, handle, None).map(Self)
+    }
+    pub(crate) fn path(&self) -> &Path {
+        &self.0.path
+    }
+}
+impl Listener {
+    fn start(dir: &Path, handle: Handle, model: Option<Binding>) -> Result<Self, &'static str> {
+        if !valid_dir(dir) {
+            return Err("invalid_mcp_directory");
+        }
+        let path = if model.is_some() {
+            dir.join("m")
+        } else {
+            dir.join(format!("a{}", random_hex::<8>()?))
+        };
+        let listener = UnixListener::bind(&path).map_err(|_| "mcp_bind_failed")?;
+        let ep = Arc::new(Endpoint {
+            handle,
+            model,
+            closed: AtomicBool::new(false),
+            peers: Mutex::new(Vec::new()),
+        });
+        let endpoint = ep.clone();
+        let worker = thread::Builder::new()
+            .name("mcp-local".into())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { break };
+                    if endpoint.closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut peers) = endpoint.peers.lock() else {
+                        break;
+                    };
+                    if peers.len() >= 8 {
+                        continue;
+                    }
+                    let s = Arc::new(stream);
+                    peers.push(s.clone());
+                    let service = endpoint.clone();
+                    if thread::Builder::new()
+                        .name("mcp-client".into())
+                        .spawn(move || {
+                            let _ = service.serve(&s);
+                            if let Ok(mut peers) = service.peers.lock() {
+                                peers.retain(|p| !Arc::ptr_eq(p, &s));
+                            }
+                        })
+                        .is_err()
+                    {
+                        peers.pop();
+                    }
+                }
+            })
+            .map_err(|_| {
+                let _ = fs::remove_file(&path);
+                "mcp_thread_failed"
+            })?;
+        Ok(Self {
+            path,
+            ep,
+            worker: Some(worker),
+        })
+    }
+}
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.ep.closed.store(true, Ordering::Release);
+        if UnixStream::connect(&self.path).is_ok() {
+            if let Some(w) = self.worker.take() {
+                let _ = w.join();
+            }
+        }
+        if let Ok(peers) = self.ep.peers.lock() {
+            for s in peers.iter() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+fn frame(input: &mut impl BufRead, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut line = Vec::new();
+    if input.take(limit + 1).read_until(b'\n', &mut line)? == 0 {
+        return Ok(None);
+    }
+    if line.len() as u64 > limit || line.last() != Some(&b'\n') {
+        return Err(io::Error::other("invalid_mcp_frame"));
+    }
+    Ok(Some(line))
+}
+impl Endpoint {
+    fn serve(&self, mut stream: &UnixStream) -> io::Result<()> {
+        let mut input = BufReader::new(stream);
+        let mut state = rpc::State::default();
+        while let Some(line) = frame(&mut input, 1 << 20)? {
+            if self.closed.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(reply) = state.process(self, &line) {
+                serde_json::to_writer(&mut stream, &reply)?;
+            }
+            stream.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+}
+fn transport(path: &Path, admin: bool) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let valid = if admin {
+        name.len() == 17
+            && name.starts_with('a')
+            && name[1..].bytes().all(|c| c.is_ascii_hexdigit())
+    } else {
+        name == "m"
+    };
+    if !valid
+        || !path.parent().is_some_and(valid_dir)
+        || !path.symlink_metadata()?.file_type().is_socket()
+    {
+        return Err(io::Error::other("invalid_mcp_socket"));
+    }
+    let mut channel = UnixStream::connect(path)?;
+    let mut reader = BufReader::new(channel.try_clone()?);
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    while let Some(line) = frame(&mut input, 1 << 20)? {
+        channel.write_all(&line)?;
+        let Some(reply) = frame(&mut reader, 16 << 20)? else {
+            break;
+        };
+        if reply != b"\n" {
+            output.write_all(&reply)?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn run(path: &Path) -> io::Result<()> {
+    transport(path, false)
+}
+pub(crate) fn run_admin(path: &Path) -> io::Result<()> {
+    transport(path, true)
+}

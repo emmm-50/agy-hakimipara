@@ -1,0 +1,181 @@
+//! The model sees only tools backed by a session operation. Neither session
+//! identity nor authority is an MCP argument. A legacy key is checked by the
+//! session projector, never used for routing.
+use serde_json::{json, Value};
+
+const TOOLS: &[(&str, &str, &str)] = &[
+    (
+        "qq_get_unread_messages",
+        "canReadUnread",
+        "查看未读消息，可传 afterSeq 续读。",
+    ),
+    (
+        "qq_get_recent_messages",
+        "canReadRecent",
+        "按 offset 查看最近消息。",
+    ),
+    (
+        "qq_mark_read",
+        "canMarkRead",
+        "用已看过的 readThroughSeq 标记已读。",
+    ),
+    (
+        "qq_set_wake_config",
+        "canSetWakeConfig",
+        "修改当前会话的唤醒条件。",
+    ),
+    (
+        "qq_send_message",
+        "canSendMessage",
+        "提交文字消息并等候宿主回执。仅引用旧消息时指定 replyToMessageId。",
+    ),
+    (
+        "qq_wait_for_messages",
+        "canWaitMessages",
+        "等待后续消息。reply 用于等对方说完。",
+    ),
+    (
+        "qq_get_my_recent_messages",
+        "canReadMyRecent",
+        "查看自己的近期发言。",
+    ),
+    (
+        "qq_get_message_detail",
+        "canReadMessageDetail",
+        "按消息 ID 或本地序号查看详情。",
+    ),
+    (
+        "qq_memory_append",
+        "canAppendMemory",
+        "添加当前会话的轻量记忆。",
+    ),
+    (
+        "qq_memory_query",
+        "canReadMemory",
+        "查询当前会话的轻量记忆。",
+    ),
+    (
+        "qq_memory_remove",
+        "canRemoveMemory",
+        "按原文或对象删除指定的轻量记忆。",
+    ),
+    (
+        "qq_get_prompt",
+        "canReadPrompt",
+        "查看获准的当前角色、唤醒设置或记忆。",
+    ),
+    (
+        "qq_social_state",
+        "canReadStatus",
+        "查看当前会话的唤醒状态。",
+    ),
+    (
+        "qq_search_history",
+        "canReadHistory",
+        "按关键词、成员和时间检索当前会话的历史。",
+    ),
+    (
+        "qq_get_history_context",
+        "canReadHistory",
+        "按 eventId 获取上下文，或按 beforeId 翻页。",
+    ),
+    (
+        "qq_get_active_members",
+        "canReadActiveMembers",
+        "列出本会话近期活跃成员。",
+    ),
+    (
+        "qq_get_message_images",
+        "canReadImages",
+        "查看可见消息的本地图片元数据。",
+    ),
+    (
+        "qq_get_forward_msg",
+        "canReadForward",
+        "查看当前会话可见的合并转发引用。",
+    ),
+    (
+        "qq_list_stickers",
+        "canListStickers",
+        "检索宿主提供的本地表情目录。",
+    ),
+];
+pub(super) fn allowed(name: &str, permissions: &Value) -> bool {
+    TOOLS.iter().any(|&(tool, flag, _)| {
+        tool == name
+            && permissions[flag] == true
+            && (!matches!(flag, "canReadHistory" | "canReadActiveMembers")
+                || permissions["canReadRecent"] == true)
+    })
+}
+pub(super) fn list(permissions: &Value) -> Value {
+    let tools:Vec<_>=TOOLS.iter().filter(|(name,_,_)|allowed(name,permissions)).map(|(name,_,description)|{
+        json!({"name":name,"description":description,"inputSchema":schema(name)})
+    }).collect();
+    json!({"tools":tools})
+}
+fn schema(name: &str) -> Value {
+    let string = json!({"type":"string"});
+    let number = json!({"type":"number"});
+    let boolean = json!({"type":"boolean"});
+    let id = json!({"type":["string","number"]});
+    let seq = json!({"type":"integer","minimum":0,"maximum":9007199254740991_i64});
+    let category = json!({"enum":["activeTopic","pendingThought","memberImpression"]});
+    let (mut fields, required): (Value, &[&str]) = match name {
+        "qq_get_unread_messages" => (json!({"limit":number,"afterSeq":seq}), &[]),
+        "qq_get_recent_messages" => (json!({"limit":number,"offset":number}), &[]),
+        "qq_get_my_recent_messages" | "qq_get_active_members" => (json!({"limit":number}), &[]),
+        "qq_get_message_detail" | "qq_get_message_images" => {
+            (json!({"messageId":id}), &["messageId"])
+        }
+        "qq_get_forward_msg" => (json!({"id":id,"includeImages":boolean}), &["id"]),
+        "qq_list_stickers" => (json!({"query":string,"count":number,"limit":number}), &[]),
+        "qq_mark_read" => (json!({"throughSeq":seq}), &[]),
+        "qq_set_wake_config" => {
+            let triggers = json!({"type":"object","additionalProperties":false,"properties":{
+                "atMention":boolean,"nameMention":boolean,"question":boolean,"poke":boolean,"anyMessage":boolean,
+                "probability":number,"speakerIds":{"type":"array","items":id,"maxItems":20},
+                "keywords":{"anyOf":[string,{"type":"array","items":id}]}}});
+            (
+                json!({"throughSeq":seq,"config":{"type":"object","additionalProperties":false,"properties":{
+                "mode":{"enum":["diving","active"]},"triggers":triggers,"batchWindowMs":number,"infinite":boolean}}}),
+                &["config"],
+            )
+        }
+        "qq_send_message" => (
+            json!({"messages":{"anyOf":[string,{"type":"array","minItems":1,"items":string}]},
+            "throughSeq":id,"replyToMessageId":id,"atUserId":id}),
+            &["messages"],
+        ),
+        "qq_wait_for_messages" => (
+            json!({"purpose":{"enum":["messages","reply"]},"timeoutMs":number,"minNewMessages":number,"quietMs":number}),
+            &[],
+        ),
+        "qq_memory_append" => (
+            json!({"category":category,"content":string,"extra":{"type":"object","additionalProperties":false,
+            "properties":{"target":string,"participants":{"type":"array","items":string},"pendingQuestion":string,"motivation":string,"expiresAtMs":number}}}),
+            &["category", "content"],
+        ),
+        "qq_memory_query" => (json!({"category":category}), &[]),
+        "qq_memory_remove" => (
+            json!({"category":category,"content":string,"target":string}),
+            &["category"],
+        ),
+        "qq_get_prompt" => (
+            json!({"section":{"enum":["all","role","config","memory"]}}),
+            &[],
+        ),
+        "qq_search_history" => (
+            json!({"query":string,"sender":string,"userId":string,"daysAgo":number,
+            "startTime":id,"endTime":id,"limit":number,"offset":number}),
+            &[],
+        ),
+        "qq_get_history_context" => (
+            json!({"eventId":number,"before":number,"after":number,"beforeId":number,"limit":number}),
+            &[],
+        ),
+        _ => (json!({}), &[]),
+    };
+    fields["key"] = string;
+    json!({"type":"object","additionalProperties":false,"properties":fields,"required":required})
+}

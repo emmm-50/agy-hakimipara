@@ -24,6 +24,7 @@ pub(crate) struct Flight {
     cli: Option<crate::cli_events::CliEvents>,
     wait: Option<Value>,
     tool_sent: bool,
+    uncertain: bool,
     marked: bool,
     configured: bool,
 }
@@ -294,6 +295,7 @@ fn prepare(
         cli: None,
         wait: None,
         tool_sent: false,
+        uncertain: false,
         marked: false,
         configured: false,
     });
@@ -433,7 +435,7 @@ pub(crate) fn run(
         if f.basis["send"].is_object() {
             model["maxBubbles"] = crate::outbound::max_bubbles(&f.basis["send"]).into();
         }
-        let direct = if f.basis["directReplyEnabled"] == true {
+        let direct = if !f.uncertain && f.basis["directReplyEnabled"] == true {
             message::classify(&input, &model)
         } else {
             Value::Null

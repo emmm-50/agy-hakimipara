@@ -6,6 +6,10 @@ publish = false
 
 [dependencies]
 hakimi-bm25 = { path = ".." }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order","raw_value"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rusqlite = { version = "0.44.0", default-features = false }
+tiny_http = { version = "0.12", default-features = false }
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+ureq = { version = "3", default-features = false }
+nix = { version = "0.30", default-features = false, features = ["signal","process"] }

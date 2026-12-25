@@ -101,7 +101,7 @@ fn is_zero_width(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')
 }
 
-pub(crate) fn sanitize_str(s: &str) -> String {
+pub fn sanitize_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_newline = false;
     for c in s.chars() {

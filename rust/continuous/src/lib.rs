@@ -22,8 +22,11 @@ mod history_query;
 mod history_store;
 mod wire;
 pub use history::open as open_history;
+pub fn encode_effect_result(e: &HostEffect) -> String {
+    e.result_json.clone().unwrap_or_else(|| "null".into())
+}
 mod host;
-pub use host::Host;
+pub use host::{Effect as HostEffect, Host, Output as HostOutput};
 mod incoming;
 mod ingest;
 mod js;
@@ -60,6 +63,7 @@ mod stream;
 mod tool_bridge;
 mod usage_records;
 mod view;
+pub use view::sanitize_str;
 
 use serde_json::Value;
 use std::collections::HashSet;

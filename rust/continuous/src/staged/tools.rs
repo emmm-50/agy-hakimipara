@@ -77,6 +77,9 @@ pub(super) fn tool(
         input["contextRequest"] = serde_json::json!({"roleCard":f.basis["roleCard"]});
         crate::console::view(&mut input)
     } else if input["op"] == "sendMessage" {
+        if f.uncertain {
+            return Err("delivery_unknown");
+        }
         if !f.send_plan.is_null() {
             return Err("pending_send");
         }
@@ -133,6 +136,11 @@ fn confirm_send(
 ) -> Result<Output> {
     let plan = f.send_plan.take();
     let mut reply = crate::send_tool::confirm(&mut input, &plan, &f.basis)?;
+    if input["deliveryUnknown"] == true {
+        f.uncertain = true;
+        reply["error"] = "delivery_unknown".into();
+        reply["ok"] = false.into();
+    }
     let sent = reply["sentMessages"].take();
     let ids = reply["sentMessageIds"].take();
     let sent = sent.as_array().ok_or("invalid_confirmation")?;

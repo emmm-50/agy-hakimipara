@@ -1,4 +1,8 @@
+mod http_console;
+mod mcp;
+mod platform;
 mod realtime;
+mod runtime;
 use std::io::{self, BufRead, Write};
 use std::panic;
 
@@ -7,14 +11,32 @@ fn main() -> io::Result<()> {
     panic::set_hook(Box::new(|_| {}));
     let mut args = std::env::args_os().skip(1);
     let mut sessions = None;
+    let mut runtime_mode = false;
+    let mut opts = runtime::Options::default();
     let mut host_mode = false;
     let mut path = None;
     let mut persist = false;
     let mut realtime = false;
     let invalid = || io::Error::other("invalid arguments");
     while let Some(arg) = args.next() {
-        if (arg == "--host" || arg == "--sessions") && sessions.is_none() {
-            host_mode = arg == "--host";
+        if (arg == "--mcp" || arg == "--mcp-console") && std::env::args_os().len() == 3 {
+            let path = std::path::PathBuf::from(args.next().ok_or_else(invalid)?);
+            return if arg == "--mcp" {
+                mcp::run(&path)
+            } else {
+                mcp::run_admin(&path)
+            };
+        } else if arg == "--model-bin" && opts.binary.is_none() {
+            opts.binary = Some(args.next().ok_or_else(invalid)?.into());
+        } else if arg == "--model-script" && opts.script.is_none() {
+            opts.script = Some(args.next().ok_or_else(invalid)?.into());
+        } else if arg == "--onebot-auth-file" && opts.auth.is_none() {
+            opts.auth = Some(args.next().ok_or_else(invalid)?.into());
+        } else if (arg == "--runtime" || arg == "--host" || arg == "--sessions")
+            && sessions.is_none()
+        {
+            runtime_mode = arg == "--runtime";
+            host_mode = runtime_mode || arg == "--host";
             sessions = Some(hakimi_continuous::Sessions::default());
         } else if arg == "--realtime" && !realtime {
             realtime = true;
@@ -30,7 +52,10 @@ fn main() -> io::Result<()> {
             return Err(invalid());
         }
     }
-    if realtime && !host_mode || persist && (sessions.is_none() || path.is_none()) {
+    if (!runtime_mode && !opts.empty())
+        || realtime && (!host_mode || runtime_mode)
+        || persist && (sessions.is_none() || path.is_none())
+    {
         return Err(invalid());
     }
     let mut db = path
@@ -48,6 +73,9 @@ fn main() -> io::Result<()> {
     } else {
         None
     };
+    if runtime_mode {
+        return runtime::run(host.unwrap(), db.as_ref(), opts);
+    }
     if realtime {
         return realtime::run(host.unwrap(), db.as_ref());
     }

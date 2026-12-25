@@ -12,21 +12,43 @@ type Result<T> = std::result::Result<T, &'static str>;
 // Each operation retains its own UTF-16 marker namespace. Join already encoded
 // JSON fragments only, never parse JS's escaped isolated high surrogates.
 #[derive(Default)]
-struct Output {
-    result: String,
-    effects: Vec<String>,
+pub struct Output {
+    pub result: String,
+    pub effects: Vec<Effect>,
+    pub pending: bool,
     next: Option<i64>,
     timer: bool,
 }
+pub struct Effect {
+    pub value: Value,
+    pub reset: bool,
+    pub encoded: String,
+    pub text_json: Option<String>,
+    pub result_json: Option<String>,
+}
+
 impl Output {
     fn due(&mut self, at: i64) {
         self.next = Some(self.next.map_or(at, |old| old.min(at)));
     }
     fn effect(&mut self, body: Value, reply: &Reply) {
-        self.effects
-            .push(crate::encode(&body, reply.escapes.clone()).expect("JSON value"));
+        let encoded = crate::encode(&body, reply.escapes.clone()).expect("JSON value");
+        let text_json = body
+            .get("text")
+            .map(|v| crate::encode(v, reply.escapes.clone()).expect("JSON text"));
+        let reset = reply.value["rotationReason"].is_string();
+        let result_json = body
+            .get("result")
+            .map(|v| crate::encode(v, reply.escapes.clone()).expect("JSON result"));
+        self.effects.push(Effect {
+            result_json,
+            value: body,
+            reset,
+            encoded,
+            text_json,
+        });
     }
-    fn render(self, now: i64) -> String {
+    pub fn render(&self, now: i64) -> String {
         let result = if self.result.is_empty() {
             "null"
         } else {
@@ -40,7 +62,11 @@ impl Output {
         format!(
             r#"{{{tag}"ok":true,"now":{now},"nextDueAt":{},"result":{result},"effects":[{}]}}"#,
             json!(self.next),
-            self.effects.join(",")
+            self.effects
+                .iter()
+                .map(|e| e.encoded.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
         )
     }
 }
@@ -76,13 +102,19 @@ impl Host {
         }
     }
     pub fn process(&mut self, value: Value, db: Option<&Connection>) -> serde_json::Result<String> {
-        match self.handle(value, db) {
-            Ok(out) => {
-                self.next = out.next;
-                Ok(out.render(self.now))
-            }
+        match self.dispatch(value, db) {
+            Ok(out) => Ok(out.render(self.now)),
             Err(error) => serde_json::to_string(&json!({"ok":false,"error":error})),
         }
+    }
+    pub fn dispatch(
+        &mut self,
+        value: Value,
+        db: Option<&Connection>,
+    ) -> std::result::Result<Output, &'static str> {
+        let out = self.handle(value, db)?;
+        self.next = out.next;
+        Ok(out)
     }
     pub fn next_due_at(&self) -> Option<i64> {
         self.next
@@ -233,6 +265,7 @@ impl Host {
                 for name in [
                     "sent",
                     "sentMessages",
+                    "deliveryUnknown",
                     "sentMessageIds",
                     "sendId",
                     "affectionEval",
@@ -277,6 +310,7 @@ impl Host {
             self.due
                 .insert(key.clone(), Some(self.now.saturating_add(rem.max(1))));
         }
+        out.pending = r.value["pending"] == true;
         if r.value["status"] == "awaiting_confirmation" {
             out.effect(
                 json!({"type":"send","key":key,"turnId":id,"plan":r.value["turn"]["sendPlan"]}),
