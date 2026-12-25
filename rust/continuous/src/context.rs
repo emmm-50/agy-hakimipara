@@ -262,8 +262,10 @@ pub(crate) fn assemble(
         String::new()
     };
     let role = input["sessionRole"].as_str().unwrap_or("");
-    let role_line = if !role.is_empty() && req["rolePick"]["full"] == true {
-        let body = req["rolePick"]["text"].as_str().unwrap_or("");
+    let picked = crate::role::pick(input, first);
+    let pick = picked.as_ref().unwrap_or(&req["rolePick"]);
+    let role_line = if !role.is_empty() && pick["full"] == true {
+        let body = pick["text"].as_str().unwrap_or("");
         format!("【当前角色】{role}\n【角色卡】\n{body}\n【角色卡结束】")
     } else {
         String::new()
@@ -312,7 +314,7 @@ pub(crate) fn assemble(
         .map(|body| format!("\n{body}"))
         .unwrap_or_default();
     text.push_str(&snapshot_block);
-    json!({
+    let mut context = json!({
         "first": first, "memory": memory, "carryover": carryover, "crossGroup": js_trim(&cross),
         "sharedMemory": shared, "sqliteMemory": sqlite.text, "addedLines": sqlite.added_lines,
         "participation":participation, "systemGuide": system_guide, "text": text,
@@ -321,7 +323,11 @@ pub(crate) fn assemble(
             "legacyMemory":legacy, "stickers":sticker, "systemGuide":system_guide,
             "snapshot":snapshot_block,
         }
-    })
+    });
+    if req["audit"] == true {
+        context["audit"] = crate::audit::sections(input, reason, &context["auditSections"]);
+    }
+    context
 }
 
 pub(crate) fn record_memory(st: &mut Value, context: &Value, rotated: bool) {

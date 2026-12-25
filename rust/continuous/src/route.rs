@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::js::{js_to_number, js_to_string, js_trim, js_truthy};
 
-fn is_direct_wake(
+pub(crate) fn is_direct_wake(
     reason: Option<&str>,
     is_private: bool,
     explicit_at_self: bool,

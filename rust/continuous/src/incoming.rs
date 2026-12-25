@@ -87,10 +87,22 @@ pub(crate) fn append(input: &mut Value) -> bool {
         return false;
     }
 
+    let first = !js_truthy(&input["st"]["bootstrapSent"]);
+    prepare_context(input, first);
+    true
+}
+
+fn prepare_context(input: &mut Value, first_wake: bool) {
     // Use only the verified, stored source. A caller-supplied focus cannot
     // select another person's history or override the private-chat boundary.
     let st = &input["st"];
-    let source = st["unread"].as_array().and_then(|items| items.last());
+    let seq = safe_seq_i64(input.get("triggerSeq"));
+    let source = st["unread"].as_array().and_then(|items| {
+        items
+            .iter()
+            .rev()
+            .find(|m| safe_seq_i64(m.get("seq")) == seq)
+    });
     let focus = source
         .and_then(|msg| {
             msg["relatedSpeaker"]["id"]
@@ -102,12 +114,40 @@ pub(crate) fn append(input: &mut Value) -> bool {
                 && speaker::configured_speaker_probability(input.get("wake"), id)
                     .is_some_and(|probability| probability > 0.0)
         });
-    let first_wake = !js_truthy(&st["bootstrapSent"]);
     input["focusId"] = Value::from(focus);
     if input.get("includeRecent").is_none() {
         input["includeRecent"] = Value::Bool(first_wake);
     }
-    true
+}
+
+pub(crate) fn consume_ready(input: &mut Value) -> Option<(Option<String>, bool, bool, Value)> {
+    let ready = &input["st"]["readyWake"];
+    let key = input["key"].as_str()?;
+    if !permitted(input) || paused(input) || ready["key"] != key {
+        return None;
+    }
+    let reason = ready["reason"].as_str()?.to_owned();
+    let seq = safe_seq_i64(ready.get("seq"))?;
+    let private = key.starts_with("private:");
+    input["st"].as_object_mut()?.remove("readyWake");
+    if !backlog::relevant(input, &reason, seq) {
+        return None;
+    }
+    input["triggerSeq"] = seq.into();
+    prepare_context(input, reason == "bootstrap");
+    let st = &input["st"];
+    let quote_self = st["unread"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|m| safe_seq_i64(m.get("seq")) == Some(seq) && m["quoteTargetIsSelf"] == true)
+    });
+    let direct = route::is_direct_wake(Some(&reason), private, reason == "bootstrap", quote_self);
+    Some((
+        Some(reason),
+        direct,
+        js_truthy(&st["postMuteWaitExplicitAt"]),
+        st["speakerWakeBatch"].clone(),
+    ))
 }
 
 fn route_stored(input: &Value, stored: bool) -> Option<(Option<String>, bool, bool, Value)> {
@@ -182,11 +222,17 @@ pub(crate) fn schedule(
     // Never consume a timer or remove queued entries before these checks.
     let dispatch = if !permitted(&input) || paused(&input) {
         dispatch::empty("ignored")
+    } else if input["st"]["readyWake"].is_object() {
+        dispatch::empty("idle")
     } else if input["op"] == "fire" {
         backlog::fire(&mut input)
     } else {
         backlog::resume(&mut input)
     };
+    if dispatch["action"] == "ready" {
+        input["st"]["readyWake"] =
+            json!({"key":input["key"],"reason":dispatch["reason"],"seq":dispatch["seq"]});
+    }
     Ok(Value::Object(Map::from_iter([
         ("st".into(), input["st"].take()),
         ("dispatch".into(), dispatch),
@@ -229,6 +275,7 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
     if delivered {
         crate::activity::apply(&input, &mut st, &turn);
         if let Some(context) = result.get("context") {
+            crate::role::delivered(&input, &mut st, context["first"] == true);
             crate::context::record_memory(&mut st, context, crate::context::rotated(&input));
         }
     }
@@ -264,6 +311,9 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
                 unread.retain(|msg| safe_seq_i64(msg.get("seq")).is_none_or(|seq| seq > through));
             }
         }
+    }
+    if input["op"] == "deliver" {
+        return Value::Object(Map::from_iter([("st".into(), st), ("turn".into(), turn)]));
     }
     input["st"] = st;
     response(input, stored, "turn", turn)

@@ -143,7 +143,7 @@ pub(crate) fn process_with_turn(
 
     let reason = js_to_string(&turn["reason"]);
     let is_direct = js_truthy(&turn["isDirect"]);
-    if blocked(input, turn, &reason, is_direct) {
+    if input["op"] != "deliver" && blocked(input, turn, &reason, is_direct) {
         return json!({
             "blocked": true,
             "snapshot": Value::Null,
@@ -284,7 +284,7 @@ pub(crate) fn process_with_turn(
             None | Some(Value::Null) => DEFAULT_MAX_BUBBLES,
             Some(v) => js_to_number(v),
         };
-        let text = if matches!(input["op"].as_str(), Some("event" | "incoming"))
+        let text = if matches!(input["op"].as_str(), Some("event" | "incoming" | "deliver"))
             && input["turn"]["events"].is_array()
         {
             crate::plain::md_to_plain(&final_text_raw)

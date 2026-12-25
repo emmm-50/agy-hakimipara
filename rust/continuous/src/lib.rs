@@ -1,6 +1,7 @@
 //! Local message and snapshot processing. One complete JSON request per call.
 mod activity;
 mod address;
+mod audit;
 mod backlog;
 mod budget;
 mod carry;
@@ -22,7 +23,10 @@ mod js;
 mod message;
 mod plain;
 mod recall;
+mod role;
 mod route;
+mod sessions;
+pub use sessions::Sessions;
 mod shared;
 mod speaker;
 mod stream;
@@ -66,6 +70,18 @@ pub(crate) fn process_value(
         return Ok((incoming::schedule(input, db)?, Vec::new()));
     }
     let incoming = input["op"] == "incoming";
+    let delivery = if input["op"] == "deliver" {
+        let Some(route) = incoming::consume_ready(&mut input) else {
+            return Ok((
+                serde_json::json!({"st":input["st"].take(),"turn":null}),
+                Vec::new(),
+            ));
+        };
+        Some(route)
+    } else {
+        None
+    };
+    let finish_turn = incoming || delivery.is_some();
     let stored = incoming && incoming::append(&mut input);
     if stored {
         if let Some(db) = db {
@@ -81,18 +97,19 @@ pub(crate) fn process_value(
             }
             Some(db) => history_query::query(db, &input, &mut cuts)?,
         },
+        Some("deliver") => event::process_routed(&input, &mut cuts, delivery.unwrap()),
         Some("message") => message::process(&input, &mut cuts),
         Some("event") => event::process(&input, &mut cuts),
         Some("incoming") => incoming::turn(&input, stored, &mut cuts),
         _ => chain::snapshot(&input, &mut cuts),
     };
-    let sent = if incoming {
+    let sent = if finish_turn {
         incoming::sent_records(&input, &output, &mut cuts)
     } else {
         vec![]
     };
     let escapes = cuts.escapes;
-    if incoming {
+    if finish_turn {
         if let Some(db) = db {
             history::record_sent(db, &input, &output)?;
         }

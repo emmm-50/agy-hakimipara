@@ -62,7 +62,7 @@ pub(crate) fn process_routed(
         }
     };
 
-    Value::Object(Map::from_iter([
+    let mut output = Value::Object(Map::from_iter([
         ("reason".to_owned(), reason_val),
         ("isDirect".to_owned(), Value::Bool(is_direct)),
         (
@@ -73,5 +73,9 @@ pub(crate) fn process_routed(
         ("plan".to_owned(), plan),
         ("result".to_owned(), result),
         ("outcome".to_owned(), outcome),
-    ]))
+    ]));
+    if input["turn"]["usage"].is_object() {
+        output["usage"] = crate::audit::usage(&input["turn"]["usage"], &input["turn"]["model"]);
+    }
+    output
 }

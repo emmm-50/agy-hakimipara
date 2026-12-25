@@ -125,3 +125,11 @@
 `incoming`、`enqueue` 成功入队才写入正文，暂停或群禁言仍记入，关闭、拒绝和重复不写。调用方确认的直出文本作为自发事件记入。每行输入及发送记录共用事务，响应编码成功才提交。三个只读请求为 `searchHistory`、`getHistoryContext`、`listHistoryPage`。同一行的 `key` 限定会话，冲突的 `scope` 被拒绝。无启动参数时返回 history_disabled。
 
 用 Node 22 原 SQLite 引擎和隔离新库比对两组各 13 条搜索、上下文、分页和范围检查，包含中文、跨群、私聊及第 280 个 UTF-16 码元截断。查询在截断前预留所有结果行中已有的私用区字符，避免后续行的正文或昵称被当作截断占位。
+
+## 显式会话与投递
+
+启动时加 `--sessions`，进程按规范化的 `group:数字` 或 `private:数字` 分别维护状态。每次传同一 key、毫秒 now 和授权条件。仅首次可传合成 st，不接收外部 seenMessageIds、readyWake 种子或跨群账本。输入和回执只在本次成功处理、编码及可选历史事务提交后更新。普通无状态入口仍须由调用方保存最新 st，不能抵御旧状态重放。
+
+`fire` 选中后写入同会话 readyWake。`deliver` 按该原因和序号复核相关性、消费一次并返回 st 和 turn，调用方提供快照权限、上下文及合成回合结果。暂停或群禁言保留待投递项，投递失败须显式传 delivered=false，此时消费选择但不标读。进程内已有定时、就绪或排队项时，直接 incoming 返回 session_busy，请用 enqueue。交错两群验证了后续同群排队、另一群可独立就绪、重复 fire 与 deliver、权限拒绝、忙租约 15 分钟边界和直接点名合并优先级。
+
+`contextRequest.roleCard` 优先于 rolePick，接收合成 text、revision、sessionTag、rotationCount、conversationId、injectEveryNWakes 和 maxChars，仅确认投递后更新角色注入计数。显式 `contextRequest.audit=true` 时在 context.audit 返回分段用量，`turn.usage` 为对象时返回归一化 usage。二者不写正文日志。

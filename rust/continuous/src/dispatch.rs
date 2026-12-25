@@ -116,7 +116,7 @@ pub(crate) fn schedule(input: &mut Value, reason: Option<&str>, seq: i64) -> Val
     if js_truthy(&input["st"]["pendingWakeTimer"]) {
         return merge_pending(input, reason, seq, now);
     }
-    if busy(&input["busy"], now) {
+    if input["st"]["readyWake"].is_object() || busy(&input["busy"], now) {
         backlog::remember(&mut input["st"], reason, seq);
         return json!({"action":"queued", "reason":reason, "seq":seq, "dueAt":null});
     }

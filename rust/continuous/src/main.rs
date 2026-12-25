@@ -4,15 +4,27 @@ use std::panic;
 fn main() -> io::Result<()> {
     // A panic message may contain private text. Report only the per-line error.
     panic::set_hook(Box::new(|_| {}));
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let db = match args.as_slice() {
-        [] => None,
-        [flag, path] if flag == "--history-db" => Some(
-            hakimi_continuous::open_history(std::path::Path::new(path))
-                .map_err(|_| io::Error::other("history_open_failed"))?,
-        ),
-        _ => return Err(io::Error::other("invalid arguments")),
-    };
+    let mut args = std::env::args_os().skip(1);
+    let mut sessions = None;
+    let mut path = None;
+    let invalid = || io::Error::other("invalid arguments");
+    while let Some(arg) = args.next() {
+        if arg == "--sessions" && sessions.is_none() {
+            sessions = Some(hakimi_continuous::Sessions::default());
+        } else if arg == "--history-db" && path.is_none() {
+            path = Some(
+                args.next()
+                    .filter(|p| !p.to_string_lossy().starts_with("--"))
+                    .ok_or_else(invalid)?,
+            );
+        } else {
+            return Err(invalid());
+        }
+    }
+    let db = path
+        .map(|p| hakimi_continuous::open_history(std::path::Path::new(&p)))
+        .transpose()
+        .map_err(|_| io::Error::other("history_open_failed"))?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = Vec::new();
@@ -25,8 +37,11 @@ fn main() -> io::Result<()> {
             let Ok(value) = serde_json::from_slice(&line) else {
                 return r#"{"error":"invalid_json"}"#.to_owned();
             };
-            hakimi_continuous::process_with_history(value, db.as_ref())
-                .unwrap_or_else(|_| r#"{"error":"processing_failed"}"#.to_owned())
+            match &mut sessions {
+                Some(s) => s.process(value, db.as_ref()),
+                None => hakimi_continuous::process_with_history(value, db.as_ref()),
+            }
+            .unwrap_or_else(|_| r#"{"error":"processing_failed"}"#.to_owned())
         }))
         .unwrap_or_else(|_| r#"{"error":"processing_failed"}"#.to_owned());
         writeln!(output, "{result}")?;
