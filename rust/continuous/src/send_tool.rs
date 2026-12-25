@@ -75,7 +75,7 @@ fn positive(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-pub(crate) fn reserve(input: &mut Value, basis: &Value, now: i64) -> Value {
+pub(crate) fn reserve(input: &mut Value, basis: &mut Value, now: i64) -> Value {
     let fail = |status: i64, error: &str| json!({"ok":false,"status":status,"error":error});
     let send = &basis["send"];
     if basis["canSendMessage"] != true
@@ -90,15 +90,24 @@ pub(crate) fn reserve(input: &mut Value, basis: &Value, now: i64) -> Value {
     {
         return fail(403, "tool_denied");
     }
-    let batch = messages(&input["messages"]);
-    if (send["contentGuard"] == true || input["send"]["contentGuard"] == true)
+    let standalone = input["op"] == "sendSticker";
+    let mut batch = if standalone {
+        Vec::new()
+    } else {
+        messages(&input["messages"])
+    };
+    if standalone && input.get("messages").is_some() {
+        return fail(400, "invalid_sticker_message");
+    }
+    if !standalone
+        && (send["contentGuard"] == true || input["send"]["contentGuard"] == true)
         && (crate::content_guard::blocked(&input["messages"])
             || crate::content_guard::blocked_batch(&batch))
     {
         return fail(403, "content_blocked");
     }
     let count = batch.len();
-    if count == 0 {
+    if !standalone && count == 0 {
         return fail(400, "empty_messages");
     }
     if send["burstEnabled"] == false && count > 1 {
@@ -114,6 +123,39 @@ pub(crate) fn reserve(input: &mut Value, basis: &Value, now: i64) -> Value {
     {
         return fail(400, "message_too_long");
     }
+    let mut gaps = delays(input, send, &batch);
+    let mut sticker = None;
+    let mut skipped = false;
+    if standalone || input.get("stickerId").is_some() {
+        if input["canSendSticker"] != true || basis["canSendSticker"] != true {
+            return fail(403, "sticker_denied");
+        }
+        let Some(item) =
+            crate::media::stickers::lookup(basis, input["stickerId"].as_str().unwrap_or(""))
+        else {
+            return fail(400, "invalid_sticker");
+        };
+        let gate = crate::media::stickers::gate(input, basis);
+        if gate["allowed"] != true {
+            if standalone {
+                return json!({"ok":true,"sent":0,"failed":0,"skippedByProbability":true,"probability":gate["probability"]});
+            }
+            skipped = true;
+        } else {
+            if !standalone {
+                gaps.push(900.into());
+            }
+            batch.push(format!(
+                "[表情包:{}]",
+                item["desc"].as_str().unwrap_or("表情")
+            ));
+            sticker = Some(item);
+        }
+    }
+    // Include the separate sticker bubble in both rate budgets. No slot
+    // is committed until all scope, mention and quote checks pass.
+    let count = batch.len();
+    let send = &basis["send"];
     let times = input["st"]["sendTimes"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -129,7 +171,13 @@ pub(crate) fn reserve(input: &mut Value, basis: &Value, now: i64) -> Value {
         "{:016x}",
         RandomState::new().hash_one((&input["turnId"], now))
     );
-    let mut plan = json!({"now":now,"sendId":id,"delays":delays(input,send,&batch)});
+    let mut plan = json!({"now":now,"sendId":id,"delays":gaps});
+    if let Some(item) = sticker {
+        plan["sticker"] = item;
+    }
+    if skipped {
+        plan["stickerSkippedByProbability"] = true.into();
+    }
     plan["messages"] = batch.into();
     if js_truthy(&input["atUserId"]) {
         let at = js_to_string(&input["atUserId"]);
@@ -245,6 +293,12 @@ pub(crate) fn confirm(
     };
     let failed = batch.len() - count;
     let mut out = json!({"ok":failed==0,"sent":count,"failed":failed,"sentMessages":sent,"sentMessageIds":ids});
+    if plan["sticker"].is_object() && failed == 0 {
+        out["sticker"] = plan["sticker"].clone();
+    }
+    if plan["stickerSkippedByProbability"] == true {
+        out["stickerSkippedByProbability"] = true.into();
+    }
     outbound::rollback(&mut input["st"], plan, count);
     if count > 0 {
         for field in [

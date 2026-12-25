@@ -11,6 +11,7 @@ pub(crate) fn permission(op: &str) -> Option<&'static str> {
         "getImages" => "canReadImages",
         "getForwardMsg" => "canReadForward",
         "listStickers" => "canListStickers",
+        "getStickerImage" => "canReadStickerImage",
         "evaluateStickerTurnGate" => "canSendSticker",
         _ => return None,
     })
@@ -42,12 +43,13 @@ fn visible(input: &Value) -> Vec<&Value> {
     // unread alone must not reveal a quoted message outside that buffer.
     let allowed: std::collections::HashSet<_> = messages
         .iter()
-        .filter(|m| m["recalled"] != true)
+        .filter(|m| m["recalled"] != true && m["isRecalled"] != true)
         .map(|m| reference(&m["messageId"]))
         .filter(|s| !s.is_empty())
         .collect();
     messages.retain(|m| {
         m["recalled"] != true
+            && m["isRecalled"] != true
             && (m["replyToMessageId"].is_null()
                 || allowed.contains(&reference(&m["replyToMessageId"])))
     });
@@ -84,7 +86,10 @@ fn images(input: &Value) -> Value {
                     row[k] = s.into();
                 }
             }
-            if let Some(s) = item["summary"].as_str() {
+            if let Some(s) = item["summary"]
+                .as_str()
+                .filter(|s| !crate::content_guard::sensitive(s) && !s.contains("://"))
+            {
                 row["summary"] =
                     crate::session_memory::clip(&crate::view::sanitize_str(s), 120).into();
             }
@@ -139,6 +144,7 @@ pub(crate) fn run(input: &Value, basis: &mut Value) -> Value {
             json!({"ok":false,"error":"stickers_disabled"})
         }
         "listStickers" => stickers::list(input, basis),
+        "getStickerImage" => stickers::image(input, basis),
         "evaluateStickerTurnGate" => stickers::gate(input, basis),
         _ => json!({"ok":false,"error":"unknown_operation"}),
     }

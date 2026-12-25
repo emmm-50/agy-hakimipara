@@ -108,14 +108,22 @@ pub(crate) fn render(key: &str, plan: &Value, basis: &Value) -> Value {
         }
         first.push(json!({"type":"at","data":{"qq":at}}));
     }
-    let pack = group && first.is_empty() && messages.len() == 1;
+    let sticker = plan["sticker"]["id"].as_str();
+    let pack = sticker.is_none() && group && first.is_empty() && messages.len() == 1;
     let mut bubbles = vec![];
-    for message in messages {
+    for (i, message) in messages.iter().enumerate() {
         let Some(s) = message.as_str() else {
             return Value::Null;
         };
         let mut parts = std::mem::take(&mut first);
-        parts.push(segment(s));
+        if let Some(id) = sticker.filter(|_| i + 1 == messages.len()) {
+            let Some(image) = crate::media::stickers::segment(id) else {
+                return Value::Null;
+            };
+            parts.push(image);
+        } else {
+            parts.push(segment(s));
+        }
         bubbles.push(parts);
     }
     let mut out = json!({"bubbles":bubbles});

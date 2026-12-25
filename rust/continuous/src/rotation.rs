@@ -72,7 +72,13 @@ pub(crate) fn apply(input: &mut Value) {
     }
     let carry = limit(cfg, "carryoverMessages", 14, 0, 100);
     let mut s = stats(&input["st"]["contextStats"]);
-    let why = if count(&s[TURNS]) == 0 {
+    let why = if input["_newContext"] == true && count(&s[TURNS]) > 0 {
+        s[ROTATIONS] = count(&s[ROTATIONS]).saturating_add(1).into();
+        for field in [TURNS, PROMPT, FAILURES] {
+            s[field] = 0.into();
+        }
+        Some("new_model_context".to_string())
+    } else if count(&s[TURNS]) == 0 {
         if crate::context::rotated(input) {
             None
         } else if count(&s[ROTATIONS]) > 0 {

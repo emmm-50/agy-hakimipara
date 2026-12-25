@@ -236,6 +236,7 @@ fn prepare(
         "canReadImages",
         "canReadForward",
         "canSendSticker",
+        "canReadStickerImage",
         "canListStickers",
         "stickerConfig",
         "stickerEntries",

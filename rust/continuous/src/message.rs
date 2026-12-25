@@ -29,7 +29,7 @@ fn round_to_2(x: f64) -> f64 {
     }
 }
 
-fn normalize_silence_config(turn: &Value) -> (&str, f64) {
+pub(crate) fn normalize_silence_config(turn: &Value) -> (&str, f64) {
     let mode = match turn.get("mode").and_then(Value::as_str) {
         Some(m @ ("off" | "shadow" | "active")) => m,
         _ => DEFAULT_SILENCE_MODE,
@@ -62,6 +62,14 @@ fn has_recent_self(recent_messages: &[Value], now_ms: f64) -> bool {
 }
 
 pub(crate) fn blocked(input: &Value, turn: &Value, reason: &str, is_direct: bool) -> bool {
+    judge(input, turn, reason, is_direct).is_some_and(|d| d.blocked)
+}
+pub(crate) fn judge(
+    input: &Value,
+    turn: &Value,
+    reason: &str,
+    is_direct: bool,
+) -> Option<silence::SilenceDecision> {
     let (mode, threshold) = normalize_silence_config(turn);
     if is_direct
         || input["key"]
@@ -69,20 +77,19 @@ pub(crate) fn blocked(input: &Value, turn: &Value, reason: &str, is_direct: bool
             .is_some_and(|k| k.starts_with("private:"))
         || mode == "off"
     {
-        return false;
+        return None;
     }
     let plain = js_to_string(&turn["plain"]);
     let recent = input["st"]["recentMessages"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
-    silence::evaluate_silence(SilenceInput {
+    Some(silence::evaluate_silence(SilenceInput {
         text: js_trim(&plain),
         reason,
         recent_self: has_recent_self(recent, raw_number(input.get("now"))),
         mode,
         threshold,
-    })
-    .blocked
+    }))
 }
 
 fn original_state(

@@ -312,6 +312,9 @@ fn my_recent(input: &Value, now: i64) -> Value {
 }
 
 fn detail(input: &Value) -> Value {
+    if input["canReadRecent"] != true {
+        return fail("tool_denied");
+    }
     let id = if input["messageId"].is_null() {
         String::new()
     } else {
@@ -329,7 +332,7 @@ fn detail(input: &Value) -> Value {
     };
     let found = session_tools::visible_recent(st, input["canReadUnread"] == true)
         .into_iter()
-        .find(|m| matches_id(m));
+        .find(|m| m["recalled"] != true && m["isRecalled"] != true && matches_id(m));
     let info=found.map(|m|{
         let text=["text","plain"].iter().map(|&k|&m[k]).find(|v|js_truthy(v)).map(js_to_string).unwrap_or_default();
         let units:Vec<_>=text.encode_utf16().take(200).collect();

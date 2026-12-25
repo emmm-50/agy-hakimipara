@@ -28,7 +28,12 @@ fn permission(op: &str) -> Option<&'static str> {
 pub(crate) fn handles(op: &str) -> bool {
     matches!(
         op,
-        "sendMessage" | "confirmSend" | "waitForMessages" | "getMyRecent" | "getMessageDetail"
+        "sendMessage"
+            | "sendSticker"
+            | "confirmSend"
+            | "waitForMessages"
+            | "getMyRecent"
+            | "getMessageDetail"
     ) || permission(op).is_some()
         || crate::media::permission(op).is_some()
 }

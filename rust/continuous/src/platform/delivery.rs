@@ -17,13 +17,16 @@ pub(super) fn receipt(reply: &Value) -> Receipt {
     if !matches!(reply["status"].as_str(), Some("ok" | "async")) && !matches!(code, Some(0 | 1)) {
         return Receipt::Unknown;
     }
-    let id = &reply["data"]["message_id"];
-    let id = if id.is_number() || id.is_string() {
+    Receipt::Accepted(reply["data"].clone())
+}
+
+fn message_id(data: &Value) -> Value {
+    let id = &data["message_id"];
+    if id.is_number() || id.is_string() {
         id.clone()
     } else {
         Value::Null
-    };
-    Receipt::Accepted(id)
+    }
 }
 
 pub(super) struct Call {
@@ -33,11 +36,11 @@ pub(super) struct Call {
     pub reply: mpsc::SyncSender<Receipt>,
 }
 
-fn http(owner: &Shared, base: &str, action: &str, params: &Value) -> Receipt {
+fn http(owner: &Shared, base: &str, action: &str, params: &Value, timeout: Duration) -> Receipt {
     let config = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
-        .timeout_global(Some(owner.timeout.min(Duration::from_secs(3))))
+        .timeout_global(Some(timeout.min(Duration::from_secs(3))))
         .build();
     let agent = ureq::Agent::new_with_config(config);
     let mut req = agent.post(format!("{base}/{action}"));
@@ -56,7 +59,7 @@ fn http(owner: &Shared, base: &str, action: &str, params: &Value) -> Receipt {
     let Ok(bytes) = response
         .body_mut()
         .with_config()
-        .limit(1024 * 1024)
+        .limit(2 * 1024 * 1024)
         .read_to_vec()
     else {
         return Receipt::Unknown;
@@ -64,7 +67,12 @@ fn http(owner: &Shared, base: &str, action: &str, params: &Value) -> Receipt {
     serde_json::from_slice(&bytes).map_or(Receipt::Unknown, |v| receipt(&v))
 }
 
-fn request(owner: &Shared, cancel: &Cancel, action: &str, params: Value) -> Receipt {
+pub(super) fn request(owner: &Shared, cancel: &Cancel, action: &str, params: Value) -> Receipt {
+    let timeout = if action.starts_with("get_") {
+        owner.timeout.min(Duration::from_millis(1800))
+    } else {
+        owner.timeout
+    };
     if owner.stopped() || cancel.load(Ordering::Acquire) {
         return Receipt::Unknown;
     }
@@ -75,11 +83,11 @@ fn request(owner: &Shared, cancel: &Cancel, action: &str, params: Value) -> Rece
         .and_then(|p| p.last_key_value().map(|(_, tx)| tx.clone()));
     let Some(peer) = peer else {
         return owner.http.as_ref().map_or(Receipt::Unavailable, |base| {
-            http(owner, base, action, &params)
+            http(owner, base, action, &params, timeout)
         });
     };
     let (reply, rx) = mpsc::sync_channel(1);
-    let deadline = Instant::now() + owner.timeout;
+    let deadline = Instant::now() + timeout;
     let packet = json!({"action":action,"params":params,"echo":format!("ob-{}-{}",std::process::id(),owner.next())});
     let call = Call {
         packet,
@@ -147,12 +155,36 @@ impl Batch {
         if !matches!(kind, "group" | "private")
             || messages.len() != bubbles.len()
             || !messages.iter().all(Value::is_string)
-            || bubbles.iter().any(|b| {
+            || bubbles.iter().enumerate().any(|(i, b)| {
                 !b.as_array().is_some_and(|parts| {
                     !parts.is_empty()
                         && parts
                             .iter()
-                            .all(|p| matches!(p["type"].as_str(), Some("reply" | "at" | "text")))
+                            .enumerate()
+                            .all(|(j, p)| match p["type"].as_str() {
+                                Some("reply" | "at" | "text") => true,
+                                Some("image") => {
+                                    !send_id.is_empty()
+                                        && i + 1 == bubbles.len()
+                                        && j + 1 == parts.len()
+                                        && messages[i]
+                                            .as_str()
+                                            .is_some_and(|s| s.starts_with("[表情包:"))
+                                        && p["data"].as_object().is_some_and(|d| d.len() == 1)
+                                        && p["data"]["file"]
+                                            .as_str()
+                                            .and_then(|s| s.strip_prefix("base64://"))
+                                            .is_some_and(|s| {
+                                                !s.is_empty()
+                                                    && s.len() <= 2 * 1024 * 1024
+                                                    && s.bytes().all(|b| {
+                                                        b.is_ascii_alphanumeric()
+                                                            || b"+/=".contains(&b)
+                                                    })
+                                            })
+                                }
+                                _ => false,
+                            })
                 })
             })
         {
@@ -223,7 +255,7 @@ impl Batch {
             match self.deliver(&owner, &cancel, bubble) {
                 Receipt::Accepted(id) => {
                     sent.push(&self.plan["messages"][i]);
-                    ids.push(id);
+                    ids.push(message_id(&id));
                 }
                 Receipt::Rejected => continue,
                 Receipt::Unavailable => break,

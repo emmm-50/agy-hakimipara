@@ -58,6 +58,10 @@ fn argument(op: &str, key: &str, v: &Value) -> bool {
         }
         ("getForwardMsg", "includeImages") => v.is_boolean(),
         ("listStickers", "query") => v.is_string(),
+        ("getStickerImage" | "sendSticker" | "sendMessage", "stickerId") => {
+            v.as_str().is_some_and(|s| !js_trim(s).is_empty())
+        }
+        ("sendSticker", "replyToMessageId" | "atUserId") => id(v),
         ("listStickers", "count" | "limit") => v.is_number(),
         ("searchHistory", "query" | "sender" | "userId") => v.is_string(),
         ("searchHistory", "startTime" | "endTime") => id(v),
@@ -117,6 +121,9 @@ pub(crate) fn project(request: &Value) -> Result<Value, String> {
     }
     let args = &tool["arguments"];
     match op {
+        "getStickerImage" | "sendSticker" if args["stickerId"].is_null() => {
+            return Err(INVALID.into())
+        }
         "setWakeConfig" if args["config"].is_null() => return Err(INVALID.into()),
         "sendMessage" if args["messages"].is_null() => return Err(INVALID.into()),
         "getForwardMsg" if args["id"].is_null() => return Err(INVALID.into()),
@@ -223,6 +230,8 @@ pub(crate) fn host_field(name: &str) -> bool {
             | "canReadPrompt"
             | "canReadImages"
             | "canReadForward"
+            | "canReadStickerImage"
+            | "canSendSticker"
             | "canListStickers"
             | "canReadStatus"
             | "canReadHistory"
@@ -242,6 +251,8 @@ pub(crate) fn operation(name: &str) -> Option<&'static str> {
         "qq_get_prompt" => "getPrompt",
         "qq_get_message_images" => "getImages",
         "qq_get_forward_msg" => "getForwardMsg",
+        "qq_get_sticker_image" => "getStickerImage",
+        "qq_send_sticker" => "sendSticker",
         "qq_list_stickers" => "listStickers",
         "qq_search_history" => "searchHistory",
         "qq_get_history_context" => "getHistoryContext",

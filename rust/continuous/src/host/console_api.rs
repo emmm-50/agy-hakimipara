@@ -101,6 +101,15 @@ impl Host {
             }
             return Ok(self.model_settings(&input, post)?.to_string());
         }
+        if matches!(
+            path.as_str(),
+            "/api/whitelist" | "/api/permissions" | "/api/socialV2/activity" | "/api/silence-judge"
+        ) {
+            if !read && !post {
+                return Err("invalid_console_request");
+            }
+            return Ok(self.access(&path, post, &input)?.to_string());
+        }
         let overview = path == "/api/memory-v2/overview" && key.is_empty() && read;
         let store = self.sessions.persistent_db().or(db);
         let recalls = path == "/api/memory-v2/recalls" && read && key.is_empty();
@@ -156,10 +165,53 @@ impl Host {
                 }
             }
         }
+        if path == "/api/tokens/reset" {
+            return Ok(self.activity.reset(&input, &keys, store).to_string());
+        }
         input["activeKeys"] = json!(keys
             .iter()
             .filter(|k| self.sessions.flight(k).is_some())
             .collect::<Vec<_>>());
+        if path == "/api/socialV2/reset" {
+            if !post
+                || input["canResetSession"] != true
+                || input["policy"]["canResetSession"] == false
+                || (!key.is_empty() && req["body"]["all"] == true)
+            {
+                return Err("console_denied");
+            }
+            if keys.iter().any(|k| {
+                self.sessions
+                    .flight(k)
+                    .is_some_and(|f| f.awaiting_confirmation())
+            }) {
+                return Err("session_busy");
+            }
+            let cancelled: Vec<_> = keys
+                .iter()
+                .filter_map(|k| {
+                    self.sessions
+                        .flight(k)
+                        .map(|f| json!({"type":"cancelled","key":k,"turnId":f.id()}))
+                })
+                .collect();
+            self.sessions
+                .reset_scopes(&keys)
+                .map_err(|_| "history_failed")?;
+            for event in cancelled {
+                out.effect(
+                    event,
+                    &crate::sessions::Reply::new(Value::Null, vec![]).unwrap(),
+                );
+            }
+            self.keys.retain(|k| !keys.contains(k));
+            self.persisted.retain(|k| !keys.contains(k));
+            for key in &keys {
+                self.due.remove(key);
+                self.prepared.remove(key);
+            }
+            return Ok(json!({"ok":true,"resetCount":keys.len()}).to_string());
+        }
         if path == "/api/context-guard" {
             let result = console::guard(&input)?;
             if post {
@@ -185,6 +237,7 @@ impl Host {
                 return Err("abort_failed");
             }
             self.due.remove(&key);
+            self.prepared.remove(&key);
             out.effect(json!({"type":"cancelled","key":key,"turnId":id}), &reply);
             return Ok(json!({"ok":true,"key":key,"stopped":true}).to_string());
         }
@@ -225,6 +278,9 @@ impl Host {
                 .settings
                 .dispatch_request(&input, self.sessions.persistent_db())
             {
+                if post && out["ok"] == true {
+                    self.due.clear();
+                }
                 return Ok(out.to_string());
             }
             if key.is_empty() {
@@ -247,9 +303,18 @@ impl Host {
             }
             let mut projected = console::project(&input)?;
             projected["consoleRead"] = read.into();
+            if path == "/api/session/reset"
+                && self
+                    .sessions
+                    .flight(&key)
+                    .is_some_and(|f| f.awaiting_confirmation())
+            {
+                return Err("session_busy");
+            }
             let prior = self.sessions.flight(&key).map(|f| f.id().to_owned());
             let mut reply = self.call(projected, db)?;
             if reply.value["reset"] == true && path == "/api/session/reset" {
+                self.prepared.remove(&key);
                 self.keys.retain(|k| k != &key);
                 self.persisted.retain(|k| k != &key);
                 self.due.remove(&key);

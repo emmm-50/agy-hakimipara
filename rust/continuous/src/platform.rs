@@ -3,6 +3,8 @@
 mod cq;
 mod delivery;
 mod health;
+mod picture;
+mod query;
 mod socket;
 
 use serde_json::{json, Value};

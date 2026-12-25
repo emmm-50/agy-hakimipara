@@ -1,5 +1,6 @@
 //! Bounded, process-local counters only. Never retain a request, response,
 //! model fragment, tool argument, error string or correlation identifier.
+mod savings;
 use crate::{
     audit::LABELS,
     js::{js_to_number, num_json, safe_seq_i64},
@@ -87,13 +88,28 @@ impl Activity {
         }
     }
 
-    pub(crate) fn read(&self, input: &Value, keys: &[String]) -> Option<Value> {
+    pub(crate) fn read(&mut self, input: &Value, keys: &[String]) -> Option<Value> {
         let req = &input["request"];
         let path = req["path"].as_str()?;
+        if path == "/api/socialV2/tool-log/clear" {
+            if req["method"] != "POST"
+                || input["canUseConsole"] != true
+                || input["canReadToolLog"] != true
+                || input["canClearToolLog"] != true
+                || input["policy"]["canClearToolLog"] == false
+                || input["policy"]["canReadToolLog"] == false
+            {
+                return Some(json!({"ok":false,"error":"console_denied"}));
+            }
+            let before = self.tools.len();
+            self.tools
+                .retain(|row| !keys.iter().any(|k| row["key"] == k.as_str()));
+            return Some(json!({"ok":true,"removed":before-self.tools.len()}));
+        }
         let (permission, default, cap) = match path {
             "/api/live/status" => ("canReadStatus", 150, 500),
             "/api/socialV2/tool-log" => ("canReadToolLog", 200, 500),
-            "/api/usage/prompt-audit" => ("canReadUsage", 20, 40),
+            "/api/usage/prompt-audit" | "/api/usage/savings-estimate" => ("canReadUsage", 20, 40),
             _ => return None,
         };
         if input["canUseConsole"] != true || input[permission] != true || req["method"] != "GET" {
@@ -171,8 +187,50 @@ impl Activity {
                     let (id,label)=LABELS[row.index];
                     json!({"id":id,"label":label,"avgTokens":num_json(row.avg_tokens),"avgChars":num_json(row.avg_chars),"avgPct":num_json(row.avg_pct)})
                 }).collect();
-                json!({"ok":true,"count":list.len(),"latest":recent.first(),"recent":recent,"averageBreakdown":averages})
+                let savings = savings::estimate(input, &averages, list.len());
+                if path == "/api/usage/savings-estimate" {
+                    savings
+                } else {
+                    json!({"ok":true,"count":list.len(),"latest":recent.first(),"recent":recent,"averageBreakdown":averages,"savingsEstimate":savings})
+                }
             }
         })
+    }
+}
+
+impl Activity {
+    pub(crate) fn reset(
+        &self,
+        input: &Value,
+        keys: &[String],
+        conn: Option<&rusqlite::Connection>,
+    ) -> Value {
+        if input["request"]["method"] != "POST"
+            || input["request"]["path"] != "/api/tokens/reset"
+            || input["canUseConsole"] != true
+            || input["canReadUsage"] != true
+            || input["canResetUsage"] != true
+            || input["policy"]["canResetUsage"] == false
+            || input["policy"]["canReadUsage"] == false
+        {
+            return json!({"ok":false,"error":"console_denied"});
+        }
+        let Some(conn) = conn else {
+            return json!({"ok":false,"error":"history_disabled"});
+        };
+        let remove = || -> rusqlite::Result<usize> {
+            let tx = conn.unchecked_transaction()?;
+            crate::usage_records::init(&tx)?;
+            let mut n = 0;
+            for key in keys {
+                n += tx.execute("DELETE FROM usage_turn_v1 WHERE scope=?1", [key])?;
+            }
+            tx.commit()?;
+            Ok(n)
+        };
+        match remove() {
+            Ok(n) => json!({"ok":true,"removed":n}),
+            Err(_) => json!({"ok":false,"error":"history_failed"}),
+        }
     }
 }

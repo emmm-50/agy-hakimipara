@@ -125,7 +125,7 @@ impl Settings {
             .flatten()
             .find(|s| s.id == id)
             .map(|s| s.text.to_string())
-            .ok_or("snapshot_not_found")?;
+            .ok_or("not_found")?;
         if self.roles.get(role) != Some(&text) {
             self.backup(role, "before_rollback", now)?;
             self.roles.insert(role.into(), text.clone());

@@ -131,6 +131,12 @@ fn tool_reply(name: &str, raw: &str) -> Value {
     }
     let failed =
         fields.contains_key("error") || fields.get("ok").is_some_and(|v| v.get() == "false");
+    if matches!(
+        name,
+        "qq_get_message_images" | "qq_get_forward_msg" | "qq_get_sticker_image"
+    ) {
+        return media(raw, failed);
+    }
     if !failed && matches!(name, "qq_mark_read" | "qq_send_message") {
         let count = |key: &str| {
             fields
@@ -150,6 +156,20 @@ fn tool_reply(name: &str, raw: &str) -> Value {
             ));
             if name == "qq_mark_read" && count("unreadCount") > 0 {
                 summary.push_str(&format!(" through={}", count("readThroughSeq")));
+            }
+        }
+        if fields
+            .get("stickerSkippedByProbability")
+            .is_some_and(|v| v.get() == "true")
+        {
+            summary.push_str(" sticker=skipped");
+        }
+        if let Some(sticker) = fields
+            .get("sticker")
+            .and_then(|v| serde_json::from_str::<Value>(v.get()).ok())
+        {
+            if let Some(id) = sticker["id"].as_str() {
+                summary.push_str(&format!(" sticker={id}"));
             }
         }
         if let Some(v) = fields.get("markReadSkipped") {
@@ -184,4 +204,61 @@ fn model_json(raw: &str) -> String {
         }
     }
     hakimi_continuous::sanitize_str(&out)
+}
+
+// Only MCP image blocks carry bytes. Never expose internal read plans,
+// raw platform envelopes, file names from external providers or URLs.
+fn media(raw: &str, failed: bool) -> Value {
+    let Ok(mut data) = serde_json::from_str::<Value>(raw) else {
+        return text("invalid_media", true);
+    };
+    if failed {
+        return text(data["error"].as_str().unwrap_or("media_failed"), true);
+    }
+    let mut details = json!({"ok":true});
+    for field in [
+        "messageId",
+        "id",
+        "sticker",
+        "messages",
+        "mediaTimedOut",
+        "truncated",
+    ] {
+        if let Some(v) = data.get_mut(field) {
+            details[field] = v.take();
+        }
+    }
+    let mut images = vec![];
+    for src in data["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(data.get("image"))
+        .take(8)
+    {
+        let Some(mime) = src["mimeType"]
+            .as_str()
+            .filter(|s| matches!(*s, "image/png" | "image/jpeg" | "image/gif" | "image/webp"))
+        else {
+            continue;
+        };
+        let Some(bytes) = src["data"].as_str().filter(|s| {
+            !s.is_empty()
+                && s.len() <= 2 * 1024 * 1024
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+        }) else {
+            continue;
+        };
+        images.push(json!({"type":"image","mimeType":mime,"data":bytes}));
+    }
+    if images.is_empty() && !details["messages"].is_array() {
+        return text("image_unavailable", true);
+    }
+    details["imageCount"] = images.len().into();
+    images.insert(
+        0,
+        json!({"type":"text","text":model_json(&details.to_string())}),
+    );
+    json!({"isError":false,"content":images})
 }

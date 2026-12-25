@@ -10,6 +10,9 @@ mod chain;
 mod cli_events;
 mod console;
 mod content_guard;
+pub fn sensitive_text(text: &str) -> bool {
+    content_guard::sensitive(text)
+}
 mod context;
 mod cross_group;
 mod delay;

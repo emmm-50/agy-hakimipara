@@ -8,8 +8,7 @@ pub(super) fn handles(path: &str) -> bool {
         path,
         "/api/status"
             | "/api/onebot/config"
-            | "/api/whitelist"
-            | "/api/permissions"
+            | "/api/onebot/contacts"
             | "/api/pending"
             | "/api/presets"
     )
@@ -17,84 +16,6 @@ pub(super) fn handles(path: &str) -> bool {
 
 fn unavailable(reason: &str) -> Value {
     json!({"ok":false,"error":reason,"status":501})
-}
-
-fn keys(config: &Value, kind: &str) -> Vec<String> {
-    let mut ids = vec![];
-    for k in config["__overviewKeys"].as_array().into_iter().flatten() {
-        let Some((prefix, id)) = k.as_str().and_then(|s| s.split_once(':')) else {
-            continue;
-        };
-        if prefix == kind
-            && !id.is_empty()
-            && id.bytes().all(|b| b.is_ascii_digit())
-            && !ids.iter().any(|s| s == id)
-        {
-            ids.push(id.to_owned());
-        }
-    }
-    ids
-}
-
-fn whitelist(config: &Value) -> Value {
-    let groups = keys(config, "group");
-    let mut private = keys(config, "private");
-    let policy = &config["policy"];
-    let owner = &policy["ownerQQ"];
-    let owner = private
-        .iter()
-        .find(|id| owner == id.as_str() || owner.as_u64().is_some_and(|n| n.to_string() == **id))
-        .cloned();
-    // The implicit owner exception is not an explicit whitelist entry.
-    if let Some(id) = &owner {
-        let allow = policy["allow"]
-            .get("private")
-            .filter(|v| !v.is_null())
-            .unwrap_or(&policy["allow"]["privates"]);
-        if !allow
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|v| v == id || v.as_u64().is_some_and(|n| n.to_string() == *id))
-        {
-            private.retain(|v| v != id);
-        }
-    }
-    json!({"ok":true,"allow":{"groups":groups,"private":private},"ownerQQ":owner,"partial":true,"readOnly":true})
-}
-
-fn permissions(config: &Value) -> Value {
-    let groups = keys(config, "group");
-    let matrix = &config["policy"]["botPermissions"];
-    let mut global = json!({});
-    let mut auto = json!({});
-    let mut overrides = json!({});
-    // Only project the three autonomous actions actually routed through
-    // this adapter. Other controls remain visibly unavailable.
-    for name in [
-        "sendText",
-        "atMention",
-        "atAll",
-        "sendSticker",
-        "sendImage",
-        "sendPoke",
-        "emojiLike",
-        "deleteMsg",
-        "sendForward",
-    ] {
-        let supported = matches!(name, "sendText" | "atMention" | "sendForward");
-        global[name] = (supported && matrix["global"][name] != false).into();
-        auto[name] = (supported && matrix["roles"]["autonomous"][name] != false).into();
-        if supported {
-            for id in &groups {
-                if let Some(v) = matrix["groups"][id][name].as_bool() {
-                    overrides[id][name] = v.into();
-                }
-            }
-        }
-    }
-    json!({"ok":true,"config":{"global":global,"roles":{"autonomous":auto},"groups":overrides},
-        "allowGroups":groups,"partial":true,"readOnly":true,"supportedActions":["sendText","atMention","sendForward"]})
 }
 
 pub(super) fn project(
@@ -129,13 +50,25 @@ pub(super) fn project(
                 status["mode"] = mode.into();
             }
         }
+        "/api/onebot/contacts" => {
+            if config["permissions"]["canReadContacts"] != true
+                || config["policy"]["canReadContacts"] == false
+                || config["policy"]["tools"]["getContacts"] == false
+                || config["policy"]["socialV2"]["tools"]["getContacts"] == false
+            {
+                return Err("console_denied");
+            }
+            *status = if platform.is_some() {
+                json!({"ok":true,"readPlan":{"kind":"contacts"}})
+            } else {
+                unavailable("platform_not_configured")
+            };
+        }
         "/api/onebot/config" => {
             *status = platform
                 .map(Platform::public_config)
                 .unwrap_or_else(|| unavailable("platform_not_configured"))
         }
-        "/api/whitelist" => *status = whitelist(config),
-        "/api/permissions" => *status = permissions(config),
         "/api/presets" => *status = unavailable("presets_unavailable"),
         "/api/pending" => *status = unavailable("pending_approvals_unavailable"),
         _ => return Ok(false),

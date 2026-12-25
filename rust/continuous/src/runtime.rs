@@ -1,6 +1,7 @@
 //! Explicit local transports, one serialized owner of all application state.
 mod model;
 mod overview;
+mod resolve;
 use crate::{
     http_console::{random_hex, Console},
     mcp::Admin,
@@ -117,11 +118,19 @@ fn output(raw: &str) -> Result<()> {
         .and_then(|_| out.flush())
         .map_err(|_| "output_closed")
 }
+struct Query {
+    until: Instant,
+    request: Value,
+    plan: Value,
+    tx: Response,
+}
 struct Runtime<'a> {
     host: Host,
     db: Option<&'a Connection>,
     config: Value,
     pending: HashMap<String, Response>,
+    queries: HashMap<u64, Query>,
+    query_id: u64,
     pool: Option<model::Pool>,
     platform: Option<Platform>,
     console: Option<Console>,
@@ -238,6 +247,8 @@ impl<'a> Runtime<'a> {
             db,
             config,
             pending: HashMap::new(),
+            queries: HashMap::new(),
+            query_id: 0,
             pool,
             platform,
             console,
@@ -318,7 +329,15 @@ impl<'a> Runtime<'a> {
         }
     }
     fn event(&mut self, event: Event, now: i64) -> Result<()> {
-        let (mut req, rpc, external) = match event {
+        let mut resolved = None;
+        let (mut req, mut rpc, external) = match event {
+            Event::Platform(mut v) if v["op"] == "platformQuery" => {
+                let Some(q) = v["id"].as_u64().and_then(|id| self.queries.remove(&id)) else {
+                    return Ok(());
+                };
+                resolved = Some((q.plan, v["result"].take()));
+                (q.request, Some(q.tx), false)
+            }
             Event::Input(v) => (v, None, true),
             Event::Rpc(v, tx) => (v, Some(tx), false),
             Event::Platform(v) | Event::Internal(v) => (v, None, false),
@@ -373,6 +392,14 @@ impl<'a> Runtime<'a> {
         }
         let key = self.host.bound_key(&id).map(str::to_owned);
         req["now"] = now.into();
+        let check = rpc.is_some()
+            && self.platform.is_some()
+            && (req["request"]["path"] == "/api/onebot/contacts"
+                || matches!(
+                    req["tool"]["name"].as_str(),
+                    Some("qq_get_message_detail" | "qq_get_message_images" | "qq_get_forward_msg")
+                ));
+        let original = check.then(|| req.clone());
         let view = (op == "console"
             && req["request"]["method"] == "GET"
             && req["request"]["path"]
@@ -413,10 +440,40 @@ impl<'a> Runtime<'a> {
                         {
                             status["consolePort"] = self.console.as_ref().map(Console::port).into();
                         }
-                        out.result = status.to_string()
+                        out.result = status.to_string();
+                        if check {
+                            out.tool_data = Some(status);
+                        }
                     }
                     Ok(false) => {}
                     Err(code) => out.result = json!({"ok":false,"error":code}).to_string(),
+                }
+            }
+        }
+        if let Some(request) = original {
+            let current = out.tool_data.take().unwrap_or(Value::Null);
+            let keys = self.host.overview_keys(&request);
+            if let Some((plan, reply)) = resolved {
+                out.result = resolve::finish(&plan, &current, &reply, &keys).to_string();
+            } else if let Some(plan) = resolve::plan(&request, &current, &keys) {
+                self.query_id = self.query_id.wrapping_add(1);
+                let id = self.query_id;
+                if self.queries.len() >= 32
+                    || self.platform.as_ref().unwrap().query(id, &plan).is_err()
+                {
+                    out.result = json!({"ok":false,"error":"platform_busy"}).to_string();
+                } else {
+                    self.queries.insert(
+                        id,
+                        Query {
+                            until: Instant::now() + Duration::from_secs(6),
+                            request,
+                            plan,
+                            tx: rpc.take().unwrap(),
+                        },
+                    );
+                    self.effects(&out, now);
+                    return Ok(());
                 }
             }
         }
@@ -455,7 +512,12 @@ impl<'a> Runtime<'a> {
             {
                 self.pending.insert(id.clone(), tx);
             } else {
-                let _ = tx.try_send(Ok(out.result.clone()));
+                let answer = out
+                    .tool_data
+                    .as_ref()
+                    .filter(|v| v["image"]["data"].is_string())
+                    .map_or_else(|| out.result.clone(), Value::to_string);
+                let _ = tx.try_send(Ok(answer));
             }
         } else if external || op != "cliStream" || !out.effects.is_empty() {
             output(&out.render(now))?;
@@ -515,6 +577,14 @@ fn drive(
     let run = (|| {
         loop {
             let time = now();
+            rt.queries.retain(|_, q| {
+                if q.until <= Instant::now() {
+                    let _ = q.tx.try_send(Err("platform_timeout"));
+                    false
+                } else {
+                    true
+                }
+            });
             if let Some(pool) = &mut rt.pool {
                 rt.queue
                     .extend(pool.expire().into_iter().map(Event::Internal));
@@ -538,7 +608,12 @@ fn drive(
                     .as_ref()
                     .and_then(model::Pool::deadline)
                     .map(|t| t.saturating_duration_since(Instant::now()));
-                let wait = deadline.into_iter().chain(process).min();
+                let query = rt
+                    .queries
+                    .values()
+                    .map(|q| q.until.saturating_duration_since(Instant::now()))
+                    .min();
+                let wait = deadline.into_iter().chain(process).chain(query).min();
                 match wait.map_or_else(
                     || rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     |d| rx.recv_timeout(d),

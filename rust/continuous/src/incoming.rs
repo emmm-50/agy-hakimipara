@@ -205,13 +205,21 @@ fn enqueue(input: &mut Value, stored: bool) -> Value {
         return dispatch::empty("ignored");
     };
     apply_route(&mut input["st"], reason.as_deref(), post_mute, &batch);
-    if let Some(reason) = reason.as_deref() {
-        if message::blocked(input, &input["turn"], reason, direct) {
-            return dispatch::empty("blocked");
+    let judge = reason
+        .as_deref()
+        .and_then(|s| message::judge(input, &input["turn"], s, direct));
+    let seq = safe_seq_i64(input.get("triggerSeq")).unwrap_or(0);
+    let mut result = if judge.as_ref().is_some_and(|v| v.blocked) {
+        dispatch::empty("blocked")
+    } else {
+        dispatch::schedule(input, reason.as_deref(), seq)
+    };
+    if input["_reportJudge"] == true {
+        if let Some(judge) = judge {
+            result["wouldSkip"] = judge.would_skip.into();
         }
     }
-    let seq = safe_seq_i64(input.get("triggerSeq")).unwrap_or(0);
-    dispatch::schedule(input, reason.as_deref(), seq)
+    result
 }
 
 pub(crate) fn schedule(

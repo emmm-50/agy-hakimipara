@@ -30,7 +30,7 @@ fn list(map: &Value, first: &str, second: &str) -> Vec<String> {
 }
 
 // The text route evaluates autonomous actions, even when the sender is owner.
-fn action(matrix: &Value, group: &str, name: &str) -> bool {
+pub(crate) fn action(matrix: &Value, group: &str, name: &str) -> bool {
     if group.is_empty() {
         return true;
     }
@@ -182,6 +182,7 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         && action(matrix, group, "sendText");
     let at = send && action(matrix, group, "atMention");
     let allow_forward = action(matrix, group, "sendForward");
+    let sticker = action(matrix, group, "sendSticker");
     let all = send && !private && action(matrix, group, "atAll");
     input["ownerQQ"] = if owner.is_empty() {
         Value::Null
@@ -226,6 +227,7 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         ("canReadForward", "getForwardMsg"),
         ("canListStickers", "listStickers"),
         ("canSendSticker", "sendSticker"),
+        ("canReadStickerImage", "getStickerImage"),
         ("canReadImages", "getImages"),
         ("canReadGroupStyle", "memory"),
         ("canReadSlang", "memory"),
@@ -236,6 +238,7 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
     ] {
         input[field] = (enabled && input[field] == true && p[field] != false && tool(name)).into();
     }
+    input["canSendSticker"] = (input["canSendSticker"] == true && sticker).into();
     input["exposeUserId"] = (p["privacy"]["exposeUserId"] == true).into();
     input["canSendForward"] = (send
         && input["canSendForward"] == true

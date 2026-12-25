@@ -208,6 +208,42 @@ impl Sessions {
     pub(crate) fn persistent_db(&self) -> Option<&rusqlite::Connection> {
         self.owner.as_ref().map(|(db, _)| db)
     }
+    pub(crate) fn clear_schedules(&mut self, keys: &[String]) {
+        for key in keys {
+            if let Some(saved) = self.states.get_mut(key) {
+                for name in [
+                    "pendingWakeTimer",
+                    "readyWake",
+                    "sleepTimer",
+                    "proactiveTimer",
+                    "rateLimitRetryTimer",
+                    "replyCheckTimer",
+                    "pendingWakeReasons",
+                ] {
+                    saved.state.as_object_mut().unwrap().remove(name);
+                }
+            }
+        }
+    }
+    pub(crate) fn reset_scopes(&mut self, keys: &[String]) -> rusqlite::Result<()> {
+        if let Some(db) = self.persistent_db() {
+            let tx = db.unchecked_transaction()?;
+            for key in keys {
+                crate::session_store::remove(&tx, key)?;
+            }
+            tx.commit()?;
+        }
+        for key in keys {
+            self.states.remove(key);
+            self.active.remove(key);
+            self.policies.remove(key);
+        }
+        self.seen.retain(|item| {
+            item.rsplit_once(':')
+                .is_none_or(|(k, _)| !keys.iter().any(|key| key == k))
+        });
+        Ok(())
+    }
     pub(crate) fn persistent_enabled(&self) -> bool {
         self.owner.is_some()
     }

@@ -1,4 +1,9 @@
+mod builtin;
 use super::*;
+pub(crate) use builtin::{lookup, segment};
+pub(super) fn image(input: &Value, basis: &Value) -> Value {
+    builtin::image(input, basis)
+}
 use crate::facts::bounded;
 use crate::session_memory::clip;
 use std::collections::hash_map::RandomState;
@@ -149,6 +154,10 @@ pub(super) fn list(input: &Value, basis: &Value) -> Value {
             )
         })
         .collect();
+    if builtin::enabled(basis) {
+        items.retain(|v| !text(&v["id"]).starts_with("local:"));
+        items.extend_from_slice(builtin::entries());
+    }
     let total = items.len();
     if query.is_empty() {
         interleave(&mut items);

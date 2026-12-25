@@ -1,5 +1,6 @@
 //! Offline owner of the trusted envelope and fair session dispatch. No real
 //! transport, background timer, credential, or CLI process is involved.
+mod access;
 mod console_api;
 mod input;
 mod models;
@@ -15,6 +16,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Default)]
 pub struct Output {
     pub result: String,
+    pub tool_data: Option<Value>,
     pub effects: Vec<Effect>,
     pub pending: bool,
     pub console_status: Option<Value>,
@@ -58,7 +60,13 @@ impl Output {
         self.next = Some(self.next.map_or(at, |old| old.min(at)));
     }
     fn effect(&mut self, body: Value, reply: &Reply) {
-        let encoded = crate::encode(&body, reply.escapes.clone()).expect("JSON value");
+        let encoded = if body["plan"]["sticker"].is_object() {
+            let mut visible = body.clone();
+            visible["plan"].as_object_mut().unwrap().remove("wire");
+            visible.to_string()
+        } else {
+            crate::encode(&body, reply.escapes.clone()).expect("JSON value")
+        };
         let reset = reply.value["rotationReason"].is_string();
         let result_json = body
             .get("result")
@@ -97,6 +105,8 @@ impl Output {
 pub struct Host {
     sessions: Sessions,
     models: models::Models,
+    access: access::Access,
+    prepared: HashMap<String, u64>,
     settings: crate::console::Settings,
     activity: crate::console::Activity,
     config: Value,
@@ -113,6 +123,8 @@ impl Host {
     pub fn new(sessions: Sessions) -> Self {
         Self {
             sessions,
+            access: Default::default(),
+            prepared: Default::default(),
             models: Default::default(),
             settings: Default::default(),
             activity: Default::default(),
@@ -217,6 +229,15 @@ impl Host {
     fn request(&self, key: &str, op: &str) -> Value {
         let mut v = input::request(&self.config, key, op, self.now);
         self.settings.inject(&mut v);
+        self.access.apply(key, &mut v);
+        if op == "console" {
+            if let Some(choice) = self.models.selection(key) {
+                v["model"] = choice["model"].clone();
+            }
+        }
+        if v["roleState"]["mode"] == "silent" {
+            v["canSendMessage"] = false.into();
+        }
         v
     }
     pub fn model_permissions(&self, key: &str) -> Value {
@@ -233,6 +254,10 @@ impl Host {
         v
     }
     fn allowed(&self, key: &str) -> bool {
+        let mut req = self.request(key, "console");
+        crate::session_policy::apply(&mut req, &mut None)
+    }
+    fn runnable(&self, key: &str) -> bool {
         let mut req = self.request(key, "tick");
         crate::session_policy::apply(&mut req, &mut None) && !crate::incoming::paused(&req)
     }
@@ -275,7 +300,9 @@ impl Host {
                 if v["config"]["send"]["contentGuard"] != false {
                     self.sessions.require_content_guard();
                 }
+                let access = access::Access::open(&v["config"], self.sessions.persistent_db())?;
                 self.models = models::Models::open(&v["config"], self.sessions.persistent_db())?;
+                self.access = access;
                 self.settings = settings;
                 self.limit = limit;
                 self.config = v["config"].take();
@@ -291,6 +318,7 @@ impl Host {
                 req["normalizeEvent"] = true.into();
                 let previous = self.sessions.flight(&key).map(|f| f.id().to_owned());
                 let r = self.call(req, db)?;
+                self.access.record(&key, &r.value["dispatch"]);
                 if let Some(id) = previous.filter(|_| self.sessions.flight(&key).is_none()) {
                     out.effect(json!({"type":"cancelled","key":key,"turnId":id}), &r);
                 }
@@ -384,8 +412,11 @@ impl Host {
             "cancel" => (),
             _ => return Err("invalid_operation"),
         }
-        let r = self.call(req, db)?;
+        let mut r = self.call(req, db)?;
         if self.sessions.flight(&key).is_none() {
+            if matches!(op, "cancel" | "fail") {
+                self.prepared.remove(&key);
+            }
             self.due.remove(&key);
             self.keys.retain(|k| k != &key);
             self.keys.push_back(key.clone());
@@ -405,6 +436,31 @@ impl Host {
                 &r,
             );
         }
+        if op == "toolCall" {
+            if r.value["image"]["data"].is_string() {
+                let data = r.value["image"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("data")
+                    .unwrap();
+                r.value["image"]["base64Length"] = data.as_str().unwrap().len().into();
+                r.encoded = r.value.to_string();
+                r.value["image"]["data"] = data;
+                out.tool_data = Some(r.value);
+                out.result = r.encoded;
+                return Ok(());
+            }
+            if r.value.get("readPlan").is_some()
+                || r.value["info"]["messageId"].is_number()
+                || r.value["info"]["messageId"].is_string()
+            {
+                out.tool_data = Some(r.value.clone());
+            }
+        }
+        if r.value["plan"]["sticker"].is_object() {
+            r.value["plan"].as_object_mut().unwrap().remove("wire");
+            r.encoded = r.value.to_string();
+        }
         out.result = r.encoded;
         Ok(())
     }
@@ -417,13 +473,14 @@ impl Host {
                 continue;
             };
             let id = f.id().to_owned();
-            let allowed = self.allowed(&key);
+            let allowed = self.runnable(&key);
             if f.expired(self.now) || (!allowed && !f.awaiting_confirmation()) {
                 let mut req = self.request(&key, "cancel");
                 req["turnId"] = id.clone().into();
                 let r = self.call(req, db)?;
                 if self.sessions.flight(&key).is_none() {
                     self.due.remove(&key);
+                    self.prepared.remove(&key);
                     out.effect(json!({"type":"cancelled","key":key,"turnId":id}), &r);
                     continue;
                 }
@@ -476,7 +533,7 @@ impl Host {
                     _ => (),
                 }
             }
-            if !self.allowed(&key) {
+            if !self.runnable(&key) {
                 self.due.insert(key, None);
                 continue;
             }
@@ -495,7 +552,25 @@ impl Host {
                 continue;
             }
             self.due.remove(&key);
-            let r = self.call(self.request(&key, "prepare"), db)?;
+            let mut prepare = self.request(&key, "prepare");
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut signature = DefaultHasher::new();
+            self.models
+                .selection(&key)
+                .map(Value::to_string)
+                .hash(&mut signature);
+            for field in [
+                &prepare["sessionRole"],
+                &prepare["contextRequest"]["roleCard"],
+                &prepare["contextRequest"]["initialPrompt"],
+            ] {
+                field.to_string().hash(&mut signature);
+            }
+            let version = signature.finish();
+            if self.prepared.get(&key) != Some(&version) {
+                prepare["_newContext"] = true.into();
+            }
+            let r = self.call(prepare, db)?;
             if r.value["status"] != "prepared" {
                 if r.value.get("error").is_some() {
                     out.effect(
@@ -505,6 +580,7 @@ impl Host {
                 }
                 continue;
             }
+            self.prepared.insert(key.clone(), version);
             running += 1;
             if let Some(end) = r.value["expiresAt"].as_i64() {
                 out.due(end);

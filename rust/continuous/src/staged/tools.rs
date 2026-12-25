@@ -17,6 +17,7 @@ pub(super) fn tool(
         "canReadImages",
         "canReadForward",
         "canSendSticker",
+        "canReadStickerImage",
         "canListStickers",
         "canReadStatus",
         "canReadPrompt",
@@ -76,7 +77,7 @@ pub(super) fn tool(
         input["sessionRole"] = f.basis["sessionRole"].clone();
         input["contextRequest"] = serde_json::json!({"roleCard":f.basis["roleCard"]});
         crate::console::view(&mut input)
-    } else if input["op"] == "sendMessage" {
+    } else if matches!(input["op"].as_str(), Some("sendMessage" | "sendSticker")) {
         if f.uncertain {
             return Err("delivery_unknown");
         }
@@ -85,10 +86,24 @@ pub(super) fn tool(
         }
         input["canSendMessage"] = input["toolSendAllowed"].clone();
         let now = input["now"].as_i64().ok_or("invalid_request")?;
-        let mut result = crate::send_tool::reserve(&mut input, &f.basis, now);
-        if result["ok"] == true {
+        let mut result = crate::send_tool::reserve(&mut input, &mut f.basis, now);
+        if result["ok"] == true && result["plan"].is_object() {
             f.send_plan = result["plan"].clone();
             f.render(&input, &mut result["plan"]);
+            if result["plan"]["sticker"].is_object()
+                && !result["plan"]["wire"]["bubbles"]
+                    .as_array()
+                    .and_then(|b| b.last())
+                    .and_then(Value::as_array)
+                    .and_then(|b| b.last())
+                    .is_some_and(|v| {
+                        v["data"]["file"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("base64://"))
+                    })
+            {
+                return Err("sticker_unavailable");
+            }
         }
         (result, vec![])
     } else if matches!(

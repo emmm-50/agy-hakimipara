@@ -95,6 +95,16 @@ const TOOLS: &[(&str, &str, &str)] = &[
         "查看当前会话可见的合并转发引用。",
     ),
     (
+        "qq_get_sticker_image",
+        "canReadStickerImage",
+        "按表情 ID 查看内置图片。",
+    ),
+    (
+        "qq_send_sticker",
+        "canSendSticker",
+        "单独发送当前授权的内置表情。",
+    ),
+    (
         "qq_list_stickers",
         "canListStickers",
         "检索宿主提供的本地表情目录。",
@@ -104,14 +114,26 @@ pub(super) fn allowed(name: &str, permissions: &Value) -> bool {
     TOOLS.iter().any(|&(tool, flag, _)| {
         tool == name
             && permissions[flag] == true
+            && (flag != "canSendSticker" || permissions["canSendMessage"] == true)
             && (!matches!(flag, "canReadHistory" | "canReadActiveMembers")
                 || permissions["canReadRecent"] == true)
     })
 }
 pub(super) fn list(permissions: &Value) -> Value {
-    let tools:Vec<_>=TOOLS.iter().filter(|(name,_,_)|allowed(name,permissions)).map(|(name,_,description)|{
-        json!({"name":name,"description":description,"inputSchema":schema(name)})
-    }).collect();
+    let tools: Vec<_> = TOOLS
+        .iter()
+        .filter(|(name, _, _)| allowed(name, permissions))
+        .map(|(name, _, description)| {
+            let mut schema = schema(name);
+            if *name == "qq_send_message" && permissions["canSendSticker"] != true {
+                schema["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("stickerId");
+            }
+            json!({"name":name,"description":description,"inputSchema":schema})
+        })
+        .collect();
     json!({"tools":tools})
 }
 fn schema(name: &str) -> Value {
@@ -129,6 +151,11 @@ fn schema(name: &str) -> Value {
             (json!({"messageId":id}), &["messageId"])
         }
         "qq_get_forward_msg" => (json!({"id":id,"includeImages":boolean}), &["id"]),
+        "qq_get_sticker_image" => (json!({"stickerId":string}), &["stickerId"]),
+        "qq_send_sticker" => (
+            json!({"stickerId":string,"replyToMessageId":id,"atUserId":id}),
+            &["stickerId"],
+        ),
         "qq_list_stickers" => (json!({"query":string,"count":number,"limit":number}), &[]),
         "qq_mark_read" => (json!({"throughSeq":seq}), &[]),
         "qq_set_wake_config" => {
@@ -144,7 +171,7 @@ fn schema(name: &str) -> Value {
         }
         "qq_send_message" => (
             json!({"messages":{"anyOf":[string,{"type":"array","minItems":1,"items":string}]},
-            "throughSeq":id,"replyToMessageId":id,"atUserId":id}),
+            "throughSeq":id,"replyToMessageId":id,"atUserId":id,"stickerId":string}),
             &["messages"],
         ),
         "qq_wait_for_messages" => (
