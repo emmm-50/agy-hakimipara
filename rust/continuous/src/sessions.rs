@@ -179,6 +179,7 @@ impl Sessions {
                     "incoming"
                         | "enqueue"
                         | "fire"
+                        | "tick"
                         | "resume"
                         | "deliver"
                         | "searchHistory"

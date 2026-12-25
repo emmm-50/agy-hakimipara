@@ -138,6 +138,7 @@ fn prepare(
     for field in [
         "send",
         "canAtMention",
+        "autoReplyCheckMs",
         "wait",
         "clientLsMode",
         "canWaitMessages",

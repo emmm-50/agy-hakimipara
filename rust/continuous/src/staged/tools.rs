@@ -119,6 +119,13 @@ fn confirm_send(
         escapes = cuts.escapes;
         let mut st = input["st"].take();
         crate::incoming::store_sent(&input, &mut st, records);
+        if reply["ok"] == true && reply["markedRead"] != true {
+            input.as_object_mut().unwrap().remove("autoReplyCheckMs");
+            if let Some(ms) = f.basis.get("autoReplyCheckMs") {
+                input["autoReplyCheckMs"] = ms.clone();
+            }
+            crate::session_clock::after_turn(&input, &mut st);
+        }
         input["st"] = st;
     }
     reply

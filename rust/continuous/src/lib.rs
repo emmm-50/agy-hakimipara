@@ -33,6 +33,7 @@ mod rotation;
 mod route;
 mod segments;
 mod send_tool;
+mod session_clock;
 mod session_memory;
 mod session_policy;
 mod session_reply;
@@ -84,7 +85,9 @@ pub(crate) fn process_value(
     db: Option<&rusqlite::Connection>,
     session: bool,
 ) -> rusqlite::Result<(Value, Vec<(char, u16)>)> {
-    if matches!(input["op"].as_str(), Some("enqueue" | "resume" | "fire")) {
+    if (session && input["op"] == "tick")
+        || matches!(input["op"].as_str(), Some("enqueue" | "resume" | "fire"))
+    {
         return Ok((incoming::schedule(input, db, session)?, Vec::new()));
     }
     let incoming = input["op"] == "incoming";

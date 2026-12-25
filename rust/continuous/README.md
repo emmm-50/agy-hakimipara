@@ -202,3 +202,7 @@ prepare 的 contextGuard 对象开启轮转判断，可设 maxContextTokens、ma
 ## 授权共享账本
 
 在同一隔离库中，querySharedMemory 需要 canReadSharedMemory，upsertSharedMemory、pinSharedMemory 和 removeSharedMemory 需要 canWriteSharedMemory。回合内调用还要匹配 turnId 及准备时权限。prepare 若显式授权读取共享记忆，则从库中筛选并注入已请求的上下文。会话入口拒绝外部提供的账本、共享预拼接文本或共享配置，配置与主人身份来自已绑定 policy。公开写入还要求可信调用方明确传 sharedPublicApproved=true，程序本身不代做外部审核。合成库检查未审核公开写入被拒，主人私聊看到两项，群提示只有公开的一项。
+
+## 手动时钟
+
+tick 由调用方传当前毫秒 now，处理同会话到期、重试和待重放项，返回 dispatch 和 nextDueAt。显式 proactive 配置可启用主动检查，私聊限主人。直接回复不挂回复检查，工具成功且未自动标读时才按预睡设置安排。prepare 或 deliver 消费定时选择时仍须满足相同配置。实测固定间隔 60000 毫秒，到期前 1 毫秒 idle，到期时选中 proactiveCheck 并可 prepare。程序不使用后台计时器。

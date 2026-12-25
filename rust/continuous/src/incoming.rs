@@ -133,7 +133,9 @@ pub(crate) fn consume_ready(
     let seq = safe_seq_i64(ready.get("seq"))?;
     let private = key.starts_with("private:");
     input["st"].as_object_mut()?.remove("readyWake");
-    if !backlog::relevant(input, &reason, seq) {
+    if (session && !crate::session_clock::allowed(input, &reason))
+        || !backlog::relevant(input, &reason, seq)
+    {
         return None;
     }
     if session {
@@ -231,6 +233,8 @@ pub(crate) fn schedule(
         dispatch::empty("ignored")
     } else if input["st"]["readyWake"].is_object() {
         dispatch::empty("idle")
+    } else if session && input["op"] == "tick" {
+        crate::session_clock::tick(&mut input)
     } else if input["op"] == "fire" {
         if session {
             crate::wake_rate::fire(&mut input)
@@ -240,17 +244,24 @@ pub(crate) fn schedule(
     } else {
         backlog::resume(&mut input)
     };
-    if session {
-        crate::wake_rate::admit(&mut input, &mut dispatch);
+    if session && dispatch["action"] == "ready" {
+        if crate::session_clock::allowed(&input, dispatch["reason"].as_str().unwrap_or_default()) {
+            crate::wake_rate::admit(&mut input, &mut dispatch);
+        } else {
+            dispatch = dispatch::empty("ignored");
+        }
     }
     if dispatch["action"] == "ready" {
         input["st"]["readyWake"] =
             json!({"key":input["key"],"reason":dispatch["reason"],"seq":dispatch["seq"]});
     }
-    Ok(Value::Object(Map::from_iter([
-        ("st".into(), input["st"].take()),
-        ("dispatch".into(), dispatch),
-    ])))
+    let mut output = json!({});
+    if input["op"] == "tick" {
+        output["nextDueAt"] = crate::session_clock::next_due(&input);
+    }
+    output["st"] = input["st"].take();
+    output["dispatch"] = dispatch;
+    Ok(output)
 }
 
 pub(crate) fn sent_records(input: &Value, turn: &Value, cuts: &mut PreviewCuts<'_>) -> Vec<Value> {

@@ -21,6 +21,7 @@ pub(crate) fn compact(output: &Value) -> Value {
             "stored",
             "related",
             "dispatch",
+            "nextDueAt",
             "action",
             "seq",
             "mutedUntil",
