@@ -220,7 +220,7 @@ pub(crate) fn run(
         *active = None;
         return Ok((output, vec![]));
     }
-    if incoming::paused(&input) {
+    if input["op"] != "confirm" && incoming::paused(&input) {
         return Err("session_denied");
     }
     let confirm = input["op"] == "confirm";

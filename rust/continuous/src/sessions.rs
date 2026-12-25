@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 #[derive(Default)]
 pub struct Sessions {
     owner: Option<(rusqlite::Connection, std::fs::File)>,
+    policies: HashMap<String, Value>,
     active: HashMap<String, crate::staged::Flight>,
     states: HashMap<String, Saved>,
     seen: VecDeque<String>,
@@ -171,9 +172,6 @@ impl Sessions {
         {
             return reject("invalid_operation");
         }
-        if input["sessionAllowed"] == false || input["enabled"] == false {
-            return reject("session_denied");
-        }
         let Some(key) = input["key"].as_str().and_then(canonical) else {
             return reject("invalid_key");
         };
@@ -181,6 +179,24 @@ impl Sessions {
             return reject("scope_mismatch");
         }
         input["key"] = Value::String(key.clone());
+        // A revoked policy stays revoked even if this operation is denied.
+        let mut policy = self.policies.get(&key).cloned();
+        let allowed = crate::session_policy::apply(&mut input, &mut policy);
+        if input["policy"].is_object() {
+            if let Some(p) = policy {
+                self.policies.insert(key.clone(), p);
+            }
+        }
+        if !allowed
+            || (input["op"] != "confirm"
+                && (input["sessionAllowed"] == false || input["enabled"] == false))
+        {
+            return reject("session_denied");
+        }
+        let redact = input["canSendMessage"] == false
+            || input["sessionAllowed"] == false
+            || input["enabled"] == false
+            || crate::incoming::paused(&input);
         if matches!(
             input["op"].as_str(),
             Some("searchHistory" | "listHistoryPage" | "getHistoryContext")
@@ -192,6 +208,12 @@ impl Sessions {
                 && !input["event"].is_object())
         {
             return reject("invalid_request");
+        }
+        if matches!(input["op"].as_str(), Some("incoming" | "enqueue"))
+            && input["normalizeEvent"] == true
+            && !crate::segments::normalize(&mut input)
+        {
+            return serde_json::to_string(&json!({"key":key,"stored":false,"status":"ignored"}));
         }
         let now = input["now"].as_f64().unwrap_or_default() as i64;
         let mut flight = self.active.get(&key).cloned();
@@ -326,6 +348,9 @@ impl Sessions {
             {
                 wake_config::ensure(&mut output["st"], &wake, &key, now);
             }
+        }
+        if redact {
+            crate::session_policy::redact(&mut output);
         }
         escapes.extend(new_escapes);
         output.as_object_mut().unwrap().remove("seenMessageIds");

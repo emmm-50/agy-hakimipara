@@ -10,7 +10,7 @@ fn head(text: &str, limit: usize) -> String {
     String::from_utf16_lossy(&units[..truncate_text_cut(&units, limit)])
 }
 
-fn summary(text: &str) -> String {
+pub(crate) fn summary(text: &str) -> String {
     let mut clean = String::new();
     let mut previous_control = false;
     for c in text.chars() {

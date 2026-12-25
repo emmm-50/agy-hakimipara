@@ -25,6 +25,8 @@ mod plain;
 mod recall;
 mod role;
 mod route;
+mod segments;
+mod session_policy;
 mod session_reply;
 mod session_store;
 mod sessions;
