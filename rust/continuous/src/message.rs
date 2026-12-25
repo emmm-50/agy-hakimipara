@@ -86,10 +86,18 @@ fn original_state(
 
 /// Processes a single post-ingest message turn without performing any I/O.
 pub(crate) fn process(input: &Value, cuts: &mut crate::PreviewCuts<'_>) -> Value {
+    process_with_turn(input, &input["turn"], cuts)
+}
+
+/// Processes a single post-ingest message turn using the caller-supplied turn.
+pub(crate) fn process_with_turn(
+    input: &Value,
+    turn: &Value,
+    cuts: &mut crate::PreviewCuts<'_>,
+) -> Value {
     let key = js_to_string(&input["key"]);
     let now_ms = raw_number(input.get("now"));
     let st = input.get("st").and_then(Value::as_object);
-    let turn = &input["turn"];
 
     let unread = st
         .and_then(|o| o.get("unread"))

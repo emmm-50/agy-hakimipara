@@ -1,8 +1,14 @@
 //! Local message and snapshot processing. One complete JSON request per call.
 mod budget;
 mod chain;
+mod delay;
+mod event;
+mod finish;
 mod js;
 mod message;
+mod route;
+mod speaker;
+mod stream;
 mod view;
 
 use serde_json::Value;
@@ -14,10 +20,10 @@ pub fn process(input: &Value) -> serde_json::Result<String> {
         input,
         escapes: Vec::new(),
     };
-    let output = if input.get("op").and_then(Value::as_str) == Some("message") {
-        message::process(input, &mut cuts)
-    } else {
-        chain::snapshot(input, &mut cuts)
+    let output = match input.get("op").and_then(Value::as_str) {
+        Some("message") => message::process(input, &mut cuts),
+        Some("event") => crate::event::process(input, &mut cuts),
+        _ => chain::snapshot(input, &mut cuts),
     };
     let mut encoded = serde_json::to_string(&output)?;
     for (marker, unit) in cuts.escapes {

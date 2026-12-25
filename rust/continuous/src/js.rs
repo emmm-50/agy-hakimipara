@@ -105,3 +105,16 @@ impl JsKey {
         }
     }
 }
+
+// Number(undefined) is NaN, while Number(null) is zero.
+pub(crate) fn num(value: Option<&Value>) -> f64 {
+    value.map_or(f64::NAN, js_to_number)
+}
+
+pub(crate) fn num_json(value: f64) -> Value {
+    if value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER {
+        Value::from(value as i64)
+    } else {
+        Value::from(value)
+    }
+}
