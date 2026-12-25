@@ -195,6 +195,12 @@ impl Host {
             plan["atUserId"] = id.into();
         }
         plan["wire"] = crate::wire::render(key, &plan, &json!({}));
+        if source == "template" && plan["wire"]["bubbles"][0][1]["type"] == "text" {
+            let text = plan["wire"]["bubbles"][0][1]["data"]["text"]
+                .as_str()
+                .unwrap_or_default();
+            plan["wire"]["bubbles"][0][1]["data"]["text"] = format!(" {text}").into();
+        }
         if !plan["wire"]["bubbles"].is_array() {
             return Ok(());
         }

@@ -3,32 +3,16 @@
 use crate::js::{js_to_number, num_json};
 use serde_json::{json, Value};
 
-fn rates(model: &str) -> (&'static str, f64, f64, f64) {
-    for (name, hit, miss, output) in [
-        ("gemini-4-carbon", 0.2, 4., 20.),
-        ("gemini-4-argon", 0.2, 4., 20.),
-        ("gemini-4-neon", 0.15, 3., 15.),
-        ("gemini-4-hydrogen", 0.075, 1.5, 7.5),
-        ("gemini-3.8-flash", 0.075, 0.75, 3.75),
-        ("gemini-3.6-flash", 0.075, 0.75, 3.75),
-        ("gemini-3.5-flash-lite", 0.03, 0.3, 2.5),
-        ("claude-opus-5-5", 0.2, 4., 20.),
-        ("claude-sonnet-5-5", 0.1, 2., 10.),
-        ("claude-haiku-5-5", 0.01, 0.1, 0.5),
-        ("gpt-oss-120b", 0.075, 0.15, 0.6),
-    ] {
-        if model == name || model.strip_prefix(name).is_some_and(|s| s.starts_with('-')) {
-            return (name, hit, miss, output);
-        }
-    }
-    ("gemini-4-neon", 0.15, 3., 15.)
-}
-
 pub(super) fn estimate(input: &Value, average: &[Value], samples: usize) -> Value {
     let query = &input["request"]["query"];
-    let (model, hit, miss, output) = rates(input["model"].as_str().unwrap_or(""));
-    let blended = hit * 0.65 + miss * 0.25 + output * 0.10;
-    let cost = |tokens: f64| num_json((tokens / 1e6 * blended * 1e4).round() / 1e4);
+    let rates = crate::usage_records::rates(input["model"].as_str().unwrap_or(""));
+    let model = rates.map(|r| r.0);
+    let cost = |tokens: f64| {
+        rates.map_or(Value::Null, |(_, hit, miss, output)| {
+            let blended = hit * 0.65 + miss * 0.25 + output * 0.10;
+            num_json((tokens / 1e6 * blended * 1e4).round() / 1e4)
+        })
+    };
     let daily = js_to_number(&query["dailyTurns"]);
     let turns = if daily > 0. && daily.is_finite() {
         daily.round().clamp(5., 1000.)

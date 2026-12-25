@@ -236,7 +236,7 @@ impl Sessions {
         now: i64,
     ) -> rusqlite::Result<usize> {
         let mut updates = vec![];
-        let db = self.owner.as_ref().map(|(db,_)|db);
+        let db = self.owner.as_ref().map(|(db, _)| db);
         let tx = db.map(|db| db.unchecked_transaction()).transpose()?;
         let mut count = 0;
         for key in keys {
@@ -379,6 +379,18 @@ impl Sessions {
         }
         let owner = self.owner.as_ref().map(|(db, _)| db);
         let db = owner.or(db);
+        if !host {
+            if let Some(o) = input.as_object_mut() {
+                for field in [
+                    "_instruction",
+                    "_hostEnqueue",
+                    "_newContext",
+                    "_reportJudge",
+                ] {
+                    o.remove(field);
+                }
+            }
+        }
         let console = host && input["op"] == "consoleView";
         let notice = crate::notice::handles(input["op"].as_str().unwrap_or_default());
         let usage = crate::usage_records::handles(input["op"].as_str().unwrap_or_default());

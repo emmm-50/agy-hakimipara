@@ -204,7 +204,10 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
     input["canAtAll"] = all.into();
     for (field, name) in [
         ("canReadUnread", "getUnread"),
-        ("canRepeatChain","repeatChain"),("canGroupWelcome","groupWelcome"),
+        ("canReportFeedback", "feedback"),
+        ("canUseReminders", "reminders"),
+        ("canRepeatChain", "repeatChain"),
+        ("canGroupWelcome", "groupWelcome"),
         ("canReadRecent", "getRecent"),
         ("canMarkRead", "markRead"),
         ("canSetWakeConfig", "setWakeConfig"),

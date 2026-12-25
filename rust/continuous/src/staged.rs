@@ -124,7 +124,7 @@ impl Flight {
         if !self.send_plan.is_null() {
             crate::outbound::rollback(st, &self.send_plan, 0);
         }
-        if self.exposure.is_some() {
+        if self.exposure.is_some() && !matches!(self.reason.as_str(), "inject" | "reminder") {
             if let Some(times) = st["wakeTimes"].as_array_mut() {
                 if let Some(pos) = times.iter().rposition(|v| v.as_i64() == Some(self.started)) {
                     times.remove(pos);
@@ -157,21 +157,36 @@ fn prepare(
     if input["delivered"] == false {
         return Err("invalid_request");
     }
-    let Some((Some(reason), direct, _, _)) = incoming::consume_ready(&mut input, true) else {
+    let instruction = input["_instruction"].is_object();
+    let (reason, direct) = if instruction {
+        if incoming::paused(&input) || input["st"]["notInGroup"] == true {
+            return Err("session_denied");
+        }
+        (
+            input["_instruction"]["reason"]
+                .as_str()
+                .ok_or("invalid_instruction")?
+                .to_owned(),
+            true,
+        )
+    } else if let Some((Some(reason), direct, _, _)) = incoming::consume_ready(&mut input, true) {
+        (reason, direct)
+    } else {
         return Ok((response(&mut input, "", "not_ready", Value::Null), vec![]));
     };
     if input["recordUsage"] == true && db.is_none() {
         return Err("history_disabled");
     }
     crate::rotation::apply(&mut input);
-    if input["contextRequest"].is_object() && input["canReadSharedMemory"] == true {
+    if !instruction && input["contextRequest"].is_object() && input["canReadSharedMemory"] == true {
         let db = db.ok_or("history_disabled")?;
         crate::ledger::init(db)
             .and_then(|_| crate::ledger::inject(&mut input, db))
             .map_err(|_| "history_failed")?;
     }
-    if input["contextRequest"]["recallFacts"] == true
-        || input["contextRequest"]["recallProfiles"] == true
+    if !instruction
+        && (input["contextRequest"]["recallFacts"] == true
+            || input["contextRequest"]["recallProfiles"] == true)
     {
         input["contextRequest"]["sqliteMemory"] = Value::Null;
         if (input["canRecallFacts"] == true && input["contextRequest"]["recallFacts"] == true)
@@ -184,15 +199,23 @@ fn prepare(
                 .map_err(|_| "history_failed")?;
         }
     }
-    let enabled = input["directReplyEnabled"] != false
+    let enabled = !instruction
+        && input["directReplyEnabled"] != false
         && input["contextRequest"]["directReplyEnabled"] != false;
     if !enabled && input["contextRequest"].is_object() {
         input["contextRequest"]["directReplyEnabled"] = false.into();
     }
-    crate::local_hints::prepare(&mut input, &reason);
+    if !instruction {
+        crate::local_hints::prepare(&mut input, &reason);
+    }
     let mut cuts = PreviewCuts::new(&input);
     let meta = json!({"reason":reason,"isDirect":direct});
-    let mut result = message::process_with_turn(&input, &meta, &mut cuts);
+    let mut result = if instruction {
+        json!({"blocked":false,"direct":null,"markedCount":0,"context":crate::context::instruction(&input,&reason),
+            "state":{"modelSeenSeqs":input["st"]["modelSeenSeqs"],"shownContextSeqs":input["st"]["shownContextSeqs"]}})
+    } else {
+        message::process_with_turn(&input, &meta, &mut cuts)
+    };
     let escapes = cuts.escapes;
     let mut patch = json!({});
     let mut basis = json!({"directReplyEnabled":enabled,"directAllowed":input["canSendMessage"]!=false,"canSendMessage":input["toolSendAllowed"]==true});
@@ -238,6 +261,8 @@ fn prepare(
         "canRecallProfiles",
         "affectionConfig",
         "canReadImages",
+        "canReportFeedback",
+        "canUseReminders",
         "canReadForward",
         "canSendSticker",
         "canReadStickerImage",
@@ -274,9 +299,15 @@ fn prepare(
             }
         }
         crate::role::delivered(&input, &mut patch, context["first"] == true);
-        crate::context::record_memory(&mut patch, context, crate::context::rotated(&input));
+        if !instruction {
+            crate::context::record_memory(&mut patch, context, crate::context::rotated(&input));
+        }
     }
-    let through = message::watermark(&input["st"], &patch["modelSeenSeqs"]);
+    let through = if instruction {
+        input["st"]["lastReadThroughSeq"].as_i64().unwrap_or(0)
+    } else {
+        message::watermark(&input["st"], &patch["modelSeenSeqs"])
+    };
     result.as_object_mut().unwrap().remove("state");
     let mut turn = json!({"reason":reason,"isDirect":direct});
     turn["result"] = result;
@@ -423,6 +454,9 @@ pub(crate) fn run(
             return Err("invalid_result");
         }
         let mut model = event::build_turn(&input, &f.reason, f.direct);
+        if matches!(f.reason.as_str(), "inject" | "reminder") {
+            model["isSilentTurn"] = true.into();
+        }
         if f.basis["contextGuard"].is_object() {
             crate::rotation::event_result(&input["turn"]["events"], &mut model);
             model["guardEndedAt"] = now.into();

@@ -271,6 +271,9 @@ impl Pool {
             handle,
         })
     }
+    pub fn connected(&self) -> bool {
+        self.workers.values().any(|w| !w.closed)
+    }
     pub fn info(&self) -> Value {
         json!({"mode":if self.stream{"stream"}else{"print"},"mcp":self.mcp,"model":self.model,"maxWarmProcesses":self.max_idle,"effort":self.effort})
     }

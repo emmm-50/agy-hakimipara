@@ -1,0 +1,254 @@
+{
+  "USD": {
+    "version": "2026-12-06",
+    "currency": "USD",
+    "symbol": "$",
+    "unit": 1000000,
+    "peakMultiplier": 1,
+    "peakWindows": [],
+    "peakWeekdays": [],
+    "holidays": [],
+    "models": {
+      "gemini-4-carbon": {
+        "label": "Gemini 4 Carbon（全思考档位统一）",
+        "off": {
+          "cacheHit": 0.2,
+          "cacheMiss": 4,
+          "cacheWrite": 4,
+          "output": 20
+        }
+      },
+      "gemini-4-argon": {
+        "label": "Gemini 4 Argon（全思考档位统一）",
+        "off": {
+          "cacheHit": 0.2,
+          "cacheMiss": 4,
+          "cacheWrite": 4,
+          "output": 20
+        }
+      },
+      "gemini-4-neon": {
+        "label": "Gemini 4 Neon（全思考档位统一）",
+        "off": {
+          "cacheHit": 0.15,
+          "cacheMiss": 3,
+          "cacheWrite": 3,
+          "output": 15
+        }
+      },
+      "gemini-4-hydrogen": {
+        "label": "Gemini 4 Hydrogen（全思考档位统一）",
+        "off": {
+          "cacheHit": 0.075,
+          "cacheMiss": 1.5,
+          "cacheWrite": 1.5,
+          "output": 7.5
+        }
+      },
+      "gemini-3.8-flash": {
+        "label": "Gemini 3.8 Flash（2026-12-31 前优惠价）",
+        "off": {
+          "cacheHit": 0.075,
+          "cacheMiss": 0.75,
+          "cacheWrite": 0.75,
+          "output": 3.75
+        }
+      },
+      "gemini-3.6-flash": {
+        "label": "Gemini 3.6 Flash（2026-12-31 前优惠价）",
+        "off": {
+          "cacheHit": 0.075,
+          "cacheMiss": 0.75,
+          "cacheWrite": 0.75,
+          "output": 3.75
+        }
+      },
+      "gemini-3.5-flash-lite": {
+        "label": "Gemini 3.5 Flash-Lite",
+        "off": {
+          "cacheHit": 0.03,
+          "cacheMiss": 0.3,
+          "cacheWrite": 0.3,
+          "output": 2.5
+        }
+      },
+      "claude-opus-5-5": {
+        "label": "Claude Opus 5.5（全思考档位统一）",
+        "off": {
+          "cacheHit": 0.2,
+          "cacheMiss": 4,
+          "cacheWrite": 5,
+          "output": 20
+        }
+      },
+      "claude-sonnet-5-5": {
+        "label": "Claude Sonnet 5.5（全思考档位统一）",
+        "off": {
+          "cacheHit": 0.1,
+          "cacheMiss": 2,
+          "cacheWrite": 2.5,
+          "output": 10
+        }
+      },
+      "claude-haiku-5-5": {
+        "label": "Claude Haiku 5.5（≤100K 档）",
+        "off": {
+          "cacheHit": 0.01,
+          "cacheMiss": 0.1,
+          "cacheWrite": 0.125,
+          "output": 0.5
+        }
+      },
+      "gpt-oss-120b": {
+        "label": "GPT-OSS 120B（全思考档位统一）",
+        "off": {
+          "cacheHit": 0.075,
+          "cacheMiss": 0.15,
+          "cacheWrite": 0.15,
+          "output": 0.6
+        }
+      }
+    },
+    "fallbackModel": "gemini-4-neon"
+  },
+  "CNY": {
+    "version": "2026-11-04",
+    "currency": "CNY",
+    "symbol": "¥",
+    "unit": 1000000,
+    "peakMultiplier": 2,
+    "peakWindows": [
+      [
+        9,
+        12
+      ],
+      [
+        14,
+        18
+      ]
+    ],
+    "peakWeekdays": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "holidays": [
+      "2026-01-01",
+      "2026-01-02",
+      "2026-01-03",
+      "2026-02-15",
+      "2026-02-16",
+      "2026-02-17",
+      "2026-02-18",
+      "2026-02-19",
+      "2026-02-20",
+      "2026-02-21",
+      "2026-02-22",
+      "2026-02-23",
+      "2026-04-04",
+      "2026-04-05",
+      "2026-04-06",
+      "2026-05-01",
+      "2026-05-02",
+      "2026-05-03",
+      "2026-05-04",
+      "2026-05-05",
+      "2026-06-19",
+      "2026-06-20",
+      "2026-06-21",
+      "2026-09-25",
+      "2026-09-26",
+      "2026-09-27",
+      "2026-10-01",
+      "2026-10-02",
+      "2026-10-03",
+      "2026-10-04",
+      "2026-10-05",
+      "2026-10-06",
+      "2026-10-07",
+      "2027-01-01",
+      "2027-01-02",
+      "2027-01-03",
+      "2027-02-05",
+      "2027-02-06",
+      "2027-02-07",
+      "2027-02-08",
+      "2027-02-09",
+      "2027-02-10",
+      "2027-02-11",
+      "2027-02-12",
+      "2027-02-13",
+      "2027-04-04",
+      "2027-04-05",
+      "2027-04-06",
+      "2027-05-01",
+      "2027-05-02",
+      "2027-05-03",
+      "2027-05-04",
+      "2027-05-05",
+      "2027-06-09",
+      "2027-06-10",
+      "2027-06-11",
+      "2027-09-15",
+      "2027-09-16",
+      "2027-09-17",
+      "2027-10-01",
+      "2027-10-02",
+      "2027-10-03",
+      "2027-10-04",
+      "2027-10-05",
+      "2027-10-06",
+      "2027-10-07"
+    ],
+    "models": {
+      "deepseek-flash": {
+        "label": "DeepSeek-V4.1-Flash",
+        "off": {
+          "cacheHit": 0.02,
+          "cacheMiss": 1,
+          "cacheWrite": 1,
+          "output": 4
+        }
+      },
+      "deepseek-v4-flash": {
+        "label": "DeepSeek-V4.1-Flash（旧模型名）",
+        "off": {
+          "cacheHit": 0.02,
+          "cacheMiss": 1,
+          "cacheWrite": 1,
+          "output": 4
+        }
+      },
+      "deepseek-v4-flash-vision-exp": {
+        "label": "DeepSeek-V4.1-Flash（视觉实验名）",
+        "off": {
+          "cacheHit": 0.02,
+          "cacheMiss": 1,
+          "cacheWrite": 1,
+          "output": 4
+        }
+      },
+      "deepseek-v4-pro": {
+        "label": "DeepSeek-V4-Pro-0813",
+        "off": {
+          "cacheHit": 0.15,
+          "cacheMiss": 4.5,
+          "cacheWrite": 4.5,
+          "output": 13.5
+        }
+      },
+      "deepseek-pro": {
+        "label": "DeepSeek-V4-Pro-0813（旧模型名）",
+        "off": {
+          "cacheHit": 0.15,
+          "cacheMiss": 4.5,
+          "cacheWrite": 4.5,
+          "output": 13.5
+        }
+      }
+    },
+    "fallbackModel": "deepseek-flash"
+  }
+}

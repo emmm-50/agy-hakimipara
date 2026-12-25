@@ -5,6 +5,26 @@ use serde_json::{json, Value};
 
 const TOOLS: &[(&str, &str, &str)] = &[
     (
+        "qq_report_feedback",
+        "canReportFeedback",
+        "向控制台反馈本次会话中的问题。",
+    ),
+    (
+        "qq_reminder_add",
+        "canUseReminders",
+        "设置当前会话的北京时间提醒；once 未指定日期时取下一次。",
+    ),
+    (
+        "qq_reminder_list",
+        "canUseReminders",
+        "列出当前会话的提醒。",
+    ),
+    (
+        "qq_reminder_remove",
+        "canUseReminders",
+        "按提醒 id 删除当前会话提醒。",
+    ),
+    (
         "qq_get_unread_messages",
         "canReadUnread",
         "查看未读消息，可传 afterSeq 续读。",
@@ -144,6 +164,16 @@ fn schema(name: &str) -> Value {
     let seq = json!({"type":"integer","minimum":0,"maximum":9007199254740991_i64});
     let category = json!({"enum":["activeTopic","pendingThought","memberImpression"]});
     let (mut fields, required): (Value, &[&str]) = match name {
+        "qq_report_feedback" => (
+            json!({"level":{"enum":["info","warning","error"]},"message":string}),
+            &["message"],
+        ),
+        "qq_reminder_add" => (
+            json!({"scheduleType":{"enum":["daily","weekdays","once"]},"time":string,"date":string,
+            "message":{"type":"string","minLength":1,"maxLength":200},"speakVoice":boolean}),
+            &["scheduleType", "time", "message"],
+        ),
+        "qq_reminder_remove" => (json!({"id":string}), &["id"]),
         "qq_get_unread_messages" => (json!({"limit":number,"afterSeq":seq}), &[]),
         "qq_get_recent_messages" => (json!({"limit":number,"offset":number}), &[]),
         "qq_get_my_recent_messages" | "qq_get_active_members" => (json!({"limit":number}), &[]),

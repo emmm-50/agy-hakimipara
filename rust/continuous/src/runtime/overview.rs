@@ -44,6 +44,8 @@ pub(super) fn project(
         "/api/status" => {
             status["onebot"] = platform.map(Platform::health).unwrap_or(Value::Null);
             status["modelConfigured"] = pool.is_some().into();
+            status["dshReady"] = pool.is_some().into();
+            status["dshConnected"] = pool.is_some_and(model::Pool::connected).into();
             if let Some(mode @ ("reserved2" | "closed-agent" | "chat" | "reserved")) =
                 config["policy"]["mode"].as_str()
             {

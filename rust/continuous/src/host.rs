@@ -3,6 +3,7 @@
 mod access;
 mod commands;
 mod console_api;
+mod feedback;
 mod input;
 mod models;
 use crate::sessions::{Reply, Sessions};
@@ -108,10 +109,13 @@ pub struct Host {
     models: models::Models,
     access: access::Access,
     commands: commands::Commands,
+    instructions: HashMap<String, Value>,
+    feedback: feedback::Feedback,
     prepared: HashMap<String, u64>,
     settings: crate::console::Settings,
     activity: crate::console::Activity,
     config: Value,
+    alarm: Option<i64>,
     keys: VecDeque<String>,
     persisted: Vec<String>,
     // Absent = state changed; None = idle. Never rewrite all idle databases on each CLI delta.
@@ -127,11 +131,14 @@ impl Host {
             sessions,
             access: Default::default(),
             commands: Default::default(),
+            instructions: Default::default(),
+            feedback: Default::default(),
             prepared: Default::default(),
             models: Default::default(),
             settings: Default::default(),
             activity: Default::default(),
             config: Value::Null,
+            alarm: None,
             keys: VecDeque::new(),
             persisted: Vec::new(),
             due: HashMap::new(),
@@ -307,6 +314,10 @@ impl Host {
                 let settings =
                     crate::console::Settings::open(&v["config"], self.sessions.persistent_db())?;
                 if op == "init" {
+                    if let Some(db) = self.sessions.persistent_db() {
+                        self.feedback =
+                            feedback::Feedback::load(db).map_err(|_| "feedback_store_failed")?;
+                    }
                     self.persisted = self
                         .sessions
                         .persisted_keys()
@@ -314,6 +325,29 @@ impl Host {
                 }
                 v["config"]["contextGuard"] =
                     crate::console::guard_config(&v["config"]["contextGuard"]);
+                if v["config"]["persistConsoleSettings"] == true {
+                    use rusqlite::OptionalExtension;
+                    let db = self
+                        .sessions
+                        .persistent_db()
+                        .ok_or("persistent_sessions_required")?;
+                    db.execute_batch("CREATE TABLE IF NOT EXISTS console_guard_v1(id INTEGER PRIMARY KEY CHECK(id=1),config TEXT NOT NULL)").map_err(|_|"settings_store_failed")?;
+                    if v["config"]["permissions"]["canManageContextGuard"] == true
+                        && v["config"]["policy"]["canManageContextGuard"] != false
+                    {
+                        if let Some(raw) = db
+                            .query_row("SELECT config FROM console_guard_v1 WHERE id=1", [], |r| {
+                                r.get::<_, String>(0)
+                            })
+                            .optional()
+                            .map_err(|_| "settings_store_failed")?
+                        {
+                            v["config"]["contextGuard"] = crate::console::guard_config(
+                                &serde_json::from_str(&raw).map_err(|_| "settings_store_failed")?,
+                            );
+                        }
+                    }
+                }
                 if v["config"]["send"]["contentGuard"] != false {
                     self.sessions.require_content_guard();
                 }
@@ -323,6 +357,7 @@ impl Host {
                 self.settings = settings;
                 self.limit = self.settings.limit().unwrap_or(limit);
                 self.config = v["config"].take();
+                self.alarm = None;
                 self.due.clear();
                 out.result = json!({"maxConcurrentTurns":self.limit}).to_string();
             }
@@ -361,6 +396,9 @@ impl Host {
             "console" => {
                 let read = v["request"]["method"] == "GET";
                 out.result = self.console(v, db, &mut out)?;
+                if !read {
+                    self.alarm = None;
+                }
                 if read {
                     out.next = self.next;
                     return Ok(out);
@@ -396,6 +434,42 @@ impl Host {
                     .unwrap()
                     .retain(|k, _| crate::tool_bridge::host_field(k));
                 req["tool"] = v["tool"].take();
+                if matches!(
+                    req["tool"]["name"].as_str(),
+                    Some(
+                        "qq_report_feedback"
+                            | "qq_reminder_add"
+                            | "qq_reminder_remove"
+                            | "qq_reminder_list"
+                    )
+                ) {
+                    let mut data =
+                        crate::tool_bridge::project(&req).map_err(|_| "invalid_tool_arguments")?;
+                    let result = if data["op"] == "reportFeedback" {
+                        self.feedback(&data, true)
+                            .unwrap_or_else(|error| json!({"ok":false,"error":error}))
+                    } else if crate::session_policy::apply(&mut data, &mut None)
+                        && self
+                            .sessions
+                            .flight(&key)
+                            .is_some_and(|f| f.allows(&data, "canUseReminders", self.now))
+                    {
+                        self.alarm = None;
+                        crate::reminders::run(
+                            &data,
+                            self.sessions
+                                .persistent_db()
+                                .or(db)
+                                .ok_or("history_disabled")?,
+                        )
+                        .map_err(|_| "history_failed")?
+                    } else {
+                        json!({"ok":false,"error":"tool_denied"})
+                    };
+                    self.activity.record(&req, &result);
+                    out.result = result.to_string();
+                    return Ok(());
+                }
             }
             "complete" | "cliStream" => {
                 if self.sessions.flight(&key).is_some_and(|f| f.waiting()) && op == "complete" {
@@ -495,8 +569,116 @@ impl Host {
         out.result = r.encoded;
         Ok(())
     }
+    fn allow_instruction(&self, key: &str, reason: &str) -> bool {
+        let req = self.request(key, "prepare");
+        if !self.runnable(key) || req["roleState"]["mode"] == "silent" {
+            return false;
+        }
+        let allowed = |flag: &str| req[flag] == true && req["policy"][flag] != false;
+        match reason {
+            "inject" => allowed("canInjectTurn") && allowed("canUseConsole"),
+            "reminder" => {
+                allowed("canUseReminders")
+                    && allowed("canWake")
+                    && allowed("canSendMessage")
+                    && req["policy"]["tools"]["reminders"] != false
+                    && req["policy"]["socialV2"]["tools"]["reminders"] != false
+            }
+            _ => false,
+        }
+    }
+    fn queue_instruction(&mut self, key: &str, reason: &str, text: &str) -> Result<Value> {
+        if key.is_empty() || !self.allow_instruction(key, reason) {
+            return Err("console_denied");
+        }
+        let text = crate::js::js_trim(text);
+        if text.is_empty() || text.encode_utf16().count() > 4000 {
+            return Err("invalid_instruction");
+        }
+        if crate::content_guard::sensitive(text) {
+            return Err("content_blocked");
+        }
+        if self.instructions.contains_key(key) || self.instructions.len() >= 128 {
+            return Err("session_busy");
+        }
+        self.instructions.insert(
+            key.into(),
+            json!({"reason":reason,"text":text,"expires":self.now.saturating_add(300000)}),
+        );
+        self.due.remove(key);
+        if !self.keys.iter().any(|k| k == key) {
+            self.keys.push_back(key.into())
+        }
+        Ok(json!({"ok":true,"key":key,"queued":true}))
+    }
+    fn alarms(&mut self, db: Option<&Connection>, out: &mut Output) -> Result<()> {
+        if self.config["permissions"]["canUseReminders"] != true
+            || self.config["permissions"]["canWake"] != true
+        {
+            return Ok(());
+        }
+        let Some(db) = self.sessions.persistent_db().or(db) else {
+            return Ok(());
+        };
+        if let Some(at) = self.alarm.filter(|at| *at > self.now) {
+            if at != i64::MAX {
+                out.due(at);
+            }
+            return Ok(());
+        }
+        let mut due = vec![];
+        let mut next = i64::MAX;
+        for key in crate::reminders::scopes(db).map_err(|_| "history_failed")? {
+            if !self.allow_instruction(&key, "reminder") {
+                continue;
+            }
+            let when =
+                crate::reminders::next_due(db, &key, self.now).map_err(|_| "history_failed")?;
+            let Some(at) = when else { continue };
+            if at > self.now {
+                next = next.min(at);
+                continue;
+            }
+            if !self.instructions.contains_key(&key) && self.instructions.len() + due.len() < 128 {
+                if let Some(v) =
+                    crate::reminders::take_due(db, &key, self.now).map_err(|_| "history_failed")?
+                {
+                    due.push((key.clone(), v));
+                }
+                if let Some(at) =
+                    crate::reminders::next_due(db, &key, self.now).map_err(|_| "history_failed")?
+                {
+                    next = next.min(at.max(self.now + 1));
+                }
+            }
+        }
+        self.alarm = Some(next);
+        if next != i64::MAX {
+            out.due(next);
+        }
+        for (key, row) in due {
+            self.queue_instruction(
+                &key,
+                "reminder",
+                row["text"].as_str().ok_or("invalid_reminder")?,
+            )?;
+        }
+        Ok(())
+    }
     fn pump(&mut self, db: Option<&Connection>, out: &mut Output) -> Result<()> {
         self.commands.expire(self.now, out);
+        self.alarms(db, out)?;
+        for key in self.instructions.keys().cloned().collect::<Vec<_>>() {
+            let job = &self.instructions[&key];
+            let until = job["expires"].as_i64().unwrap_or(0);
+            if until <= self.now
+                || !self.allow_instruction(&key, job["reason"].as_str().unwrap_or_default())
+            {
+                self.instructions.remove(&key);
+            } else {
+                out.due(until);
+            }
+        }
         let mut running = 0usize;
         // Release leases first so a later key in the rotation cannot hold a
         // stale slot while a different key is already due.
@@ -555,7 +737,8 @@ impl Host {
             if self.sessions.flight(&key).is_some() || self.commands.busy(&key) {
                 continue;
             }
-            if let Some(cached) = self.due.get(&key) {
+            let instruction = self.instructions.contains_key(&key);
+            if let Some(cached) = self.due.get(&key).filter(|_| !instruction) {
                 match cached {
                     None => continue,
                     Some(at) if *at > self.now => {
@@ -569,7 +752,7 @@ impl Host {
                 self.due.insert(key, None);
                 continue;
             }
-            if !self.sessions.ready(&key) {
+            if !instruction && !self.sessions.ready(&key) {
                 let tick = self.call(self.request(&key, "tick"), db)?;
                 if tick.value["dispatch"]["action"] != "ready" {
                     let next = tick.value["nextDueAt"].as_i64();
@@ -585,6 +768,11 @@ impl Host {
             }
             self.due.remove(&key);
             let mut prepare = self.request(&key, "prepare");
+            if let Some(job) = self.instructions.remove(&key) {
+                self.alarm = None;
+                out.due(self.now + 1);
+                prepare["_instruction"] = job;
+            }
             use std::hash::{DefaultHasher, Hash, Hasher};
             let mut signature = DefaultHasher::new();
             self.models

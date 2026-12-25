@@ -142,19 +142,7 @@ fn guide(input: &Value, filtered: &Value, reason: &str, packet: &Value, first: b
     }
     let mut lines = Vec::new();
     if first {
-        let mut identity = input["selfDisplayName"].as_str().unwrap_or("").to_owned();
-        if js_truthy(&input["selfUserId"]) {
-            if !identity.is_empty() {
-                identity.push_str(" / ");
-            }
-            identity.push_str(&format!(
-                "QQ {}",
-                crate::js::js_to_string(&input["selfUserId"])
-            ));
-        }
-        if !identity.is_empty() {
-            lines.push(format!("【你的身份】{identity}"));
-        }
+        lines.push(identity(input));
     }
     lines.push(carry::time_line(filtered));
     lines.push(wake);
@@ -355,4 +343,45 @@ pub(crate) fn record_memory(st: &mut Value, context: &Value, rotated: bool) {
             }
         }
     }
+}
+
+fn identity(input: &Value) -> String {
+    let mut identity = input["selfDisplayName"].as_str().unwrap_or("").to_owned();
+    if js_truthy(&input["selfUserId"]) {
+        if !identity.is_empty() {
+            identity.push_str(" / ");
+        }
+        identity.push_str(&format!(
+            "QQ {}",
+            crate::js::js_to_string(&input["selfUserId"])
+        ));
+    }
+    if !identity.is_empty() {
+        return format!("【你的身份】{identity}");
+    }
+    String::new()
+}
+pub(crate) fn instruction(input: &Value, reason: &str) -> Value {
+    let first = rotated(input) || input["st"]["bootstrapSent"] != true;
+    let picked = crate::role::pick(input, first).unwrap_or_default();
+    let role = input["sessionRole"].as_str().unwrap_or_default();
+    let text = picked["text"].as_str().unwrap_or_default();
+    let role_line = if picked["full"] == true {
+        format!("【当前角色】{role}\n【角色卡】\n{text}\n【角色卡结束】")
+    } else {
+        text.to_string()
+    };
+    let key = input["key"].as_str().unwrap_or_default();
+    let raw = input["_instruction"]["text"].as_str().unwrap_or_default();
+    let directive = if reason == "inject" {
+        format!("【管理员控制台指令】\n{raw}\n请按当前角色执行，禁止复述指令原文。如需向本会话发言，请调用 qq_send_message，完成后结束。")
+    } else {
+        raw.to_string()
+    };
+    let guide = [identity(input), format!("【目标会话】{key}"), directive].join("\n");
+    let mut result = json!({"first":first,"text":format!("{role_line}\n{guide}").trim(),"auditSections":{"role":role_line,"systemGuide":guide}});
+    if input["contextRequest"]["audit"] == true {
+        result["audit"] = crate::audit::sections(input, reason, &result["auditSections"]);
+    }
+    result
 }

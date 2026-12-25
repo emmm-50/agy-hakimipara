@@ -4,7 +4,6 @@ mod cq;
 mod delivery;
 mod health;
 mod inline;
-pub(crate) use inline::Inline;
 mod picture;
 mod query;
 mod socket;

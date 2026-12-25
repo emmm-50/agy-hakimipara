@@ -49,6 +49,15 @@ fn config(v: &Value) -> bool {
 
 fn argument(op: &str, key: &str, v: &Value) -> bool {
     match (op, key) {
+        ("reportFeedback", "level") => matches!(v.as_str(), Some("info" | "warning" | "error")),
+        ("reportFeedback" | "reminderAdd", "message") | ("reminderRemove", "id") => {
+            v.as_str().is_some_and(|s| !js_trim(s).is_empty())
+        }
+        ("reminderAdd", "scheduleType") => {
+            matches!(v.as_str(), Some("daily" | "weekdays" | "once"))
+        }
+        ("reminderAdd", "time" | "date") => v.is_string(),
+        ("reminderAdd", "speakVoice") => v.is_boolean(),
         ("getPrompt", "section") => {
             matches!(v.as_str(), Some("role" | "config" | "memory" | "all"))
         }
@@ -121,6 +130,15 @@ pub(crate) fn project(request: &Value) -> Result<Value, String> {
     }
     let args = &tool["arguments"];
     match op {
+        "reportFeedback" if args["message"].is_null() => return Err(INVALID.into()),
+        "reminderAdd"
+            if ["scheduleType", "time", "message"]
+                .iter()
+                .any(|k| args[*k].is_null()) =>
+        {
+            return Err(INVALID.into())
+        }
+        "reminderRemove" if args["id"].is_null() => return Err(INVALID.into()),
         "getStickerImage" | "sendSticker" if args["stickerId"].is_null() => {
             return Err(INVALID.into())
         }
@@ -227,6 +245,8 @@ pub(crate) fn host_field(name: &str) -> bool {
             | "canReadMyRecent"
             | "canReadMessageDetail"
             | "canReadUnread"
+            | "canReportFeedback"
+            | "canUseReminders"
             | "canReadPrompt"
             | "canReadImages"
             | "canReadForward"
@@ -248,6 +268,10 @@ pub(crate) fn host_field(name: &str) -> bool {
 pub(crate) fn operation(name: &str) -> Option<&'static str> {
     Some(match name {
         "qq_get_active_members" => "getActiveMembers",
+        "qq_report_feedback" => "reportFeedback",
+        "qq_reminder_add" => "reminderAdd",
+        "qq_reminder_list" => "reminderList",
+        "qq_reminder_remove" => "reminderRemove",
         "qq_get_prompt" => "getPrompt",
         "qq_get_message_images" => "getImages",
         "qq_get_forward_msg" => "getForwardMsg",

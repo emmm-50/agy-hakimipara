@@ -1,5 +1,9 @@
-//! One normalized sample per economic turn, on the session owner's transaction.
-//! No provider IDs, prompt text, raw events, prices or cross-scope queries.
+mod price;
+pub(crate) use price::rates;
+// One normalized sample per economic turn, on the session owner's transaction.
+// No provider IDs, prompt text or raw events are persisted.
+use price::Money;
+mod series;
 use crate::js::{num, num_json, safe_seq_i64};
 use hakimi_bm25::receipt::MAX_SAFE_INTEGER;
 use rusqlite::{params, Connection, Result, Row};
@@ -26,28 +30,6 @@ pub(crate) fn handles(op: &str) -> bool {
 
 // The model field may be arbitrary caller text. Only retain known model names
 // from src/model-prices.js. Unknown models still contribute all their counts.
-fn known_model(s: &str) -> bool {
-    matches!(
-        s,
-        "deepseek-flash"
-            | "deepseek-v4-flash"
-            | "deepseek-v4-flash-vision-exp"
-            | "deepseek-v4-pro"
-            | "deepseek-pro"
-            | "gemini-4-carbon"
-            | "gemini-4-argon"
-            | "gemini-4-neon"
-            | "gemini-4-hydrogen"
-            | "gemini-3.8-flash"
-            | "gemini-3.6-flash"
-            | "gemini-3.5-flash-lite"
-            | "claude-opus-5-5"
-            | "claude-sonnet-5-5"
-            | "claude-haiku-5-5"
-            | "gpt-oss-120b"
-    )
-}
-
 pub(crate) fn record(input: &Value, output: &Value, db: &Connection) -> Result<()> {
     let turn = &output["turn"];
     let usage = &turn["usage"];
@@ -100,7 +82,9 @@ pub(crate) fn record(input: &Value, output: &Value, db: &Connection) -> Result<(
     if miss + hit + written + out == 0 {
         return Ok(());
     }
-    let model = usage["model"].as_str().filter(|s| known_model(s));
+    let model = usage["model"]
+        .as_str()
+        .filter(|s| price::lookup(s).is_some());
     let [chars, estimate] =
         ["totalChars", "totalTokens"].map(|k| safe_seq_i64(audit.get(k)).filter(|v| *v >= 0));
     db.execute(
@@ -142,6 +126,25 @@ impl Counts {
             reasoning: r.get(5)?,
         })
     }
+    fn add(&mut self, other: &Self) {
+        self.turns += other.turns;
+        self.miss += other.miss;
+        self.hit += other.hit;
+        self.written += other.written;
+        self.output += other.output;
+        self.reasoning += other.reasoning;
+    }
+    fn from_json(v: &Value, turns: i64) -> Self {
+        let n = |k: &str| v[k].as_f64().unwrap_or_default();
+        Self {
+            turns,
+            miss: n("cacheMiss"),
+            hit: n("cacheHit"),
+            written: n("cacheWrite"),
+            output: n("output"),
+            reasoning: n("reasoning"),
+        }
+    }
     fn input(&self) -> f64 {
         self.miss + self.hit + self.written
     }
@@ -162,11 +165,14 @@ fn details(db: &Connection, key: &str, limit: i64, recent: bool) -> Result<Vec<V
         let at=r.get::<_,i64>(7)?;
         let mut v=json!({"key":key,"turn":r.get::<_,i64>(6)?,"model":r.get::<_,Option<String>>(8)?,
             "tokens":num_json(c.tokens()),"cost":null,"tier":null});
+        let mut bill=Money::default();
+        bill.add(&c,v["model"].as_str(),at);
+        bill.write(&mut v);
         if let (Some(chars),Some(tokens))=(r.get::<_,Option<i64>>(9)?,r.get::<_,Option<i64>>(10)?) {
             v["promptAudit"]=json!({"totalChars":chars,"totalTokens":tokens});
         }
         if recent {
-            v["time"]=at.into();
+            v["time"]=at.into();v["step"]=1.into();v["retry"]=0.into();
             v.as_object_mut().unwrap().extend(c.buckets().as_object().unwrap().clone());
         } else {
             v["startedAt"]=at.into();
@@ -179,64 +185,113 @@ fn details(db: &Connection, key: &str, limit: i64, recent: bool) -> Result<Vec<V
     rows.collect()
 }
 
-fn series(input: &Value, db: &Connection, key: &str, now: i64) -> Result<Value> {
-    let hours = bounded(input.get("hours"), 24., 1., 2160.);
-    let max = bounded(
-        input.get("maxBuckets").or_else(|| input.get("buckets")),
-        48.,
-        6.,
-        120.,
-    );
-    let window = hours * 3_600_000.;
-    let width = [5, 15, 30, 60, 120, 180, 360, 720, 1440, 2880, 10080]
-        .into_iter()
-        .map(|m: i64| m * 60_000)
-        .find(|&w| window / w as f64 <= max)
-        .unwrap_or(604_800_000);
-    let end = (now / width + 1) * width;
-    let count = (window / width as f64).ceil() as usize;
-    let start = end - count as i64 * width;
-    let mut bins = vec![Counts::default(); count];
-    let mut off = 0.;
+// Group by UTC hour as well as chart bin: all Beijing tariff boundaries
+// are whole hours, even when a chart bin spans several tariff periods.
+fn grouped(
+    db: &Connection,
+    key: &str,
+    start: i64,
+    end: i64,
+    width: i64,
+    mut visit: impl FnMut(i64, Counts, Money),
+) -> Result<()> {
     let mut stmt = db.prepare(
         "SELECT count(*),total(miss),total(hit),total(written),total(output),total(reasoning),
-        CASE WHEN at_ms>=?2 AND at_ms<?3 THEN (at_ms-?2)/?4 ELSE -1 END AS bucket
-        FROM usage_turn_v1 WHERE scope=?1 GROUP BY bucket",
+        CASE WHEN at_ms>=?2 AND at_ms<?3 THEN (at_ms-?2)/?4 ELSE -1 END AS bucket,
+        model,at_ms/3600000 AS hour FROM usage_turn_v1 WHERE scope=?1 GROUP BY bucket,model,hour",
     )?;
     let mut rows = stmt.query(params![key, start, end, width])?;
-    while let Some(row) = rows.next()? {
-        let c = Counts::read(row)?;
-        let i = row.get::<_, i64>(6)?;
-        if i < 0 {
-            off = c.tokens()
-        } else {
-            bins[i as usize] = c
-        }
+    while let Some(r) = rows.next()? {
+        let c = Counts::read(r)?;
+        let mut bill = Money::default();
+        bill.add(
+            &c,
+            r.get::<_, Option<String>>(7)?.as_deref(),
+            r.get::<_, i64>(8)? * 3_600_000,
+        );
+        visit(r.get(6)?, c, bill);
     }
-    let mut turns = 0;
-    let mut tokens = 0.;
-    let buckets: Vec<_> = bins
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            turns += c.turns;
-            tokens += c.tokens();
-            let mut v = c.buckets();
-            v["t"] = (start + i as i64 * width).into();
-            v["tokens"] = num_json(c.tokens());
-            v["turns"] = c.turns.into();
-            v["steps"] = c.turns.into();
-            v["cost"] = Value::Null;
-            v["tier"] = Value::Null;
-            v["keys"] = if c.turns > 0 { json!([key]) } else { json!([]) };
-            v
-        })
-        .collect();
-    Ok(
-        json!({"ok":true,"generatedAt":now,"hours":num_json(hours),"bucketMs":width,"from":start,"to":end,
-        "buckets":buckets,"countedSamples":turns,"offChartTokens":num_json(off),"offChartCost":null,"busiest":null,
-        "totals":{"tokens":num_json(tokens),"turns":turns,"steps":turns,"cost":null}}),
-    )
+    Ok(())
+}
+
+fn totals(c: &Counts, bill: &Money) -> Value {
+    let mut out = json!({"buckets":c.buckets(),"totalTokens":num_json(c.tokens()),
+        "inputTokens":num_json(c.input()),"cacheHitRate":if c.input()>0.{c.hit/c.input()}else{0.},
+        "turns":c.turns,"steps":c.turns});
+    bill.write(&mut out);
+    let cost = out["cost"].as_f64();
+    out["attributedCost"] = cost.into();
+    out["unattributedCost"] = cost.map(|_| 0).into();
+    for field in ["avgCostPerTurn", "avgCostPerStep"] {
+        out[field] = cost.map(|v| v / (c.turns.max(1) as f64)).into();
+    }
+    out
+}
+
+fn summary(now: i64, mut conversations: Vec<Value>) -> Value {
+    let mut counts = Counts::default();
+    let mut bill = Money::default();
+    for row in &conversations {
+        counts.add(&Counts::from_json(
+            &row["buckets"],
+            row["turns"].as_i64().unwrap_or_default(),
+        ));
+        bill.merge(&Money::read(row));
+    }
+    conversations.sort_by(|a, b| {
+        let cost = |row: &Value| {
+            if bill.currency().is_some() {
+                row["cost"].as_f64().unwrap_or(-1.)
+            } else {
+                0.
+            }
+        };
+        cost(b)
+            .total_cmp(&cost(a))
+            .then_with(|| num(b.get("totalTokens")).total_cmp(&num(a.get("totalTokens"))))
+    });
+    let mut t = totals(&counts, &bill);
+    t["conversations"] = conversations.len().into();
+    let mut result = json!({"ok":true,"generatedAt":now,"totals":t,"conversations":conversations,
+        "currency":t["currency"],"symbol":t["symbol"],"pricingSource":"repository_snapshot"});
+    if let Some(currency) = bill.currency() {
+        price::catalog(&mut result, currency, now);
+    }
+    result
+}
+
+pub(crate) fn empty(input: &Value) -> Value {
+    let now = safe_seq_i64(input.get("now")).unwrap_or_default();
+    match input["op"].as_str() {
+        Some("usageSeries") => series::Chart::new(input, now).render(),
+        Some("usageSummary") => summary(now, vec![]),
+        Some("usageRecent") => json!({"ok":true,"entries":[]}),
+        _ => json!({"ok":false,"error":"invalid_operation"}),
+    }
+}
+
+pub(crate) fn aggregate(path: &str, rows: &[Value]) -> Value {
+    let now = rows
+        .first()
+        .and_then(|v| v["generatedAt"].as_i64())
+        .unwrap_or_default();
+    let collect = |field: &str| {
+        rows.iter()
+            .flat_map(|r| r[field].as_array().into_iter().flatten())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    match path {
+        "/api/tokens/recent" => {
+            let mut entries = collect("entries");
+            entries.sort_by_key(|v| std::cmp::Reverse(v["time"].as_i64()));
+            entries.truncate(500);
+            json!({"ok":true,"entries":entries})
+        }
+        "/api/tokens/summary" => summary(now, collect("conversations")),
+        "/api/tokens/series" => series::merge(rows),
+        _ => json!({"ok":false,"error":"invalid_operation"}),
+    }
 }
 
 pub(crate) fn run(input: &Value, db: &Connection) -> Result<Value> {
@@ -247,10 +302,10 @@ pub(crate) fn run(input: &Value, db: &Connection) -> Result<Value> {
         return Ok(json!({"ok":false,"error":"invalid_key"}));
     };
     let now = safe_seq_i64(input.get("now"))
-        .filter(|n| *n >= 0)
+        .filter(|v| *v >= 0)
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     match input["op"].as_str() {
-        Some("usageSeries") => return series(input, db, key, now),
+        Some("usageSeries") => return series::run(input, db, key, now),
         Some("usageRecent") => {
             let limit = bounded(input.get("limit"), 50., 1., 500.) as i64;
             return Ok(json!({"ok":true,"entries":details(db,key,limit,true)?}));
@@ -258,34 +313,33 @@ pub(crate) fn run(input: &Value, db: &Connection) -> Result<Value> {
         Some("usageSummary" | "usageTurns") => (),
         _ => return Ok(json!({"ok":false,"error":"invalid_operation"})),
     }
-    let (counts, first, last) = db.query_row(
-        "SELECT count(*),total(miss),total(hit),total(written),total(output),total(reasoning),
-        min(at_ms),max(at_ms) FROM usage_turn_v1 WHERE scope=?",
+    let (mut counts, mut bill) = (Counts::default(), Money::default());
+    grouped(db, key, 0, 0, 1, |_, c, m| {
+        counts.add(&c);
+        bill.merge(&m);
+    })?;
+    if counts.turns == 0 {
+        return Ok(if input["op"] == "usageTurns" {
+            json!({"ok":false,"error":"not_found"})
+        } else {
+            summary(now, vec![])
+        });
+    }
+    let mut view = totals(&counts, &bill);
+    let (first, last): (i64, i64) = db.query_row(
+        "SELECT min(at_ms),max(at_ms) FROM usage_turn_v1 WHERE scope=?",
         [key],
-        |r| {
-            Ok((
-                Counts::read(r)?,
-                r.get::<_, Option<i64>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-            ))
-        },
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut stmt=db.prepare("SELECT DISTINCT model FROM usage_turn_v1 WHERE scope=? AND model IS NOT NULL ORDER BY model")?;
     let models = stmt
         .query_map([key], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>>>()?;
-    let mut totals = json!({"buckets":counts.buckets(),"totalTokens":num_json(counts.tokens()),
-        "inputTokens":num_json(counts.input()),"cacheHitRate":if counts.input()>0. {counts.hit/counts.input()} else {0.},
-        "turns":counts.turns,"steps":counts.turns,"cost":null});
-    let mut view = totals.clone();
     view["key"] = key.into();
     view["firstAt"] = first.into();
     view["lastAt"] = last.into();
     view["models"] = models.into();
     if input["op"] == "usageTurns" {
-        if counts.turns == 0 {
-            return Ok(json!({"ok":false,"error":"not_found"}));
-        }
         let limit = bounded(
             input.get("limit").or_else(|| input.get("turnLimit")),
             200.,
@@ -295,10 +349,8 @@ pub(crate) fn run(input: &Value, db: &Connection) -> Result<Value> {
         view["ok"] = true.into();
         view["generatedAt"] = now.into();
         view["turnLimit"] = limit.into();
-        view["turns"] = Value::Array(details(db, key, limit, false)?);
+        view["turns"] = details(db, key, limit, false)?.into();
         return Ok(view);
     }
-    let conversations = if counts.turns > 0 { vec![view] } else { vec![] };
-    totals["conversations"] = conversations.len().into();
-    Ok(json!({"ok":true,"generatedAt":now,"totals":totals,"conversations":conversations}))
+    Ok(summary(now, vec![view]))
 }

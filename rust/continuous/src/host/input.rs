@@ -188,6 +188,7 @@ pub(super) fn request(cfg: &Value, key: &str, op: &str, now: i64) -> Value {
         "mediaConfig",
         "repeatChain",
         "groupWelcome",
+        "feedback",
         "sessionRole",
         "selfDisplayName",
         "autoReplyCheckMs",

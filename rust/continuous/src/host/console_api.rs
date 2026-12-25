@@ -5,6 +5,23 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 impl Host {
+    fn status_scopes(&self, cmd: &Value, status: &mut Value) {
+        let keys = self.overview_keys(cmd);
+        for (kind, field) in [("private:", "allowPrivate"), ("group:", "allowGroups")] {
+            status[field] = json!(keys
+                .iter()
+                .filter_map(|k| k.strip_prefix(kind))
+                .collect::<Vec<_>>());
+        }
+        let owner = &self.config["policy"]["ownerQQ"];
+        if keys.contains(&format!("private:{}", crate::js::js_to_string(owner))) {
+            status["ownerQQ"] = owner.clone();
+        }
+        status["socialV2Paused"] = (self.access.paused
+            || self.config["policy"]["paused"] == true
+            || self.config["policy"]["socialV2"]["paused"] == true)
+            .into();
+    }
     fn console_input(&self, key: &str, req: &Value) -> Result<Value> {
         let mut input = self.request(key, "console");
         if key.is_empty() {
@@ -119,6 +136,31 @@ impl Host {
         }
         let overview = path == "/api/memory-v2/overview" && key.is_empty() && read;
         let store = self.sessions.persistent_db().or(db);
+        if path == "/api/reminders" || path.starts_with("/api/reminders/") {
+            if input["canManageReminders"] != true || input["policy"]["canManageReminders"] == false
+            {
+                return Err("console_denied");
+            }
+            let db = store.ok_or("history_disabled")?;
+            if key.is_empty() {
+                input["authorizedReminderKeys"] = json!(crate::reminders::scopes(db)
+                    .map_err(|_| "history_failed")?
+                    .into_iter()
+                    .filter(|k| self.allowed(k))
+                    .collect::<Vec<_>>());
+            }
+            let v = crate::reminders::run(&input, db).map_err(|_| "history_failed")?;
+            if v["ok"] == true && path == "/api/reminders/trigger" {
+                return Ok(self
+                    .queue_instruction(
+                        v["key"].as_str().ok_or("invalid_scope")?,
+                        "reminder",
+                        v["text"].as_str().ok_or("invalid_reminder")?,
+                    )?
+                    .to_string());
+            }
+            return Ok(v.to_string());
+        }
         let recalls = path == "/api/memory-v2/recalls" && read && key.is_empty();
         let mut keys = if recalls {
             console::project(&input)?;
@@ -221,23 +263,53 @@ impl Host {
             self.persisted.retain(|k| !keys.contains(k));
             for key in &keys {
                 self.due.remove(key);
+                self.instructions.remove(key);
                 self.prepared.remove(key);
             }
             return Ok(json!({"ok":true,"resetCount":keys.len()}).to_string());
         }
+        if matches!(
+            path.as_str(),
+            "/api/socialV2/feedback" | "/api/socialV2/feedback-clear"
+        ) {
+            return Ok(self.feedback(&input, false)?.to_string());
+        }
         if path == "/api/context-guard" {
+            if post && input["policy"]["canManageContextGuard"] == false {
+                return Err("console_denied");
+            }
             let result = console::guard(&input)?;
             if post {
+                if self.config["persistConsoleSettings"] == true {
+                    self.sessions
+                        .persistent_db()
+                        .ok_or("persistent_sessions_required")?
+                        .execute(
+                            "INSERT OR REPLACE INTO console_guard_v1 VALUES(1,?)",
+                            [result["contextGuard"].to_string()],
+                        )
+                        .map_err(|_| "settings_store_failed")?;
+                }
                 self.config["contextGuard"] = result["contextGuard"].clone();
             }
             return Ok(result.to_string());
+        }
+        if path == "/api/live/inject" && post {
+            return Ok(self
+                .queue_instruction(
+                    &key,
+                    "inject",
+                    req["body"]["text"].as_str().ok_or("invalid_instruction")?,
+                )?
+                .to_string());
         }
         if path == "/api/live/abort" && !read {
             if !post || key.is_empty() || input["canAbortTurn"] != true {
                 return Err("console_denied");
             }
+            let dropped = self.instructions.remove(&key).is_some();
             let Some(f) = self.sessions.flight(&key) else {
-                return Ok(json!({"ok":true,"key":key,"stopped":false}).to_string());
+                return Ok(json!({"ok":true,"key":key,"stopped":dropped}).to_string());
             };
             if f.awaiting_confirmation() {
                 return Err("session_busy");
@@ -322,7 +394,10 @@ impl Host {
                 }
                 let mut projected = console::project(&input)?;
                 projected["st"] = json!({});
-                let value = console::view(&mut projected).0;
+                let mut value = console::view(&mut projected).0;
+                if path == "/api/status" && value["ok"] == true {
+                    self.status_scopes(&cmd, &mut value);
+                }
                 let encoded = value.to_string();
                 if path == "/api/status" {
                     out.console_status = Some(value);
@@ -342,6 +417,7 @@ impl Host {
             let prior = self.sessions.flight(&key).map(|f| f.id().to_owned());
             let mut reply = self.call(projected, db)?;
             if reply.value["reset"] == true && path == "/api/session/reset" {
+                self.instructions.remove(&key);
                 self.prepared.remove(&key);
                 self.keys.retain(|k| k != &key);
                 self.persisted.retain(|k| k != &key);
@@ -357,6 +433,9 @@ impl Host {
             }
             console::finish(req, &mut reply.value);
             if path == "/api/status" {
+                if reply.value["ok"] == true {
+                    self.status_scopes(&cmd, &mut reply.value);
+                }
                 out.console_status = Some(reply.value.clone());
             }
             return crate::encode(&reply.value, reply.escapes).map_err(|_| "processing_failed");
@@ -365,6 +444,9 @@ impl Host {
             console::project(&input)?;
         }
         let mut rows = Vec::new();
+        if keys.is_empty() && path.starts_with("/api/tokens/") {
+            rows.push(crate::usage_records::empty(&console::project(&input)?));
+        }
         if keys.is_empty() && path == "/api/socialV2/config" {
             if let Some(value) = self
                 .settings

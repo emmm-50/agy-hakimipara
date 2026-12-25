@@ -102,6 +102,11 @@ impl Settings {
                         if !patch.is_object() {
                             return Err(FAILED);
                         }
+                        // Legacy partial writes could materialize an absent
+                        // tool map as null. This is never a grant.
+                        if patch["tools"].is_null() {
+                            patch["tools"] = self.base["tools"].clone();
+                        }
                         patch["maxConcurrentTurns"] = saved["maxConcurrentTurns"].clone();
                         let mut clean = super::social::validated(&self.base, &json!({}), &patch)?;
                         let max = clean.as_object_mut().unwrap().remove("maxConcurrentTurns");
@@ -112,8 +117,11 @@ impl Settings {
                     if config["policy"]["tools"]["setWakeConfig"] != false
                         && config["policy"]["socialV2"]["tools"]["setWakeConfig"] != false
                     {
-                        let body = serde_json::from_str(text.as_deref().ok_or(FAILED)?)
+                        let mut body: Value = serde_json::from_str(text.as_deref().ok_or(FAILED)?)
                             .map_err(|_| FAILED)?;
+                        if body.get("tools").is_some_and(Value::is_null) {
+                            body.as_object_mut().unwrap().remove("tools");
+                        }
                         self.update_global(&body)?;
                     }
                 }

@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 
 const TOOLS: &[(&str, &str)] = &[
     ("getPrompt", "canReadPrompt"),
+    ("feedback", "canReportFeedback"),
+    ("reminders", "canUseReminders"),
     ("getUnread", "canReadUnread"),
     ("getRecent", "canReadRecent"),
     ("socialState", "canReadStatus"),
@@ -240,7 +242,7 @@ pub(super) fn validated(base: &Value, current: &Value, body: &Value) -> Result<V
             next[k] = false.into();
         }
     }
-    if let Some(tools) = next["tools"].as_object_mut() {
+    if let Some(tools) = next.get_mut("tools").and_then(Value::as_object_mut) {
         for (k, v) in tools {
             if base["tools"][k] != true {
                 *v = false.into();

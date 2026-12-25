@@ -108,7 +108,11 @@ pub(crate) fn project(input: &Value) -> Result<Value, &'static str> {
             &["category", "content", "target"],
         ),
         ("GET", "/api/tokens/summary") => ("usageSummary", "canReadUsage", &["limit"]),
-        ("GET", "/api/tokens/series") => ("usageSeries", "canReadUsage", &["hours"]),
+        ("GET", "/api/tokens/series") => (
+            "usageSeries",
+            "canReadUsage",
+            &["hours", "maxBuckets", "buckets"],
+        ),
         ("GET", "/api/tokens/recent") => ("usageRecent", "canReadUsage", &["limit"]),
         ("GET", "/api/tokens/turns") => ("usageTurns", "canReadUsage", &["limit"]),
         ("GET", "/api/memory-v2/events" | "/api/socialV2/history-search") => (
@@ -250,11 +254,18 @@ pub(crate) fn project(input: &Value) -> Result<Value, &'static str> {
 }
 
 pub(crate) fn finish(request: &Value, output: &mut Value) {
-    if request["path"] == "/api/tokens/recent" {
-        let limit = crate::js::js_to_number(&request["query"]["limit"]);
-        if limit.is_finite() && limit > 0. {
-            if let Some(rows) = output["entries"].as_array_mut() {
-                rows.truncate(limit.round().clamp(1., 500.) as usize);
+    for (path, field, default) in [
+        ("/api/tokens/recent", "entries", 50),
+        ("/api/tokens/summary", "conversations", 200),
+    ] {
+        if request["path"] == path {
+            let limit = crate::js::js_to_number(&request["query"]["limit"]);
+            if let Some(rows) = output[field].as_array_mut() {
+                rows.truncate(if limit.is_finite() && limit != 0. {
+                    limit.clamp(1., 500.) as usize
+                } else {
+                    default
+                });
             }
         }
     }
@@ -311,88 +322,10 @@ pub(crate) fn aggregate(path: &str, rows: Vec<Value>) -> Value {
             }
             result
         }
-        "/api/tokens/recent" => {
-            let mut entries = collect("entries");
-            entries.sort_by_key(|v| std::cmp::Reverse(v["time"].as_i64().unwrap_or_default()));
-            entries.truncate(500);
-            json!({"ok":true,"entries":entries})
+        "/api/tokens/recent" | "/api/tokens/series" | "/api/tokens/summary" => {
+            crate::usage_records::aggregate(path, &rows)
         }
-        "/api/tokens/series" if first.is_object() => series(first, &rows[1..]),
         "/api/status" | "/api/socialV2/activity" if first.is_object() => first,
-        "/api/tokens/summary" => {
-            let mut conversations = collect("conversations");
-            conversations
-                .sort_by_key(|v| std::cmp::Reverse(v["lastAt"].as_i64().unwrap_or_default()));
-            let mut totals = json!({"cost":null,"conversations":conversations.len(),"buckets":{}});
-            for k in ["cacheMiss", "cacheHit", "cacheWrite", "output", "reasoning"] {
-                totals["buckets"][k] = crate::js::num_json(
-                    rows.iter()
-                        .filter_map(|v| v["totals"]["buckets"][k].as_f64())
-                        .sum(),
-                );
-            }
-            for k in ["totalTokens", "inputTokens", "turns", "steps"] {
-                totals[k] =
-                    crate::js::num_json(rows.iter().filter_map(|v| v["totals"][k].as_f64()).sum());
-            }
-            let input = totals["inputTokens"].as_f64().unwrap_or_default();
-            totals["cacheHitRate"] = if input > 0. {
-                totals["buckets"]["cacheHit"].as_f64().unwrap_or_default() / input
-            } else {
-                0.
-            }
-            .into();
-            json!({"ok":true,"generatedAt":first["generatedAt"],"conversations":conversations,"totals":totals})
-        }
         _ => json!({"ok":false,"error":"unsupported_console_route"}),
     }
-}
-
-fn series(mut out: Value, rows: &[Value]) -> Value {
-    fn add(dst: &mut Value, src: &Value, fields: &[&str]) {
-        for &k in fields {
-            dst[k] = crate::js::num_json(
-                dst[k].as_f64().unwrap_or_default() + src[k].as_f64().unwrap_or_default(),
-            );
-        }
-    }
-    for row in rows {
-        if row["from"] != out["from"]
-            || row["to"] != out["to"]
-            || row["bucketMs"] != out["bucketMs"]
-        {
-            return json!({"ok":false,"error":"inconsistent_series"});
-        }
-        add(&mut out, row, &["countedSamples", "offChartTokens"]);
-        add(
-            &mut out["totals"],
-            &row["totals"],
-            &["tokens", "turns", "steps"],
-        );
-        if let (Some(bins), Some(src)) = (out["buckets"].as_array_mut(), row["buckets"].as_array())
-        {
-            for (bin, item) in bins.iter_mut().zip(src) {
-                add(
-                    bin,
-                    item,
-                    &[
-                        "cacheHit",
-                        "cacheMiss",
-                        "cacheWrite",
-                        "output",
-                        "reasoning",
-                        "tokens",
-                        "turns",
-                        "steps",
-                    ],
-                );
-                if let (Some(keys), Some(extra)) =
-                    (bin["keys"].as_array_mut(), item["keys"].as_array())
-                {
-                    keys.extend_from_slice(extra);
-                }
-            }
-        }
-    }
-    out
 }
