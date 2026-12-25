@@ -151,10 +151,12 @@ impl Sessions {
     ) -> serde_json::Result<String> {
         let owner = self.owner.as_ref().map(|(db, _)| db);
         let db = owner.or(db);
-        let staged = matches!(
-            input["op"].as_str(),
-            Some("prepare" | "complete" | "confirm" | "cancel")
-        );
+        let tool = crate::session_tools::handles(input["op"].as_str().unwrap_or_default());
+        let staged = tool
+            || matches!(
+                input["op"].as_str(),
+                Some("prepare" | "complete" | "confirm" | "cancel")
+            );
         if !staged
             && !matches!(
                 input["op"].as_str(),
@@ -214,6 +216,12 @@ impl Sessions {
             && !crate::segments::normalize(&mut input)
         {
             return serde_json::to_string(&json!({"key":key,"stored":false,"status":"ignored"}));
+        }
+        if input["wake"].is_null() {
+            input["wake"] = json!({});
+        }
+        if input["wake"].is_object() && input["wake"].get("preSleepWaitEnabled").is_none() {
+            input["wake"]["preSleepWaitEnabled"] = false.into();
         }
         let now = input["now"].as_f64().unwrap_or_default() as i64;
         let mut flight = self.active.get(&key).cloned();
@@ -313,6 +321,19 @@ impl Sessions {
         if let Some(scoped) = id.as_ref().filter(|id| self.seen.contains(id)) {
             input["seenMessageIds"] = json!([scoped]);
         }
+        let accounting_only = redact && input["op"] == "confirm";
+        if redact && matches!(input["op"].as_str(), Some("incoming" | "deliver")) {
+            // A one-shot turn never issued a send candidate. Preserve completion
+            // for outcome accounting, but do not admit caller-claimed direct sends.
+            if let Some(turn) = input["turn"].as_object_mut() {
+                if let Some(events) = turn.remove("events").filter(Value::is_array) {
+                    turn.insert("completed".into(), crate::stream::collect(&events).0.into());
+                }
+                for name in ["finalText", "sent", "sentMessages", "sentMessageIds"] {
+                    turn.remove(name);
+                }
+            }
+        }
         let explicit = input["turn"]["hadExplicitWakeConfig"] == true
             || input["turn"]["hadExplicitMarkRead"] == true;
         let delivered = input["delivered"] != false;
@@ -332,6 +353,10 @@ impl Sessions {
             };
             v
         };
+        if tool && output["ok"] == false {
+            escapes.extend(new_escapes);
+            return crate::encode(&output, escapes);
+        }
         if !output["st"].is_object() {
             return reject("processing_failed");
         }
@@ -355,13 +380,20 @@ impl Sessions {
         escapes.extend(new_escapes);
         output.as_object_mut().unwrap().remove("seenMessageIds");
         output["key"] = Value::String(key.clone());
+        let tool_state = tool.then(|| output.as_object_mut().unwrap().remove("st").unwrap());
         let wire = if let Some(error) = output.get("error") {
             Some(json!({"error":error}))
+        } else if accounting_only {
+            Some(
+                json!({"key":key,"turnId":output["turnId"],"status":output["status"],
+                "receipt":{"markedCount":output["turn"]["result"]["markedCount"],"lastReadThroughSeq":output["st"]["lastReadThroughSeq"]},
+                "turnReplied":output["turn"]["outcome"]["turnReplied"]==true}),
+            )
         } else {
             compact.then(|| crate::session_reply::compact(&output))
         };
         let encoded = crate::encode(wire.as_ref().unwrap_or(&output), escapes.clone())?;
-        let saved = Saved::capture(output["st"].take(), &escapes);
+        let saved = Saved::capture(tool_state.unwrap_or_else(|| output["st"].take()), &escapes);
         if owner
             .is_some_and(|db| session_store::save(db, &key, &saved.state, &saved.tails).is_err())
         {

@@ -14,7 +14,7 @@ pub(crate) fn rotated(input: &Value) -> bool {
 
 // Recent history may contain another copy of an unread item. Removing just
 // st.unread would still expose that item's contents to ranking and time hints.
-fn authorized_input(input: &Value) -> Cow<'_, Value> {
+pub(crate) fn authorized_input(input: &Value) -> Cow<'_, Value> {
     let unread = input["canReadUnread"] == true;
     let recent = input["canReadRecent"] == true;
     if unread && recent {

@@ -223,6 +223,9 @@ pub(crate) fn run(
     if input["op"] != "confirm" && incoming::paused(&input) {
         return Err("session_denied");
     }
+    if crate::session_tools::handles(input["op"].as_str().unwrap_or_default()) {
+        return tool(input, f);
+    }
     let confirm = input["op"] == "confirm";
     if confirm != f.pending.is_some() {
         return Err("invalid_stage");
@@ -316,4 +319,37 @@ pub(crate) fn run(
     output["status"] = "finished".into();
     *active = None;
     Ok((output, escapes))
+}
+
+fn tool(mut input: Value, f: &mut Flight) -> Result<Output> {
+    if f.pending.is_some() {
+        return Err("invalid_stage");
+    }
+    for field in [
+        "canReadUnread",
+        "canReadRecent",
+        "canMarkRead",
+        "canSetWakeConfig",
+        "canAppendMemory",
+        "allowLegacyMarkAll",
+    ] {
+        input[field] = (f.basis[field] == true && input[field] == true).into();
+    }
+    input["wake"] = f.basis["wake"].clone();
+    input["frozenThroughSeq"] = f.through.into();
+    f.expose(&mut input["st"]);
+    let (mut reply, escapes) = if input["op"] == "appendMemory" {
+        crate::session_memory::append(&mut input)
+    } else {
+        (crate::session_tools::process(&mut input), vec![])
+    };
+    if reply["ok"] == true {
+        if let Some(n) = reply["readThroughSeq"].as_i64() {
+            f.through = f.through.max(n);
+        }
+        f.marked |= input["op"] == "markRead";
+        f.configured |= input["op"] == "setWakeConfig";
+        reply["st"] = input["st"].take();
+    }
+    Ok((reply, escapes))
 }

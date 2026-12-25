@@ -164,3 +164,9 @@
 `--sessions` 的 incoming 或 enqueue 可显式传 normalizeEvent=true，从合成 event.message 归一化文字、提及、卡片、转发 ID 与媒体摘要。引用内容仍须由调用方核实，引用 ID 不匹配时丢弃提供的引用信息。无可处理正文和有效引用时返回 ignored。程序不解析真实媒体文件或访问外部地址。
 
 上层可按 key 提供可信 policy 对象，指定 allow、deny、ownerQQ、selfUserId、tools 及 botPermissions 等。显式配置后本进程内沿用最后一次策略，拒绝也保留策略更新，重启须由上层重新提供。合成验证中 @本人、文本和图片组合触发 atMention，发送禁用时完成回合无候选，更新为关闭后下一次省略策略仍拒绝。确认已发送的结果只作记账。
+
+## 回合内授权操作
+
+prepare 和 complete 之间可凭同 key 和 turnId 调用 getUnread、getRecent、markRead、setWakeConfig、appendMemory。相应的 canReadUnread、canReadRecent、canMarkRead、canSetWakeConfig、canAppendMemory 须在 prepare 和调用时均为 true。工具只返回操作结果，不返回内部 st。markRead 省略 throughSeq 时最多确认已展示的连续水位，仅双方明确开启 allowLegacyMarkAll 才使用旧的全部标读。定制版 preSleepWaitEnabled 默认关闭。
+
+实测准备后新增 30，直接标读 30 被拒，按 afterSeq=29 补拉后可确认 30。完成回合保留工具更新。未授权发送的一次性回合不能用自报的 sentMessages 标读。已发候选在撤权后追认只返回关联标识、状态和回执。
