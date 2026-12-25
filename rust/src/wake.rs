@@ -18,7 +18,7 @@ const IMMEDIATE_WAKE_REASONS: &[&str] = &[
     "group_increase",
 ];
 
-fn js_min(a: f64, b: f64) -> f64 {
+pub(crate) fn js_min(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
     } else if a < b {
@@ -32,7 +32,7 @@ fn js_min(a: f64, b: f64) -> f64 {
     }
 }
 
-fn js_max(a: f64, b: f64) -> f64 {
+pub(crate) fn js_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
     } else if a > b {
@@ -46,7 +46,7 @@ fn js_max(a: f64, b: f64) -> f64 {
     }
 }
 
-fn js_num_or(x: f64, fallback: f64) -> f64 {
+pub(crate) fn js_num_or(x: f64, fallback: f64) -> f64 {
     if x == 0.0 || x.is_nan() {
         fallback
     } else {

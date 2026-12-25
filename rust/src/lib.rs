@@ -7,6 +7,7 @@ pub mod mux;
 pub mod outcome;
 pub mod pending;
 pub mod receipt;
+pub mod schedule;
 pub mod semantic;
 pub mod silence;
 pub mod text;
