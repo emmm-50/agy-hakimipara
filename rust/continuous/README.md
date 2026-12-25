@@ -94,3 +94,11 @@
 无法解析的行仅返回 `{"error":"invalid_json"}`。捕获的处理异常仅返回 `{"error":"processing_failed"}`。同进程交替输入坏 JSON、正常快照、空行、无效 UTF-8 和正常消息，逐行收到响应，错误未泄漏原文。此入口假设字段符合约定，不做完整结构校验。
 
 输入要求合法 Unicode，JSON 内直接携带孤立代理码元不受支持。原 JS 预览截断可能仅保留高代理码元。此时 C 为本行选择未在解码后输入中出现的 BMP 私用字符，按一个码元计预算，序列化时恢复为 JSON 高代理转义。两条连续截断样例含原文 U+FFFD 及 U+E000–U+E002，随后普通请求，均与 JS 一致。若截断时 U+E000–U+F8FF 已无可用字符，该行返回 processing_failed。
+
+## 可选离线唤醒上下文
+
+只有显式提供对象 `contextRequest` 才启用。结果分别位于 `message` 的 `context`、`event` 的 `result.context`、`incoming` 的 `turn.result.context`。未触发或被拦截时不生成。输入只能是调用方已授权的合成数据。输出是离线片段，不包含凭据头，也不连接模型、工具或持久化系统。
+
+- 首轮由 `rotatedReason`、bootstrap、尚未首次唤醒或 `first=true` 触发；`first=false` 不会把真实首轮降为续聊。首轮生成本会话的话题、未过期想法和成员印象。续聊按 `st.injectedMemoryLines` 对授权的 `sqliteMemory` 正文去重。内部检索查询不回显。
+- `rotatedReason` 非空时忽略旧轮展示记录；具有读取近期历史权限且有快照时才补前情，`carryoverMaxMessages` 默认 14 条，最多 40 条。只读近期历史时按序号和消息 ID 排除重叠未读。补入序号记录在 `packet.carryoverSeqs`，只更新展示历史，不授权已读。
+- `delivered=false` 可预览，但不写入新增记忆行和展示记录。实际回放中，轮转补入序号 24、23，关闭未读权限后水位仍为 24。与原函数比对了话题、想法过期、成员排序、轮转摘要与续聊去重。未提供 `contextRequest` 的 28 个快照和消息输入仍与原 JS 一致。

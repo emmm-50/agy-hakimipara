@@ -42,7 +42,7 @@ fn js_or_text(first: Option<&Value>, second: Option<&Value>) -> String {
     String::new()
 }
 
-fn msg_age_ms(msg: &Value, now: f64) -> f64 {
+pub(crate) fn msg_age_ms(msg: &Value, now: f64) -> f64 {
     let t = msg.get("time").map(js_to_number).unwrap_or(f64::NAN);
     if t.is_finite() && t > 0.0 {
         let diff = now - t;
@@ -58,7 +58,7 @@ fn msg_age_ms(msg: &Value, now: f64) -> f64 {
     }
 }
 
-fn find_v2_message_by_seq<'a>(
+pub(crate) fn find_v2_message_by_seq<'a>(
     unread: &'a [Value],
     recent_messages: &'a [Value],
     seq_val: Option<&Value>,
@@ -99,7 +99,8 @@ pub(crate) fn snapshot(input: &Value, cuts: &mut crate::PreviewCuts<'_>) -> Valu
 
     let allow_unread = input.get("canReadUnread").is_some_and(js_truthy);
     let allow_recent = input.get("canReadRecent").is_some_and(js_truthy);
-    let include_recent = input.get("includeRecent").map(js_truthy).unwrap_or(true);
+    let include_recent = !crate::context::rotated(input)
+        && input.get("includeRecent").map(js_truthy).unwrap_or(true);
     let focus_id = input.get("focusId").unwrap_or(&Value::Null);
     let has_focus = js_truthy(focus_id);
     let trigger_seq_val = input.get("triggerSeq");
@@ -334,6 +335,7 @@ pub(crate) fn snapshot(input: &Value, cuts: &mut crate::PreviewCuts<'_>) -> Valu
 
         let mut shown_context_seqs: HashSet<JsKey> = HashSet::new();
         if let Some(arr) = st
+            .filter(|_| !crate::context::rotated(input))
             .and_then(|s| s.get("shownContextSeqs"))
             .and_then(Value::as_array)
         {
@@ -408,6 +410,7 @@ pub(crate) fn snapshot(input: &Value, cuts: &mut crate::PreviewCuts<'_>) -> Valu
 
     // Compute readThroughSeq exactly once at the end; preview trigger never raises it.
     let model_seen_seqs: Vec<f64> = st
+        .filter(|_| !crate::context::rotated(input))
         .and_then(|s| s.get("modelSeenSeqs"))
         .and_then(Value::as_array)
         .map(|arr| arr.iter().map(|v| raw_number(Some(v))).collect())

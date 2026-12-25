@@ -161,6 +161,9 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
     let delivered = result["blocked"] == false && input["delivered"] != false;
     if delivered {
         crate::activity::apply(&input, &mut st, &turn);
+        if let Some(context) = result.get("context") {
+            crate::context::record_memory(&mut st, context, crate::context::rotated(&input));
+        }
     }
     if !turn.is_null() {
         if turn["reason"] == "bootstrap" {

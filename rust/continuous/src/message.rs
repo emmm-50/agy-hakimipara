@@ -145,10 +145,17 @@ pub(crate) fn process_with_turn(
     }
 
     // Build the wake snapshot exactly once.
-    let snapshot = crate::chain::snapshot(input, cuts);
+    let mut snapshot = crate::chain::snapshot(input, cuts);
+    let context = input["contextRequest"]
+        .is_object()
+        .then(|| crate::context::assemble(input, &reason, &mut snapshot, cuts));
+    let mut response = Map::new();
+    if let Some(context) = context {
+        response.insert("context".into(), context);
+    }
     if input["delivered"] == false {
         // Planning a snapshot does not authorize receipts until delivery succeeds.
-        return Value::Object(Map::from_iter([
+        response.extend([
             ("blocked".into(), Value::Bool(false)),
             ("snapshot".into(), snapshot),
             ("direct".into(), Value::Null),
@@ -157,7 +164,8 @@ pub(crate) fn process_with_turn(
                 "state".into(),
                 original_state(unread_seq_values, last_read_through_seq, st),
             ),
-        ]));
+        ]);
+        return Value::Object(response);
     }
 
     // Collect only actually displayed messages: messages + recent + non-preview trigger.
@@ -201,8 +209,9 @@ pub(crate) fn process_with_turn(
     }
 
     let unread_raw_seqs: Vec<f64> = unread.iter().map(|m| raw_number(m.get("seq"))).collect();
-    let initial_shown_context = raw_seq_array(st, "shownContextSeqs");
-    let initial_model_seen = raw_seq_array(st, "modelSeenSeqs");
+    let previous = st.filter(|_| !crate::context::rotated(input));
+    let initial_shown_context = raw_seq_array(previous, "shownContextSeqs");
+    let initial_model_seen = raw_seq_array(previous, "modelSeenSeqs");
 
     // An absent snapshot must not prune receipts on a failed or skipped send.
     let mut shown = initial_shown_context;
@@ -223,6 +232,18 @@ pub(crate) fn process_with_turn(
             .into_iter()
             .map(|n| n as f64)
             .collect();
+        // Carryover lines count only as shown history. They never authorize a receipt.
+        for value in snapshot["packet"]["carryoverSeqs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(seq) = safe_seq_i64(Some(value)) {
+                if !shown.contains(&(seq as f64)) {
+                    shown.push(seq as f64);
+                }
+            }
+        }
         seen = noted
             .model_seen_seqs
             .into_iter()
@@ -328,7 +349,7 @@ pub(crate) fn process_with_turn(
     } else if snapshot["packet"].is_null() {
         (
             0,
-            original_state(unread_seq_values, last_read_through_seq, st),
+            original_state(unread_seq_values, last_read_through_seq, previous),
         )
     } else {
         (
@@ -341,13 +362,14 @@ pub(crate) fn process_with_turn(
             }),
         )
     };
-    Value::Object(Map::from_iter([
+    response.extend([
         ("blocked".to_owned(), Value::Bool(false)),
         ("snapshot".to_owned(), snapshot),
         ("direct".to_owned(), direct_json),
         ("markedCount".to_owned(), Value::from(marked_count)),
         ("state".to_owned(), state),
-    ]))
+    ]);
+    Value::Object(response)
 }
 
 pub(crate) fn confirmed_messages<'a>(turn: &'a Value, direct: &'a Value) -> &'a [Value] {
