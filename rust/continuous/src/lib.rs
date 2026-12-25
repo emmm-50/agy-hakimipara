@@ -12,6 +12,10 @@ mod dispatch;
 mod event;
 mod finish;
 mod hints;
+mod history;
+mod history_query;
+mod history_store;
+pub use history::open as open_history;
 mod incoming;
 mod ingest;
 mod js;
@@ -32,17 +36,51 @@ pub fn process(input: &Value) -> serde_json::Result<String> {
     process_owned(input.clone())
 }
 
-pub fn process_owned(mut input: Value) -> serde_json::Result<String> {
+pub fn process_owned(input: Value) -> serde_json::Result<String> {
+    process_with_history(input, None)
+}
+
+pub fn process_with_history(
+    input: Value,
+    db: Option<&rusqlite::Connection>,
+) -> serde_json::Result<String> {
+    const ERROR: &str = r#"{"error":"history_failed"}"#;
+    let Ok(tx) = history::transaction(&input, db) else {
+        return Ok(ERROR.into());
+    };
+    let Ok((output, escapes)) = process_value(input, db) else {
+        return Ok(ERROR.into());
+    };
+    let encoded = encode(&output, escapes)?;
+    if tx.is_some_and(|tx| tx.commit().is_err()) {
+        return Ok(ERROR.into());
+    }
+    Ok(encoded)
+}
+
+pub(crate) fn process_value(
+    mut input: Value,
+    db: Option<&rusqlite::Connection>,
+) -> rusqlite::Result<(Value, Vec<(char, u16)>)> {
     if matches!(input["op"].as_str(), Some("enqueue" | "resume" | "fire")) {
-        return serde_json::to_string(&incoming::schedule(input));
+        return Ok((incoming::schedule(input, db)?, Vec::new()));
     }
     let incoming = input["op"] == "incoming";
     let stored = incoming && incoming::append(&mut input);
-    let mut cuts = PreviewCuts {
-        input: &input,
-        escapes: Vec::new(),
-    };
+    if stored {
+        if let Some(db) = db {
+            history::record_incoming(db, &input)?;
+        }
+    }
+    let mut cuts = PreviewCuts::new(&input);
     let mut output = match input.get("op").and_then(Value::as_str) {
+        Some("searchHistory" | "getHistoryContext" | "listHistoryPage") => match db {
+            None => serde_json::json!({"ok":false,"error":"history_disabled","items":[]}),
+            Some(_) if input["sessionAllowed"] == false || input["enabled"] == false => {
+                serde_json::json!({"ok":false,"error":"invalid_scope","items":[]})
+            }
+            Some(db) => history_query::query(db, &input, &mut cuts)?,
+        },
         Some("message") => message::process(&input, &mut cuts),
         Some("event") => event::process(&input, &mut cuts),
         Some("incoming") => incoming::turn(&input, stored, &mut cuts),
@@ -55,9 +93,16 @@ pub fn process_owned(mut input: Value) -> serde_json::Result<String> {
     };
     let escapes = cuts.escapes;
     if incoming {
+        if let Some(db) = db {
+            history::record_sent(db, &input, &output)?;
+        }
         output = incoming::finish(input, stored, output, sent);
     }
-    let mut encoded = serde_json::to_string(&output)?;
+    Ok((output, escapes))
+}
+
+pub(crate) fn encode(output: &Value, escapes: Vec<(char, u16)>) -> serde_json::Result<String> {
+    let mut encoded = serde_json::to_string(output)?;
     for (marker, unit) in escapes {
         encoded = encoded.replace(marker, &format!("\\u{unit:04x}"));
     }
@@ -70,9 +115,25 @@ pub fn process_owned(mut input: Value) -> serde_json::Result<String> {
 struct PreviewCuts<'a> {
     input: &'a Value,
     escapes: Vec<(char, u16)>,
+    reserved: HashSet<char>,
 }
 
-impl PreviewCuts<'_> {
+impl<'a> PreviewCuts<'a> {
+    fn new(input: &'a Value) -> Self {
+        Self {
+            input,
+            escapes: Vec::new(),
+            reserved: HashSet::new(),
+        }
+    }
+
+    fn reserve(&mut self, text: &str) {
+        self.reserved.extend(
+            text.chars()
+                .filter(|c| ('\u{e000}'..='\u{f8ff}').contains(c)),
+        );
+    }
+
     fn slice(&mut self, text: &str, max_units: usize) -> String {
         let mut remaining = max_units;
         for (offset, ch) in text.char_indices() {
@@ -103,7 +164,7 @@ impl PreviewCuts<'_> {
             .chain(self.escapes.iter().map(|&(c, _)| c))
             .collect();
         let marker = ('\u{e000}'..='\u{f8ff}')
-            .find(|c| !occupied.contains(c))
+            .find(|c| !occupied.contains(c) && !self.reserved.contains(c))
             .expect("no free BMP preview marker");
         self.escapes.push((marker, high));
         marker

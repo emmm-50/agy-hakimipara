@@ -117,3 +117,11 @@
 `enqueue` 只入队、判断唤醒与静默、计算调度。返回 `stored`、`st`、`seenMessageIds`、`related` 和 `dispatch`。关闭或无授权时拒绝入队，暂停或群禁言时只记录。传入 `busy` 的 pendingWake、promptRunning、promptQueued、turnStartedAt 描述繁忙状态。排队后由调用方传回同一会话状态和当前毫秒时间，`resume` 重放仍相关的候选，`fire` 仅处理到期计划，两者返回 `st` 与 `dispatch`。
 
 `dispatch` 含 action、reason、seq 和 dueAt。无动作 idle、拒绝 ignored 和静默拦截 blocked 的后三项为 null。忙时 queued，首次安排 armed，合并已有计划 merged，到期选中 ready。进程不自行启动定时器。17 组入站数据改用 enqueue 后都未提前标读。忙队列回放在到期前 1 毫秒保持 idle，暂停、群禁言、关闭和权限不足时不消费计划，到期选中时 5 条未读和水位 24 保持不变。
+
+## 可选离线 L0 历史库
+
+本机使用系统 SQLite 和 FTS5。仅在进程启动时提供 `--history-db 文件名` 才开启。文件名解析到构建副本的 `.local-rust/history/`，也可直接指定该目录下的绝对路径。首次创建空库并写入本程序的 application_id 和 schema 版本；重开检查这两个标记，拒绝链接、其他目录和未标记的库。请求行不能改库路径。标记用于识别隔离测试库，不是授权凭据。
+
+`incoming`、`enqueue` 成功入队才写入正文，暂停或群禁言仍记入，关闭、拒绝和重复不写。调用方确认的直出文本作为自发事件记入。每行输入及发送记录共用事务，响应编码成功才提交。三个只读请求为 `searchHistory`、`getHistoryContext`、`listHistoryPage`。同一行的 `key` 限定会话，冲突的 `scope` 被拒绝。无启动参数时返回 history_disabled。
+
+用 Node 22 原 SQLite 引擎和隔离新库比对两组各 13 条搜索、上下文、分页和范围检查，包含中文、跨群、私聊及第 280 个 UTF-16 码元截断。查询在截断前预留所有结果行中已有的私用区字符，避免后续行的正文或昵称被当作截断占位。

@@ -165,11 +165,19 @@ fn enqueue(input: &mut Value, stored: bool) -> Value {
     dispatch::schedule(input, reason.as_deref(), seq)
 }
 
-pub(crate) fn schedule(mut input: Value) -> Value {
+pub(crate) fn schedule(
+    mut input: Value,
+    db: Option<&rusqlite::Connection>,
+) -> rusqlite::Result<Value> {
     if input["op"] == "enqueue" {
         let stored = append(&mut input);
+        if stored {
+            if let Some(db) = db {
+                crate::history::record_incoming(db, &input)?;
+            }
+        }
         let dispatch = enqueue(&mut input, stored);
-        return response(input, stored, "dispatch", dispatch);
+        return Ok(response(input, stored, "dispatch", dispatch));
     }
     // Never consume a timer or remove queued entries before these checks.
     let dispatch = if !permitted(&input) || paused(&input) {
@@ -179,10 +187,10 @@ pub(crate) fn schedule(mut input: Value) -> Value {
     } else {
         backlog::resume(&mut input)
     };
-    Value::Object(Map::from_iter([
+    Ok(Value::Object(Map::from_iter([
         ("st".into(), input["st"].take()),
         ("dispatch".into(), dispatch),
-    ]))
+    ])))
 }
 
 pub(crate) fn sent_records(input: &Value, turn: &Value, cuts: &mut PreviewCuts<'_>) -> Vec<Value> {
