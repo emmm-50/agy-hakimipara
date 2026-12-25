@@ -1,3 +1,4 @@
+mod mux;
 mod usage;
 use hakimi_bm25::{rank_by_bm25, tokenize_multilingual, Options};
 use napi_derive::napi;

@@ -127,3 +127,5 @@ JS 保留时间读取、短期状态正则及重要度至少 5 时直接返回 1
 ## AGY 独立适配入口
 
 `rust/node/usage.mjs` 导出 `normalizeAgyUsage` 和 `agyPromptTokens`。与原 JS 的 10 组冷缓存、字段别名、显式标志和缺失输入对照一致。Claude 冷缓存样例未缓存输入 18090、提示词 27238、总量 27551。原 P0/P2 回归项通过，生产调用未切换。
+
+`rust/node/mux.mjs` 导出 `createMuxQueue`。对照原 JS，A 会话阻塞时 B 先行，同会话先进先出。积压达到 8 条后仅同 turn、同 step 的累计前缀替换队尾。上限 16、突发预留 2 时，单会话积压 48 条仍可读，50 条时复用同一等待 Promise，降至 32 条恢复。消费回调同步抛错后 `flushAll` 正常完成。适配器的 `enqueue` 不返回原 JS 内部 lane 对象，现有桥接未读取该返回值。未接入生产队列。
