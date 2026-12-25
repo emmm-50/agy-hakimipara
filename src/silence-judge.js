@@ -27,7 +27,57 @@ export function normalizeSilenceJudgeConfig(raw = {}) {
 const NOISE_ONLY_RE = /^(?:[哈啊哦嗯哼啧呃额呵嘿嘻呀哇草艹卧槽牛批nb6？?！!。.、,~～]+|\[(?:表情|动画表情|图片|语音|视频)[^\]]*\]|\d{1,6}|[a-zA-Z]{1,3}|[+＋]1|确实|好耶|收到|行吧|可以|懂了|乐|典|绷|急|寄|笑死|哈哈+|[123456]+)$/i;
 const ENGAGING_TOPIC_RE = /[?？吗呢啥怎么为啥为什么谁哪推荐看看试试帮觉得意思好不好]/;
 
-export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG) {
+function evaluateRules({ text: cleanText, reason, recentSelf, mode, threshold }) {
+  // 4 维度轻量打分（满分 1.0）
+  let score = 0.28;
+  const reasons = [];
+
+  // 1. 纯水词 / 单数字 / 复读短叹词直接大幅扣分
+  if (!cleanText || NOISE_ONLY_RE.test(cleanText)) {
+    score -= 0.25;
+    reasons.push('纯水短句/感叹词');
+  } else if (cleanText.length >= 16) {
+    score += 0.28;
+    reasons.push('信息量充足');
+  } else if (cleanText.length >= 8) {
+    score += 0.14;
+    reasons.push('中等长度');
+  }
+
+  // 2. 含问号/求助/讨论意图的句子加分
+  if (ENGAGING_TOPIC_RE.test(cleanText)) {
+    score += 0.22;
+    reasons.push('包含讨论/提问信号');
+  }
+
+  // 3. 近期有自身发言时提高连续对话权重
+  if (recentSelf) {
+    score += 0.25;
+    reasons.push('处于猫猫近期对话流');
+  }
+
+  // 4. 关键词触发比纯随机概率权重更高
+  if (reason.startsWith('keyword:')) {
+    score += 0.12;
+    reasons.push('命中关键词');
+  }
+
+  const boundedScore = Math.max(0, Math.min(1, Number(score.toFixed(2))));
+  const shouldSkip = boundedScore < threshold;
+  const blocked = mode === 'active' && shouldSkip;
+
+  return {
+    speak: !blocked,
+    blocked,
+    bypassed: false,
+    wouldSkip: shouldSkip,
+    score: boundedScore,
+    reason: reasons.join(' + ') || '常规评估',
+    verdict: blocked ? 'blocked' : (shouldSkip ? 'shadow_skip' : 'pass'),
+  };
+}
+
+export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG, evaluateDecision = evaluateRules) {
   let config = normalizeSilenceJudgeConfig(initialConfig);
   const stats = {
     totalEvaluated: 0,
@@ -82,73 +132,31 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG)
 
     stats.totalEvaluated += 1;
 
-    // 4 维度轻量打分（满分 1.0）
-    let score = 0.28;
-    const reasons = [];
-
-    // 1. 纯水词 / 单数字 / 复读短叹词直接大幅扣分
-    if (!cleanText || NOISE_ONLY_RE.test(cleanText)) {
-      score -= 0.25;
-      reasons.push('纯水短句/感叹词');
-    } else if (cleanText.length >= 16) {
-      score += 0.28;
-      reasons.push('信息量充足');
-    } else if (cleanText.length >= 8) {
-      score += 0.14;
-      reasons.push('中等长度');
-    }
-
-    // 2. 含问号/求助/讨论意图的句子加分
-    if (ENGAGING_TOPIC_RE.test(cleanText)) {
-      score += 0.22;
-      reasons.push('包含讨论/提问信号');
-    }
-
-    // 3. 对话连贯流检测：猫猫最近 3 分钟内发过言，则更像接着跟猫聊
+    // 对话连贯流检测：猫猫最近 3 分钟内发过言，则更像接着跟猫聊
     const recentSelf = (Array.isArray(recentMessages) ? recentMessages : [])
       .some((m) => m && m.isSelf && (nowMs - Number(m.time || 0)) < 3 * 60 * 1000);
-    if (recentSelf) {
-      score += 0.25;
-      reasons.push('处于猫猫近期对话流');
-    }
+    const { verdict, ...decision } = evaluateDecision({
+      text: cleanText, reason: String(reason), recentSelf, mode: config.mode, threshold: config.threshold,
+    });
 
-    // 4. 关键词触发比纯随机概率权重更高
-    if (String(reason).startsWith('keyword:')) {
-      score += 0.12;
-      reasons.push('命中关键词');
-    }
-
-    const boundedScore = Math.max(0, Math.min(1, Number(score.toFixed(2))));
-    const shouldSkip = boundedScore < config.threshold;
-    const blocked = config.mode === 'active' && shouldSkip;
-
-    if (shouldSkip) stats.wouldSkip += 1;
+    if (decision.wouldSkip) stats.wouldSkip += 1;
     else stats.passed += 1;
 
-    if (blocked) {
+    if (decision.blocked) {
       stats.actuallyBlocked += 1;
       stats.estimatedSavedTokens += 18000;
     }
 
-    const summaryReason = reasons.join(' + ') || '常规评估';
     pushTrace({
       ts: nowMs,
       key,
       trigger: reason,
       text: cleanText.slice(0, 36),
-      score: boundedScore,
-      verdict: blocked ? 'blocked' : (shouldSkip ? 'shadow_skip' : 'pass'),
-      reason: summaryReason,
+      score: decision.score,
+      verdict,
+      reason: decision.reason,
     });
-
-    return {
-      speak: !blocked,
-      blocked,
-      bypassed: false,
-      wouldSkip: shouldSkip,
-      score: boundedScore,
-      reason: summaryReason,
-    };
+    return decision;
   }
 
   /**
