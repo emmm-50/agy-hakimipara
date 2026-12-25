@@ -4,6 +4,7 @@ pub mod direct;
 pub mod fusion;
 pub mod hybrid;
 pub mod mux;
+pub mod outcome;
 pub mod semantic;
 pub mod silence;
 pub mod text;
