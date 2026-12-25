@@ -112,6 +112,7 @@ fn message(m: &Value) -> Value {
             "time",
             "kind",
             "isSelf",
+            "verifiedReceipt",
             "isOwner",
             "ownerLabel",
             "hasMedia",
@@ -218,6 +219,7 @@ fn durable(key: &str, st: &Value) -> Value {
         &[
             "lastWakeReason",
             "lastAiReplyAt",
+            "lastPokeAt",
             "lastActionAt",
             "lastIncomingAt",
             "preSleepWaitSatisfiedAt",

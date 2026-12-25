@@ -23,6 +23,10 @@ const TOOLS: &[(&str, &str)] = &[
     ("waitMessages", "canWaitMessages"),
     ("getMyRecent", "canReadMyRecent"),
     ("getMessageDetail", "canReadMessageDetail"),
+    ("sendPoke", "canSendPoke"),
+    ("reactEmoji", "canReactEmoji"),
+    ("recallMessage", "canRecallMessage"),
+    ("reply", "canUseTextAliases"),
     ("sendGroup", "canSendMessage"),
     ("sendPrivate", "canSendMessage"),
     ("sendMessage", "canSendMessage"),
@@ -78,13 +82,8 @@ fn defaults() -> Value {
     // Disabled tools still have checkboxes on the original page.
     for k in [
         "collectSticker",
-        "feedback",
         "getSelfImage",
-        "reactEmoji",
-        "recallMessage",
-        "reply",
         "sendBurst",
-        "sendPoke",
         "sendVoice",
         "sendWebImage",
         "setStickerRemark",
@@ -92,7 +91,6 @@ fn defaults() -> Value {
         "slangSubmit",
         "stickerNote",
         "trpgDice",
-        "reminders",
     ] {
         v["tools"][k] = false.into();
     }
@@ -222,7 +220,15 @@ pub(super) fn initial(config: &Value) -> Value {
             .iter()
             .any(|f| config["permissions"][*f] == true && p[*f] != false);
         }
-        if flag == "canSendMessage" || tool == "sendSticker" {
+        if matches!(
+            tool,
+            "sendPoke" | "reactEmoji" | "recallMessage" | "reply" | "sendSticker"
+        ) {
+            granted &= config["permissions"]["canSendMessage"] == true
+                && p["canSendMessage"] != false
+                && config["send"]["auditAllowed"] == true;
+        }
+        if flag == "canSendMessage" {
             granted &= config["send"]["auditAllowed"] == true;
         }
         base["tools"][tool] =

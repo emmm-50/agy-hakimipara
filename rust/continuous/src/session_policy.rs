@@ -183,6 +183,23 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
     let at = send && action(matrix, group, "atMention");
     let allow_forward = action(matrix, group, "sendForward");
     let sticker = action(matrix, group, "sendSticker");
+    let mode = p["mode"].as_str().unwrap_or("reserved2");
+    let actions = [
+        ("canSendPoke", "sendPoke", "sendPoke"),
+        ("canReactEmoji", "reactEmoji", "emojiLike"),
+        ("canRecallMessage", "recallMessage", "deleteMsg"),
+    ]
+    .map(|(field, name, act)| {
+        (
+            field,
+            send && mode == "reserved2"
+                && input[field] == true
+                && p[field] != false
+                && tool(name)
+                && p["actions"][act] != false
+                && action(matrix, group, act),
+        )
+    });
     let all = send && !private && action(matrix, group, "atAll");
     input["ownerQQ"] = if owner.is_empty() {
         Value::Null
@@ -249,7 +266,23 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         && allow_forward
         && p["actions"]["sendForward"] != false)
         .into();
-    let mode = p["mode"].as_str().unwrap_or("reserved2");
+    for (flag, allowed) in actions {
+        input[flag] = allowed.into();
+    }
+    input["canUseTextAliases"] = (send
+        && mode == "reserved2"
+        && p["canUseTextAliases"] != false
+        && input["canUseTextAliases"] == true)
+        .into();
+    input["canReply"] = (input["canUseTextAliases"] == true
+        && !private
+        && input["canReply"] != false
+        && p["canReply"] != false
+        && tool("reply"))
+    .into();
+    if let Some(v) = matrix["limits"]["pokeCooldownSec"].as_u64() {
+        input["pokeCooldownSec"] = v.into();
+    }
     if mode != "reserved2" {
         input["canReadForward"] = false.into();
     }

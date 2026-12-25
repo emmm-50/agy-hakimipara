@@ -371,6 +371,10 @@ impl Sessions {
         db: Option<&rusqlite::Connection>,
         host: bool,
     ) -> serde_json::Result<Reply> {
+        let alias = input["tool"]["name"]
+            .as_str()
+            .filter(|s| crate::tool_bridge::text_alias(s))
+            .map(|s| s == "qq_reply");
         let mapped_tool = input["op"] == "toolCall";
         if mapped_tool {
             input = match crate::tool_bridge::project(&input) {
@@ -450,6 +454,19 @@ impl Sessions {
             input["canMarkRead"] = true.into();
         }
         let allowed = crate::session_policy::apply(&mut input, &mut policy);
+        if mapped_tool
+            && alias.is_some_and(|reply| {
+                input["canUseTextAliases"] != true
+                    || reply && input["canReply"] != true
+                    || !self.active.get(&key).is_some_and(|f| {
+                        f.granted("canUseTextAliases") && (!reply || f.granted("canReply"))
+                    })
+            })
+        {
+            return reject("tool_denied");
+        }
+        input["_verifiedReceipt"] =
+            (host && matches!(input["op"].as_str(), Some("confirm" | "confirmSend"))).into();
         input["toolSendAllowed"] = (send_explicit && input["canSendMessage"] == true).into();
         input["canAtMention"] = (mention_explicit && input["canAtMention"] == true).into();
         if input["policy"].is_object() {
@@ -696,7 +713,11 @@ impl Sessions {
             input["seenMessageIds"] = json!([scoped]);
         }
         let accounting_only = redact && input["op"] == "confirm";
-        let accounting_tool = redact && input["op"] == "confirmSend";
+        let accounting_tool = input["op"] == "confirmSend"
+            && (redact
+                || flight
+                    .as_ref()
+                    .is_some_and(|f| !f.interaction_allowed(&input)));
         if accounting_tool {
             input["canMarkRead"] = false.into();
         }
@@ -879,8 +900,11 @@ fn initialize(input: &mut Value, key: &str) -> bool {
             .any(|&f| seed.get(f).is_some())
             || ["unread", "recentMessages"].iter().any(|&f| {
                 seed.get(f).is_some_and(|v| {
-                    v.as_array()
-                        .is_none_or(|items| items.iter().any(|m| !bound_to(m, key)))
+                    v.as_array().is_none_or(|items| {
+                        items
+                            .iter()
+                            .any(|m| !bound_to(m, key) || m.get("verifiedReceipt").is_some())
+                    })
                 })
             })
         {

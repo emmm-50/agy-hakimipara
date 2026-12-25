@@ -33,6 +33,7 @@ mod host;
 pub use host::{Effect as HostEffect, Host, Output as HostOutput};
 mod incoming;
 mod ingest;
+mod interaction;
 mod js;
 mod ledger;
 mod local_hints;

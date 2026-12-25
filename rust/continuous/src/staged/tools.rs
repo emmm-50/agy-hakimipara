@@ -11,6 +11,9 @@ pub(super) fn tool(
     }
     for field in [
         "canAtMention",
+        "canSendPoke",
+        "canReactEmoji",
+        "canRecallMessage",
         "canWaitMessages",
         "canReadMyRecent",
         "canReadMessageDetail",
@@ -77,6 +80,26 @@ pub(super) fn tool(
         input["sessionRole"] = f.basis["sessionRole"].clone();
         input["contextRequest"] = serde_json::json!({"roleCard":f.basis["roleCard"]});
         crate::console::view(&mut input)
+    } else if matches!(
+        input["op"].as_str(),
+        Some("sendPoke" | "reactEmoji" | "recallMessage")
+    ) {
+        if f.uncertain {
+            return Err("delivery_unknown");
+        }
+        if !f.send_plan.is_null() {
+            return Err("pending_send");
+        }
+        input["canSendMessage"] = input["toolSendAllowed"].clone();
+        let now = input["now"].as_i64().ok_or("invalid_request")?;
+        let result = crate::interaction::reserve(&mut input, &f.basis, now);
+        if result["ok"] == true {
+            if !crate::interaction::authorized(&input, &f.basis, &result["plan"]) {
+                return Err("tool_denied");
+            }
+            f.send_plan = result["plan"].clone();
+        }
+        (result, vec![])
     } else if matches!(input["op"].as_str(), Some("sendMessage" | "sendSticker")) {
         if f.uncertain {
             return Err("delivery_unknown");
@@ -150,6 +173,19 @@ fn confirm_send(
     db: Option<&rusqlite::Connection>,
 ) -> Result<Output> {
     let plan = f.send_plan.take();
+    if plan["interaction"].is_object() {
+        let mut reply = crate::interaction::confirm(&mut input, &plan)?;
+        if input["deliveryUnknown"] == true {
+            f.uncertain = true;
+            reply["ok"] = false.into();
+            reply["error"] = "delivery_unknown".into();
+        }
+        if reply["sent"] == 1 && plan["interaction"]["kind"] == "sendPoke" {
+            f.tool_sent = true;
+        }
+        reply["st"] = input["st"].take();
+        return Ok((reply, vec![]));
+    }
     let mut reply = crate::send_tool::confirm(&mut input, &plan, &f.basis)?;
     if input["deliveryUnknown"] == true {
         f.uncertain = true;

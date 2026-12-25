@@ -5,12 +5,15 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 
-const ACTIONS: [&str; 5] = [
+const ACTIONS: [&str; 8] = [
     "sendText",
     "atMention",
     "atAll",
     "sendForward",
     "sendSticker",
+    "sendPoke",
+    "emojiLike",
+    "deleteMsg",
 ];
 #[derive(Default)]
 pub(super) struct Access {
@@ -74,6 +77,13 @@ impl Access {
             input["silenceJudge"] = self.judge.clone();
         }
         if let Some(id) = key.strip_prefix("group:") {
+            if let Some(seconds) = self.matrix["limits"]["pokeCooldownSec"].as_u64() {
+                let floor = input["policy"]["botPermissions"]["limits"]["pokeCooldownSec"]
+                    .as_u64()
+                    .unwrap_or(60);
+                input["policy"]["botPermissions"]["limits"]["pokeCooldownSec"] =
+                    seconds.max(floor).into();
+            }
             let matrix = &mut input["policy"]["botPermissions"];
             for name in ACTIONS {
                 if self.matrix["global"][name] == false
@@ -223,13 +233,26 @@ impl Host {
                                     patch(&mut matrix["groups"][id], row)?;
                                 }
                             }
-                            "limits" => (),
+                            "limits" => {
+                                if let Some(value) = v.get("pokeCooldownSec") {
+                                    let ceiling = value
+                                        .as_u64()
+                                        .filter(|s| *s <= 3600)
+                                        .ok_or("invalid_permissions")?;
+                                    matrix["limits"]["pokeCooldownSec"] = ceiling.into();
+                                }
+                            }
                             _ => return Err("invalid_permissions"),
                         }
                     }
                 }
                 let base = &input["policy"]["botPermissions"];
                 let mut cfg = json!({"global":{},"roles":{"autonomous":{}},"groups":{}});
+                cfg["limits"]["pokeCooldownSec"] = matrix["limits"]["pokeCooldownSec"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .max(base["limits"]["pokeCooldownSec"].as_u64().unwrap_or(60))
+                    .into();
                 let groups: Vec<_> = ceiling
                     .iter()
                     .filter(|k| !disabled.contains(*k))

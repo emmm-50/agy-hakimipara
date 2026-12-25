@@ -226,7 +226,7 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 
 ## 隔离用量记录
 
-启用历史库后，prepare 可选择 recordUsage=true，用 turnId 在 complete 记录一次，confirm 不重复计算。incoming 和 deliver 的单次调用需另给正整数 usageTurn 去重。usageSummary、usageSeries、usageRecent、usageTurns 查询仅限当前 key，需 canReadUsage=true，回合内另需同 turnId 与准备时授权。仅保留规范化计数、已知模型名和可选审计数字，不计算价格。合成 12 未缓存、3 缓存命中、2 缓存写入和 5 输出合计 22，推理用量不重复累加；追认后仍为 1 轮，异群为 0。
+启用历史库后，prepare 可选择 recordUsage=true，用 turnId 在 complete 记录一次，confirm 不重复计算。incoming 和 deliver 的单次调用需另给正整数 usageTurn 去重。usageSummary、usageSeries、usageRecent、usageTurns 查询仅限当前 key，需 canReadUsage=true，回合内另需同 turnId 与准备时授权。仅保留规范化计数、已知模型名和可选审计数字。汇总使用随包的本地价格表，分币种估算，未知价格单列。估值未经供应商账单验证。合成 12 未缓存、3 缓存命中、2 缓存写入和 5 输出合计 22，推理用量不重复累加；追认后仍为 1 轮，异群为 0。
 
 
 ## 原工具名映射
@@ -255,7 +255,18 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 | qq_get_history_context | getHistoryContext |
 | qq_social_state | socialState |
 
-共映射 19 个工具名。首批 11 项用合成事件通过同一 JSONL 入口验证，响应均不带内部 st。跨会话 key、工具参数内篡改权限及未知工具名均被拒绝。未映射的操作不会回退为任意会话命令。
+还支持下表中的扩展。反馈和提醒需经宿主授权，管理套接字有独立工具集。
+
+| 工具名 | 用途 |
+| --- | --- |
+| qq_get_sticker_image、qq_send_sticker | 查看和发送已授权的内置表情 |
+| qq_send_group_message、qq_send_private_message、qq_reply | 兼容文本入口，目标必须与绑定键一致 |
+| qq_send_poke、qq_react_emoji、qq_recall_message | 拍一拍、表态、撤回本会话已确认的自发消息 |
+| qq_shared_memory_list、qq_shared_memory_add | 授权范围内查写共享账本 |
+| qq_report_feedback | 仅向本地控制台报告 |
+| qq_reminder_list、qq_reminder_add、qq_reminder_remove | 查询、增加与删除本会话提醒 |
+
+首批 11 项用合成事件通过同一 JSONL 入口验证，响应均不带内部 st。跨会话 key、工具参数内篡改权限及未知工具名均被拒绝。未映射的操作不会回退为任意会话命令。
 
 ## 由 Rust 管理回合的离线宿主
 
@@ -277,15 +288,50 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 只有可信上层确认实际成功后才能传 sent=true。发送需要配置授权与可信 send.auditAllowed=true，示例仅表示合成内容已获批。程序不替代内容审核。send 计划用 confirm 追认，toolSend 计划用 confirmSend 和 sendId 追认。等待由后续事件或 tick 推进，结束返回 toolResult。中断可返回 cancelled。fail 只接受分类 rateLimited、upstream、failed，不接收原始错误文本。默认两槽，0 不限，正数上限 16；相同 key 串行，已派发会话移至队尾。nextDueAt 是外部下次推进时刻，进程不自行唤醒。未启用历史库时共享读取许可不会单独触发开库，显式用量记录或库召回会在应用配置前拒绝。
 
 
+### 无网络启动示例
+
+在副本根目录按上文完成构建后，可运行以下命令。示例只使用合成群，手动唤醒后中止，不启动模型、平台或 HTTP 监听。
+
+```sh
+(
+  export HOME="$PWD/.local-rust" TMPDIR="$PWD/.local-rust/tmp" TZ=Asia/Shanghai
+  "$HOME/continuous-target/release/hakimi-continuous" --host <<'JSONL'
+{"op":"init","now":1000,"config":{"model":"local-a","allowedModels":["local-a","local-b"],"policy":{"selfUserId":"900","allow":{"group":["1001"]}},"permissions":{"canUseConsole":true,"canReadStatus":true,"canManageModels":true,"canWake":true,"canAbortTurn":true}}}
+{"op":"console","now":1001,"request":{"method":"POST","path":"/api/session/model","body":{"key":"group:1001","model":"local-b"}}}
+{"op":"console","now":1002,"request":{"method":"POST","path":"/api/socialV2/wake","body":{"key":"group:1001","reason":"admin"}}}
+{"op":"console","now":1003,"request":{"method":"POST","path":"/api/live/abort","body":{"key":"group:1001"}}}
+JSONL
+)
+```
+
+模型效果中应有 `model=local-b`，最后一行应有 `stopped=true` 和同轮 `cancelled`。
+
 ### 宿主控制台和数据范围
 
 可信控制请求使用 `{"op":"console","now":21000,"request":{"method":"GET","path":"/api/sessions"}}`。配置需授予 canUseConsole 与该操作的具体权限，例如 canReadStatus。单会话可在顶层指定 key，或在 request.query、request.body 中指定 key、scope 或 groupId。冲突或未获授权的范围会被拒绝。角色卡、初始提示词与会话提示覆盖默认只保留在进程内。configure 用完整可信配置替换旧配置，已开始的回合不会因此获得更大的工具权限。
 
 - 已接入的控制操作涵盖状态、会话列表、角色与提示词、用量、部分实时统计、唤醒配置、上下文轮转和单会话重置。compact 只重置上下文统计，保留短期消息。reset 删除指定键的短期会话、回执、去重与排队状态，终止旧回合，独立历史、事实和共享记忆继续保留。在线更新请求始终拒绝。
-- 画像和好感度使用隔离历史库，支持按会话查询维护、阻尼、锁定和日志。无范围的记忆概览只汇总当前授权的群，排除私聊。历史工具同时检查当前和准备时的 canReadHistory、canReadRecent。可读媒体只返回元数据和读取计划。撤回会移除关联引用及媒体，冷加载也会清除旧引用。
+- 画像和好感度使用隔离历史库，支持按会话查询维护、阻尼、锁定和日志。无范围的记忆概览只汇总当前授权的群，排除私聊。历史工具同时检查当前和准备时的 canReadHistory、canReadRecent。独立宿主对可读媒体返回元数据和读取计划。绑定本机平台后，读取结果需通过当前权限和撤回状态复核。撤回会移除关联引用及媒体，冷加载也会清除旧引用。
 - 单独使用 `--host` 时，调用方提供身份与审核、时间、模型结果及确认回执。console 的本地 JSONL 映射也由可选传输层复用。未覆盖原控制台全部路由、插件或外部协议。未知命令不转发。重启恢复不自动派发旧回合，用户界面和默认 Node 路径均未切换。
 
 本轮合成实测包括两群单槽轮转、CLI 中途禁言取消、等待权限撤销后释放槽位、发送部分成功、会话重启与按权限聚合。已验证重置一群后另一群仍可恢复，历史计数未清零，收回授权后概览只统计剩余群。未进行线上联调。
+
+### 控制台变更与回执
+
+可信启动配置确定权限上限。管理请求只能调整已授权数据，不能传入命令、账号、网络地址或文件路径。控制台需要 `canUseConsole`，查询状态需要 `canReadStatus`。下面的变更还要分别授权。
+
+| 范围 | 入口和生效条件 |
+| --- | --- |
+| 模型 | `canManageModels` 允许在 `/api/engine/model` 选择启动型号或 `allowedModels` 中的标签，档位来自启动值与 `allowedEfforts`。`/api/session/model` 还要指定 key，可用 `inherit=true` 恢复继承。切换从下一轮生效。角色卡、初始提示或模型变化时为该键重新准备引导，重启也不会续用旧进程。 |
+| 群和私聊 | `canManageWhitelist` 只允许在启动策略内停用和恢复。不能更换主人。`canManagePermissions` 调整群动作限制，不能越过可信授权。私聊仍校验私聊和对应工具授权。 |
+| 静默与调度 | `canManageSilence` 控制 `/api/silence-judge` 的 off、shadow、active 与阈值。`canManageRoles` 管理角色和静默模式。`canSetWakeConfig` 管理授权唤醒配置和自定义预设。`canManageActivity` 控制暂停。`canWake`、`canAbortTurn`、`canResetSession` 分别控制唤醒、中止和重置。 |
+| 插话 | `canInjectTurn` 允许 `POST /api/live/inject` 提交 key 和至多 4000 个 UTF-16 单元的 text。与同键任务串行，返回 queued 仅表示入队。指令不记成群友消息，不交付未读快照，不允许普通正文直出或自动标读。 |
+| 控制消息 | 群友斜杠命令不交模型。已确认主人可按相应控制台权限使用 /status、/reset、/new、/role、/silent、/quiet、/active、/speak。命令回复、受限复读和入群模板均使用发送计划，只有成功确认后才记自发消息，不抬读水位。 |
+| 反馈 | `canReportFeedback` 允许报告，`canReadFeedback` 允许查看，清空另需 `canClearFeedback`。每键每分钟 5 条、每小时 20 条，默认 500 个 UTF-16 单元，总共保留最近 500 条。敏感内容拒绝，不外发通知。持久会话可恢复正文，限频计数留在进程内。 |
+| 提醒 | 需隔离库。控制台使用 `canManageReminders`，模型使用 `canUseReminders`。到期和手动测试复核该键的提醒、唤醒和已审核发送权限。到点只排入模型指令，经工具请求和回执完成发送。静默、暂停或撤权时不派发。 |
+| 共享记忆 | 模型工具分别需要 `canReadSharedMemory`、`canWriteSharedMemory`。主人私聊可读私密层。群只读公开层，非主人写入另需 `policy.sharedMemory.allowCatWritePublic=true`，公开写入还要可信 `sharedPublicApproved=true`。管理 MCP 的 desktop_hakimi_memory_list、add、delete 与模型工具隔离。 |
+
+兼容文本别名需 `canUseTextAliases`。互动另需 `canSendPoke`、`canReactEmoji` 或 `canRecallMessage`，同时校验准备时和当前的发送、读取、会话范围与审核。互动只派发固定动作，使用 toolSend 和 confirmSend 追认。撤回只接受本键近期可见、带成功消息 ID 的自发记录，重撤和外部消息被拒绝。
 
 ### 进程内实时推进
 
@@ -294,7 +340,7 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 
 ### 可选控制台设置持久化
 
-使用 `--host --persist-sessions --history-db 文件名`，在可信 config 中设 persistConsoleSettings=true，并在 permissions 中同时授予 canUseConsole、canPersistConsoleSettings 与相应的角色、初始提示或唤醒管理权限。仅此模式可把设置改动写入持锁隔离库。重启时按当前授权恢复，不从会话输入读取文件路径。未提供持锁库或权限不足会拒绝该配置。合成验证覆盖跨进程恢复、显式删除、撤权过滤和错误写入回滚。
+使用 `--host --persist-sessions --history-db 文件名`，在可信 config 中设 persistConsoleSettings=true，并在 permissions 中同时授予 canUseConsole、canPersistConsoleSettings 与相应的角色、初始提示或唤醒管理权限。该模式还可保存模型覆盖、静默判官、受限的权限与白名单、上下文控制和暂停状态。授权变更按本次可信配置收窄。重启时按当前授权恢复，不从会话输入读取文件路径。未提供持锁库或权限不足会拒绝该配置。合成验证覆盖跨进程恢复、显式删除、撤权过滤和错误写入回滚。
 
 ### 本地内容审核
 
@@ -319,12 +365,14 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 - 模式 stream 使用逐行 stream-json，同键常驻，按 result 收束。模式 print 使用 `--print=`，并要求冷进程成功退出。每个键各有独立 HOME，空闲回收后可在本次运行内沿用底层会话。轮转使用新工作区。正文上限为 24000 个 UTF-16 单元，超长按原规则附截断提示。模型步骤只保留必要字段和数字用量，不把思考、工具日志或 stderr 当作实际回执。默认最多保留 4 个热进程，warmIdleTtlMs 默认 2 小时，turnTimeoutMs 默认 10 分钟无活动，另受宿主回合租期约束。
 - 模型工具在每次子进程的独立工作目录内注册，`--mcp` 经私有 Unix 套接字转发。每次工具调用绑定当时的回合及权限。runtime.model.mcp=false 可以关闭。runtime.adminMcp=true 独立提供仅供操作员使用的 `--mcp-console` 套接字，管理路径不注入模型。控制台 App 使用副本 node_modules 的现有前端依赖，缺失时不能渲染此资源。
 
+隔离工作区只生成本仓 `cat-workspace/AGENTS.md` 的会话约束、静态插件清单、当前 MCP 注册和 PreToolUse 配置。旧工具传令牌说明已移除。`--guard <私有模型套接字>` 从标准输入读一条工具请求，向当前绑定核对工具名与目标键。无绑定、管理工具、命令、文件操作、未知请求和异群均拒绝。`--guard -` 用于工具关闭的工作区。实际调用仍要再次检查权限。此钩子依赖兼容 CLI 执行，不能隔离任意不可信可执行文件。
+
 ### 消息与控制台
 
 - runtime.onebot.mode 可选 ws、ws-reverse 或 hybrid，仅支持本机 IPv4 回环。正向指定 wsUrl，反向默认分配临时端口，混合模式另用 httpUrl。排除生产端口。合成认证仅由可信启动参数 `--onebot-auth-file` 指向本副本 .local-rust/tmp 下权限 0600 的临时文件，禁止 JSONL 传认证值。发送逐项等待回执，不明确的结果停止后续发送并阻止同回合重发。
-- runtime.console={} 使用随机回环端口，复用已有前端、控制台权限、服务端事件流和同一业务状态。SSE 按授权键接收实际回合与工具转换，正文只显示字符数。重新配置会撤销旧订阅。状态、运行模式和授权概览只读，未配置的能力不返回虚假在线状态。任何更新请求仍拒绝。
+- runtime.console={} 使用随机回环端口，复用已有前端、控制台权限、服务端事件流和同一业务状态。SSE 按授权键接收实际回合与工具转换，正文只显示字符数。重新配置会撤销旧订阅。诊断和安全概览只报告本机已知状态。模型已配置与子进程当前存活分别显示。任何更新请求仍拒绝。
 - 已绑定模型时不接受标准输入伪造的模型结果、工具请求或失败，已绑定消息端时不接受标准输入冒充确认。未绑定时可用可信合成结果驱动。HTTP、MCP 和平台共享有界事件队列，等待和工具发送在实际完成或取消后回传。
 
 ### 验证边界
 
-子进程验证复用仓库原有的冷启动及常驻离线 CLI 夹具，涵盖续聊、同键复用、跨键隔离、用量累计差分、超时和取消。回环验收覆盖三种消息模式、HTTP、模型及管理 MCP、SSE、权限变化和回执。没有启动真实 AGY、接入真实 QQ 或切换生产后端。版本 `f5f1559` 的离线路径对照和合成回环结果见 [2026-12-26 实测报告](../perf/2026-12-26.md)，附 [A/B/C 数据](../perf/2026-12-26-abc.csv) 和 [运行时回环数据](../perf/2026-12-26-runtime.csv)。
+子进程验证复用仓库原有的冷启动及常驻离线 CLI 夹具，涵盖续聊、同键复用、跨键隔离、用量累计差分、超时和取消。回环验收覆盖三种消息模式、HTTP、模型及管理 MCP、SSE、权限变化和回执。没有启动真实 AGY、接入真实 QQ 或切换生产后端。本轮没有验证真实账号登录、外部站点扩展、语音或图像生成、任意插件及全站设置迁移。版本 `f5f1559` 的离线路径对照和合成回环结果见 [2026-12-26 实测报告](../perf/2026-12-26.md)，附 [A/B/C 数据](../perf/2026-12-26-abc.csv) 和 [运行时回环数据](../perf/2026-12-26-runtime.csv)。

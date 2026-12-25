@@ -65,6 +65,10 @@ impl Flight {
             && !self.expired(now)
     }
 
+    pub(crate) fn interaction_allowed(&self, input: &Value) -> bool {
+        !self.send_plan["interaction"].is_object()
+            || crate::interaction::authorized(input, &self.basis, &self.send_plan)
+    }
     pub(crate) fn awaiting_confirmation(&self) -> bool {
         self.pending.is_some() || self.send_plan["sendId"].is_string()
     }
@@ -121,7 +125,9 @@ impl Flight {
     }
 
     pub(crate) fn abandon(&self, st: &mut Value) {
-        if !self.send_plan.is_null() {
+        if self.send_plan["interaction"].is_object() {
+            crate::interaction::rollback(st, &self.send_plan);
+        } else if !self.send_plan.is_null() {
             crate::outbound::rollback(st, &self.send_plan, 0);
         }
         if self.exposure.is_some() && !matches!(self.reason.as_str(), "inject" | "reminder") {
@@ -222,6 +228,12 @@ fn prepare(
     for field in [
         "send",
         "canAtMention",
+        "canReply",
+        "canUseTextAliases",
+        "canSendPoke",
+        "canReactEmoji",
+        "canRecallMessage",
+        "pokeCooldownSec",
         "autoReplyCheckMs",
         "wait",
         "clientLsMode",

@@ -174,6 +174,14 @@ pub(super) fn allowed(name: &str, permissions: &Value) -> bool {
     TOOLS.iter().any(|&(tool, flag, _)| {
         tool == name
             && permissions[flag] == true
+            && match name {
+                "qq_reply" => {
+                    permissions["canAliasGroup"] == true && permissions["canReply"] != false
+                }
+                "qq_send_group_message" => permissions["canAliasGroup"] == true,
+                "qq_send_private_message" => permissions["canAliasPrivate"] == true,
+                _ => true,
+            }
             && (!matches!(
                 flag,
                 "canSendSticker"

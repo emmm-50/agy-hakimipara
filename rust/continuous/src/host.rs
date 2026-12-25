@@ -288,6 +288,9 @@ impl Host {
         v.as_object_mut()
             .unwrap()
             .retain(|flag, grant| flag.starts_with("can") && *grant == true && f.granted(flag));
+        v["canReply"] = (v["canReply"] == true).into();
+        v["canAliasGroup"] = key.starts_with("group:").into();
+        v["canAliasPrivate"] = key.starts_with("private:").into();
         v
     }
     fn allowed(&self, key: &str) -> bool {

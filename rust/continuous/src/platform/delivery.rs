@@ -70,6 +70,11 @@ fn http(owner: &Shared, base: &str, action: &str, params: &Value, timeout: Durat
 pub(super) fn request(owner: &Shared, cancel: &Cancel, action: &str, params: Value) -> Receipt {
     let timeout = if action.starts_with("get_") {
         owner.timeout.min(Duration::from_millis(1800))
+    } else if matches!(
+        action,
+        "send_poke" | "group_poke" | "set_msg_emoji_like" | "delete_msg"
+    ) {
+        owner.timeout.min(Duration::from_secs(15))
     } else {
         owner.timeout
     };
@@ -112,7 +117,55 @@ pub(super) fn request(owner: &Shared, cancel: &Cancel, action: &str, params: Val
     Receipt::Unknown
 }
 
+// Map a host-approved interaction to a closed set of platform calls.
+fn interaction(a: &Value, group: bool, target: u64) -> Option<(&'static str, Value)> {
+    let digits = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 20
+            && !s.starts_with('0')
+            && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    let kind = a["kind"].as_str()?;
+    if kind == "sendPoke" {
+        let raw = a["targetUserId"].as_str()?;
+        let uid = raw.parse::<u64>().ok()?;
+        if !digits(raw) || uid > 9_007_199_254_740_991 {
+            return None;
+        }
+        return if group {
+            Some(("group_poke", json!({"group_id":target,"user_id":uid})))
+        } else if target == uid {
+            Some(("send_poke", json!({"user_id":target})))
+        } else {
+            None
+        };
+    }
+    let mid = a["messageId"].as_str()?;
+    if !digits(mid.strip_prefix('-').unwrap_or(mid)) {
+        return None;
+    }
+    let id = mid
+        .parse::<i64>()
+        .ok()
+        .filter(|n| n.unsigned_abs() <= 9_007_199_254_740_991)
+        .map(Value::from)
+        .unwrap_or_else(|| Value::from(mid));
+    match kind {
+        "reactEmoji" => {
+            let emoji = a["emojiId"].as_str().filter(|s| digits(s))?;
+            let set = a["set"].as_bool()?;
+            Some((
+                "set_msg_emoji_like",
+                json!({"message_id":id,"emoji_id":emoji,"set":set}),
+            ))
+        }
+        "recallMessage" => Some(("delete_msg", json!({"message_id":id}))),
+        _ => None,
+    }
+}
+
 pub(super) struct Batch {
+    operation: Option<(&'static str, Value)>,
     pub turn: String,
     pub send_id: String,
     group: bool,
@@ -147,6 +200,25 @@ impl Batch {
         } else {
             String::new()
         };
+        if let Some(a) = plan.get("interaction") {
+            if send_id.is_empty()
+                || !matches!(kind, "group" | "private")
+                || !plan["messages"].as_array().is_some_and(Vec::is_empty)
+                || !plan["wire"].is_null()
+            {
+                return Err(err);
+            }
+            let group = kind == "group";
+            let operation = Some(interaction(a, group, target).ok_or(err)?);
+            return Ok(Self {
+                turn,
+                send_id,
+                group,
+                target,
+                operation,
+                plan: Value::Null,
+            });
+        }
         let messages = plan["messages"]
             .as_array()
             .filter(|v| !v.is_empty())
@@ -208,6 +280,7 @@ impl Batch {
             send_id,
             group: kind == "group",
             target,
+            operation: None,
             plan: plan.clone(),
         })
     }
@@ -247,6 +320,20 @@ impl Batch {
     }
 
     pub fn send(self, owner: Arc<Shared>, cancel: Cancel) {
+        if let Some((name, params)) = self.operation {
+            let result = request(&owner, &cancel, name, params);
+            if owner.stopped() || cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let mut frame = json!({"op":"confirmSend","turnId":self.turn,"sendId":self.send_id});
+            match result {
+                Receipt::Unknown => frame["deliveryUnknown"] = true.into(),
+                Receipt::Accepted(_) => frame["sent"] = true.into(),
+                Receipt::Rejected | Receipt::Unavailable => frame["sent"] = false.into(),
+            }
+            (owner.emit)(frame);
+            return;
+        }
         let mut unknown = false;
         let mut sent = vec![];
         let mut ids = vec![];

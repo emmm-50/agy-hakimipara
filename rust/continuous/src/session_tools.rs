@@ -30,6 +30,9 @@ pub(crate) fn handles(op: &str) -> bool {
         op,
         "sendMessage"
             | "sendSticker"
+            | "sendPoke"
+            | "reactEmoji"
+            | "recallMessage"
             | "confirmSend"
             | "waitForMessages"
             | "getMyRecent"

@@ -136,6 +136,7 @@ fn alias_arguments(name: &str, args: &Value, out: &mut Value) -> Result<(), Stri
     let policy = &out["policy"];
     if out["canUseTextAliases"] != true
         || out["canSendMessage"] != true
+        || (name == "qq_reply" && (out["canReply"] == false || policy["canReply"] == false))
         || policy["canUseTextAliases"] == false
         || policy["tools"][setting] == false
         || policy["socialV2"]["tools"][setting] == false
@@ -337,6 +338,7 @@ pub(crate) fn host_field(name: &str) -> bool {
             | "canReactEmoji"
             | "canRecallMessage"
             | "canUseTextAliases"
+            | "canReply"
             | "canSendMessage"
             | "canWaitMessages"
             | "canReadActiveMembers"

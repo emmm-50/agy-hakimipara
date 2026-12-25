@@ -305,6 +305,13 @@ pub(crate) fn sent_rows(
                 "time": num_json(now + index as f64 * 1000.0),
             });
             if let Some(id) = ids.get(index).map(js_to_string).filter(|id| !id.is_empty()) {
+                if input["_verifiedReceipt"] == true
+                    && id
+                        .parse::<i64>()
+                        .is_ok_and(|n| n != 0 && n.unsigned_abs() <= 9007199254740991)
+                {
+                    record["verifiedReceipt"] = true.into();
+                }
                 record["messageId"] = Value::String(id);
             }
             record
