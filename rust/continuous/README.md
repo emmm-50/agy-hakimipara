@@ -12,7 +12,7 @@
 )
 ```
 
-每行一个完整 JSON 请求，响应为单行 JSON 并立即刷新。各行独立，不保存之前的状态。输入提供固定毫秒时间戳 `now`、会话 `key`、已入库的内存状态 `st`、触发序号、读取权限和快照配置。读取权限缺省为关闭。除 `op="message"` 和 `op="event"` 外，默认走快照路径，返回 `{packet, text}`，无权限时分别为 null 和空串。
+每行一个完整 JSON 请求，响应为单行 JSON 并立即刷新。各行独立，不保存之前的状态。输入提供固定毫秒时间戳 `now`、会话 `key`、会话状态 `st`、触发序号（`incoming` 自动分配）、读取权限和快照配置。读取权限缺省为关闭。除 `op="message"`、`op="event"` 和 `op="incoming"` 外，默认走快照路径，返回 `{packet, text}`，无权限时分别为 null 和空串。
 
 `op="message"` 额外接收 `turn`，其中 `plain` 为进入静默判断的文本，`finalText` 为已转纯文本的回答，`sent` 表示调用方确认发送成功。结果包含 `blocked`、`snapshot`、`direct`、`markedCount` 和 `state`。仅展示的消息及非预览触发项进入回执计算。静默标记或已确认发送的回复按连续水位确认。未执行实际发送、模型调用或状态落盘。
 
@@ -25,7 +25,7 @@
 ```sh
 (
   export HOME="$PWD/.local-rust" TMPDIR="$PWD/.local-rust/tmp" TZ=Asia/Shanghai
-  jq -cs '.[0].base * (map(select(.id == "event-private"))[0].patch)'     rust/perf/2026-12-25-events.jsonl |
+  jq -cs '.[0].base * (map(select(.id == "event-private"))[0].patch)' rust/perf/2026-12-25-events.jsonl |
     "$HOME/continuous-target/release/hakimi-continuous"
 )
 ```
@@ -36,8 +36,8 @@
 
 - `key`、`st`、`triggerSeq` 对应同一会话和已入队消息。`event` 提供发送者、身份和消息段，`selfUserId`、`selfNickname` 标识自己。上层解析引用目标 `quoteTargetIsSelf`、关联发言人 `related`（含 `id` 和 `directed`，无关联可省略）、`turn.directedAtAi` 和点名判断 `roleCall`，并提供 `muted`、`replayed`。
 - `st.wakeConfig` 提供会话触发规则，`wake` 提供发言人概率、别名及时间窗口等配置。快照沿用 `context`、`includeRecent`、`canReadUnread` 和 `canReadRecent`。回放固定 `now`、`turn.turnStart`（毫秒）与 `randomRoll`（[0, 1)）。实时调用时应由上层按实际时钟和随机抽样给值，不能沿用样例常量。
-- `turn.plain`、`turn.mode`、`turn.threshold` 用于判断静默。`turn.events` 数组按顺序提供 `turn/start`、`assistant/message`、工具事件和 `turn/end`，轮次号在 `data.turn`，正文在 `data.message.content`，结束原因在 `data.reason.kind`。数组存在时收集结果覆盖 `turn.completed` 和 `turn.finalText`，省略数组时可直接提供这两项。路由计算覆盖 `turn.reason`、`turn.isDirect`。
-- `turn.sent` 必须是布尔值，只有上层确认直出实际发送成功才填写 true。工具发送成功单独传 `turn.sendToolSucceeded`。工具事件本身不能代替发送确认。
+- `turn.plain`、`turn.mode`、`turn.threshold` 用于判断静默。`turn.events` 数组按顺序提供 `turn/start`、`assistant/message`、工具事件和 `turn/end`，轮次号在 `data.turn`，正文在 `data.message.content`，结束原因在 `data.reason.kind`。数组存在时从已结束的轮次收集文本，直出分类前将 Markdown 转成纯文本，收集结果覆盖 `turn.completed` 和 `turn.finalText`，省略数组时可直接提供这两项。路由计算覆盖 `turn.reason`、`turn.isDirect`。
+- `turn.sentMessages` 是上层确认已发出的直出文本数组，优先于 `turn.sent`。失败传空数组，部分成功仅传已发部分。缺省时兼容布尔值 `turn.sent=true`，表示候选直出消息均已发出。工具发送成功单独传 `turn.sendToolSucceeded`。工具事件本身不能代替发送确认。
 
 ### 输出与回执
 
@@ -45,7 +45,29 @@
 
 - `plan` 给出延迟安排，`outcome` 给出收尾建议（无动作计数、唤醒配置重置、回复与耗时），不适用时可为 null。
 - `result` 沿用 `message` 的结构。当前按 reserved2 开启直出。只有轮次完成、会话键及去空白后的正文非空，且没有静默轮次、工具发送成功、显式标读或显式设置唤醒配置，才考虑直出。
-- 自动回执有两种触发条件。`result.direct.kind="silent"` 可直接确认，`"reply"` 还要求 `turn.sent=true`。展示记录和非预览触发项用于计算连续已读水位，单纯引用不能跨过未展示的缺口。`result.markedCount` 和 `result.state` 是本轮计算结果，不代表服务端已写入。
+- 自动回执有两种触发条件。`result.direct.kind="silent"` 可直接确认，`"reply"` 还要求确认发送的数组非空。展示记录和非预览触发项用于计算连续已读水位，单纯引用不能跨过未展示的缺口。`result.markedCount` 和 `result.state` 是本轮计算结果，不代表服务端已写入。
+
+## 从入队前开始回放
+
+`op="incoming"` 覆盖 reserved2 的普通消息路径。使用[合成输入](../perf/2026-12-25-incoming.jsonl)的首行即可回放一条群消息。该行的 `base` 本身就是 `incoming-text` 的完整请求。
+
+```sh
+(
+  export HOME="$PWD/.local-rust" TMPDIR="$PWD/.local-rust/tmp" TZ=Asia/Shanghai
+  head -n 1 rust/perf/2026-12-25-incoming.jsonl | jq -c '.base' |
+    "$HOME/continuous-target/release/hakimi-continuous"
+)
+```
+
+输入 `st` 是本条消息**尚未入队**时的状态，包含会话已有的未读、近期消息、读水位、`bootstrapSent` 和唤醒配置。`seenMessageIds` 是按插入顺序排列的 `会话键:消息ID` 字符串数组。非空消息 ID 同时检查此数组和本会话近期记录，新增后最多保留 500 个去重键。空 ID 可重复入队。
+
+上层传入解析后的 `event`、`textContent`、`turn.plain`、`isOwner`、`ownerQQ`、结构化 `media` 和已核验的 `forwardIds`。可选 `quote` 必须由上层确认同群，含 `messageId`、`userId`、`sender`、`text`。本入口先匹配引用或 @，再匹配正文别名，算出 `related`。多位发言人同时符合条件时，沿用 JS 的 `Object.keys(wake.speakerAliases)` 顺序。规范数组索引键（0 至 4294967294）按数值升序排在前面，其余键（包括更大的 QQ 号）按传入顺序匹配。上层仍提供 `quoteTargetIsSelf`、`turn.directedAtAi`、`roleCall`、暂停和禁言状态，以及实际轮次与发送结果。
+
+响应含 `stored`、`st`、`seenMessageIds`、`related`、`turn`。重复或无效输入返回 `stored=false`。暂停、群禁言或首次仅 @全体时仍可入队，`turn` 为 null。普通首次唤醒可返回 `bootstrap`。进入事件计算后，`turn` 为上述 `event` 响应，静默拦截看 `turn.result.blocked`。
+
+后续离线回放可把 `st` 传给同一会话，把 `seenMessageIds` 按处理顺序传给下一条输入。每轮另传新事件、时间、随机值和确认结果。入队会应用 `context.unreadLimit` 和 `context.recentLimit`。确认直出后追加自己的近期记录并再次执行近期淘汰。可选的 `turn.sentMessageIds` 数组按下标逐一对应 `turn.sentMessages` 中的已确认文本。缺少回传 ID 时原位填 null，该条近期记录省略 `messageId`。`**[SILENT]**` 转纯文本后可按连续水位标读，工具已发会阻止重复直出。进程不执行工具，也不补写工具本身引起的外部状态变化。
+
+这里仅回放内存中的普通分支。延迟和收尾建议不等于调度已执行。外部网关、模型调用、真实发送、持久化、求真、跟风复读与跑团等特殊流程均不在此入口内。
 
 ## 同源数据
 
