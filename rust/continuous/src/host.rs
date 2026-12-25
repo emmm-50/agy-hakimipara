@@ -240,6 +240,19 @@ impl Host {
         let mut v = input::request(&self.config, key, op, self.now);
         self.settings.inject(&mut v);
         self.access.apply(key, &mut v);
+        if matches!(op, "prepare" | "toolCall") {
+            v["sharedPublicApproved"] = (self.config["sharedPublicApproved"] == true).into();
+            if v["policy"]["sharedMemory"]["enabled"] == false {
+                v["canReadSharedMemory"] = false.into();
+                v["canWriteSharedMemory"] = false.into();
+            }
+            if !crate::ledger::owner(&v)
+                && (v["policy"]["sharedMemory"]["allowCatWritePublic"] != true
+                    || v["sharedPublicApproved"] != true)
+            {
+                v["canWriteSharedMemory"] = false.into();
+            }
+        }
         if op == "console" {
             if let Some(choice) = self.models.selection(key) {
                 v["model"] = choice["model"].clone();

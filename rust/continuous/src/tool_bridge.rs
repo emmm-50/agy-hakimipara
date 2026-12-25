@@ -49,6 +49,19 @@ fn config(v: &Value) -> bool {
 
 fn argument(op: &str, key: &str, v: &Value) -> bool {
     match (op, key) {
+        ("sendPoke", "targetUserId")
+        | ("reactEmoji", "messageId" | "emojiId")
+        | ("recallMessage", "messageId") => id(v),
+        ("reactEmoji", "set") => v.is_boolean(),
+        ("querySharedMemory", "keyword") => v.is_string(),
+        ("upsertSharedMemory", "content") => v
+            .as_str()
+            .is_some_and(|s| !js_trim(s).is_empty() && s.encode_utf16().count() <= 360),
+        ("upsertSharedMemory", "visibility") => matches!(v.as_str(), Some("owner" | "public")),
+        ("upsertSharedMemory", "category") => matches!(
+            v.as_str(),
+            Some("preference" | "event" | "note" | "group_fun")
+        ),
         ("reportFeedback", "level") => matches!(v.as_str(), Some("info" | "warning" | "error")),
         ("reportFeedback" | "reminderAdd", "message") | ("reminderRemove", "id") => {
             v.as_str().is_some_and(|s| !js_trim(s).is_empty())
@@ -105,6 +118,72 @@ fn argument(op: &str, key: &str, v: &Value) -> bool {
     }
 }
 
+pub(crate) fn text_alias(name: &str) -> bool {
+    matches!(
+        name,
+        "qq_reply" | "qq_send_group_message" | "qq_send_private_message"
+    )
+}
+
+// A legacy destination is an assertion about the host's binding, never a route.
+// Wrap the text in one bubble so serialized JSON arrays remain literal text.
+fn alias_arguments(name: &str, args: &Value, out: &mut Value) -> Result<(), String> {
+    let (field, prefix, setting) = match name {
+        "qq_send_private_message" => ("userId", "private:", "sendPrivate"),
+        "qq_reply" => ("groupId", "group:", "reply"),
+        _ => ("groupId", "group:", "sendGroup"),
+    };
+    let policy = &out["policy"];
+    if out["canUseTextAliases"] != true
+        || out["canSendMessage"] != true
+        || policy["canUseTextAliases"] == false
+        || policy["tools"][setting] == false
+        || policy["socialV2"]["tools"][setting] == false
+    {
+        return Err("tool_denied".into());
+    }
+    if args
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| k != field && !matches!(k.as_str(), "message" | "replyToMessageId" | "key"))
+    {
+        return Err(INVALID.into());
+    }
+    let dest = &args[field];
+    if !dest.is_string() && safe_seq_i64(Some(dest)).is_none() {
+        return Err(INVALID.into());
+    }
+    let target = crate::js::js_to_string(dest);
+    if target.is_empty()
+        || !target.bytes().all(|b| b.is_ascii_digit())
+        || out["key"].as_str().and_then(|k| k.strip_prefix(prefix)) != Some(target.as_str())
+        || args.get("key").is_some_and(|v| v != &out["key"])
+    {
+        return Err("scope_mismatch".into());
+    }
+    let message = js_trim(args["message"].as_str().ok_or(INVALID)?);
+    let text = serde_json::from_str::<String>(message).unwrap_or_else(|_| message.to_owned());
+    if js_trim(&text).is_empty() {
+        return Err(INVALID.into());
+    }
+    out["messages"] = json!([text]);
+    if let Some(reply) = args.get("replyToMessageId") {
+        let value = crate::js::js_to_string(reply);
+        let digits = value.strip_prefix('-').unwrap_or(&value);
+        if (!reply.is_string() && safe_seq_i64(Some(reply)).is_none())
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || !digits.bytes().any(|b| b != b'0')
+        {
+            return Err(INVALID.into());
+        }
+        out["replyToMessageId"] = value.into();
+    } else if name == "qq_reply" {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn project(request: &Value) -> Result<Value, String> {
     let tool = &request["tool"];
     if request["op"] != "toolCall"
@@ -117,7 +196,8 @@ pub(crate) fn project(request: &Value) -> Result<Value, String> {
     {
         return Err("invalid_tool_request".into());
     }
-    let op = operation(tool["name"].as_str().unwrap()).ok_or("unsupported_tool")?;
+    let name = tool["name"].as_str().unwrap();
+    let op = operation(name).ok_or("unsupported_tool")?;
     let mut out = json!({"op":op});
     for (k, v) in request.as_object().unwrap() {
         if k == "op" || k == "tool" {
@@ -129,7 +209,21 @@ pub(crate) fn project(request: &Value) -> Result<Value, String> {
         out[k] = v.clone();
     }
     let args = &tool["arguments"];
+    if text_alias(name) {
+        alias_arguments(name, args, &mut out)?;
+        return Ok(out);
+    }
     match op {
+        "sendPoke"
+            if request["key"].as_str().unwrap().starts_with("group:")
+                && args["targetUserId"].is_null() =>
+        {
+            return Err(INVALID.into())
+        }
+        "reactEmoji" if args["messageId"].is_null() || args["emojiId"].is_null() => {
+            return Err(INVALID.into())
+        }
+        "recallMessage" if args["messageId"].is_null() => return Err(INVALID.into()),
         "reportFeedback" if args["message"].is_null() => return Err(INVALID.into()),
         "reminderAdd"
             if ["scheduleType", "time", "message"]
@@ -148,7 +242,9 @@ pub(crate) fn project(request: &Value) -> Result<Value, String> {
         "getMessageDetail" | "getImages" if args["messageId"].is_null() => {
             return Err(INVALID.into())
         }
-        "appendMemory" if args["content"].is_null() => return Err(INVALID.into()),
+        "upsertSharedMemory" | "appendMemory" if args["content"].is_null() => {
+            return Err(INVALID.into())
+        }
         "appendMemory" | "removeMemory" if args["category"].is_null() => return Err(INVALID.into()),
         "waitForMessages" => out["phase"] = "begin".into(),
         _ => {}
@@ -237,6 +333,10 @@ pub(crate) fn host_field(name: &str) -> bool {
             | "auditAllowed"
             | "allowLegacyMarkAll"
             | "canAtMention"
+            | "canSendPoke"
+            | "canReactEmoji"
+            | "canRecallMessage"
+            | "canUseTextAliases"
             | "canSendMessage"
             | "canWaitMessages"
             | "canReadActiveMembers"
@@ -258,6 +358,9 @@ pub(crate) fn host_field(name: &str) -> bool {
             | "canReadRecent"
             | "canMarkRead"
             | "canSetWakeConfig"
+            | "canReadSharedMemory"
+            | "canWriteSharedMemory"
+            | "sharedPublicApproved"
             | "canAppendMemory"
             | "canReadMemory"
             | "canUpdateMemory"
@@ -267,6 +370,8 @@ pub(crate) fn host_field(name: &str) -> bool {
 
 pub(crate) fn operation(name: &str) -> Option<&'static str> {
     Some(match name {
+        "qq_shared_memory_list" => "querySharedMemory",
+        "qq_shared_memory_add" => "upsertSharedMemory",
         "qq_get_active_members" => "getActiveMembers",
         "qq_report_feedback" => "reportFeedback",
         "qq_reminder_add" => "reminderAdd",
@@ -285,6 +390,10 @@ pub(crate) fn operation(name: &str) -> Option<&'static str> {
         "qq_get_recent_messages" => "getRecent",
         "qq_mark_read" => "markRead",
         "qq_set_wake_config" => "setWakeConfig",
+        "qq_send_poke" => "sendPoke",
+        "qq_react_emoji" => "reactEmoji",
+        "qq_recall_message" => "recallMessage",
+        n if text_alias(n) => "sendMessage",
         "qq_send_message" => "sendMessage",
         "qq_wait_for_messages" => "waitForMessages",
         "qq_get_my_recent_messages" => "getMyRecent",

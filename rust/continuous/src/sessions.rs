@@ -371,7 +371,8 @@ impl Sessions {
         db: Option<&rusqlite::Connection>,
         host: bool,
     ) -> serde_json::Result<Reply> {
-        if input["op"] == "toolCall" {
+        let mapped_tool = input["op"] == "toolCall";
+        if mapped_tool {
             input = match crate::tool_bridge::project(&input) {
                 Ok(projected) => projected,
                 Err(code) => return reject(&code),
@@ -508,6 +509,30 @@ impl Sessions {
             input["wake"]["preSleepWaitEnabled"] = false.into();
         }
         let now = input["now"].as_f64().unwrap_or_default() as i64;
+        if ledger && mapped_tool {
+            let Some(f) = self.active.get(&key) else {
+                return reject("invalid_turn");
+            };
+            if f.granted("sharedOwner") != crate::ledger::owner(&input) {
+                return reject("tool_denied");
+            }
+            input["sharedPublicApproved"] =
+                (input["sharedPublicApproved"] == true && f.granted("sharedPublicApproved")).into();
+            if input["op"] == "upsertSharedMemory" {
+                if !crate::ledger::owner(&input)
+                    && (!f.granted("allowPublic")
+                        || input["policy"]["sharedMemory"]["allowCatWritePublic"] != true)
+                {
+                    return reject("tool_denied");
+                }
+                if input["content"]
+                    .as_str()
+                    .is_some_and(crate::content_guard::sensitive)
+                {
+                    return reject("content_blocked");
+                }
+            }
+        }
         if fact || ledger || usage {
             let operator = host && input["consoleRead"] == true;
             if let Some(f) = self.active.get(&key) {

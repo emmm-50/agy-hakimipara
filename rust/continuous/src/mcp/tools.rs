@@ -5,6 +5,16 @@ use serde_json::{json, Value};
 
 const TOOLS: &[(&str, &str, &str)] = &[
     (
+        "qq_shared_memory_list",
+        "canReadSharedMemory",
+        "按关键词查共享记忆，主人私聊可见私密层，群聊仅可见公开层。",
+    ),
+    (
+        "qq_shared_memory_add",
+        "canWriteSharedMemory",
+        "添加共享记忆。主人私聊默认私密，群聊只可写经批准的公开记忆。",
+    ),
+    (
         "qq_report_feedback",
         "canReportFeedback",
         "向控制台反馈本次会话中的问题。",
@@ -43,6 +53,36 @@ const TOOLS: &[(&str, &str, &str)] = &[
         "qq_set_wake_config",
         "canSetWakeConfig",
         "修改当前会话的唤醒条件。",
+    ),
+    (
+        "qq_send_poke",
+        "canSendPoke",
+        "拍一拍。群聊需指定当前群成员 targetUserId，私聊默认当前对象。",
+    ),
+    (
+        "qq_react_emoji",
+        "canReactEmoji",
+        "给当前会话消息贴表情。传消息 ID 或序号和数字表情 ID，set=false 取消。",
+    ),
+    (
+        "qq_recall_message",
+        "canRecallMessage",
+        "按消息 ID 或序号撤回自己在当前会话刚发送的消息。",
+    ),
+    (
+        "qq_reply",
+        "canUseTextAliases",
+        "引用当前群的一条消息并发送一条文本。",
+    ),
+    (
+        "qq_send_group_message",
+        "canUseTextAliases",
+        "仅向当前群发送一条文本。",
+    ),
+    (
+        "qq_send_private_message",
+        "canUseTextAliases",
+        "仅向当前私聊对象发送一条文本。",
     ),
     (
         "qq_send_message",
@@ -134,7 +174,14 @@ pub(super) fn allowed(name: &str, permissions: &Value) -> bool {
     TOOLS.iter().any(|&(tool, flag, _)| {
         tool == name
             && permissions[flag] == true
-            && (flag != "canSendSticker" || permissions["canSendMessage"] == true)
+            && (!matches!(
+                flag,
+                "canSendSticker"
+                    | "canUseTextAliases"
+                    | "canSendPoke"
+                    | "canReactEmoji"
+                    | "canRecallMessage"
+            ) || permissions["canSendMessage"] == true)
             && (!matches!(flag, "canReadHistory" | "canReadActiveMembers")
                 || permissions["canReadRecent"] == true)
     })
@@ -164,6 +211,12 @@ fn schema(name: &str) -> Value {
     let seq = json!({"type":"integer","minimum":0,"maximum":9007199254740991_i64});
     let category = json!({"enum":["activeTopic","pendingThought","memberImpression"]});
     let (mut fields, required): (Value, &[&str]) = match name {
+        "qq_shared_memory_list" => (json!({"keyword":string}), &[]),
+        "qq_shared_memory_add" => (
+            json!({"content":{"type":"string","minLength":1,"maxLength":360},
+            "visibility":{"enum":["owner","public"]},"category":{"enum":["preference","event","note","group_fun"]}}),
+            &["content"],
+        ),
         "qq_report_feedback" => (
             json!({"level":{"enum":["info","warning","error"]},"message":string}),
             &["message"],
@@ -199,6 +252,24 @@ fn schema(name: &str) -> Value {
                 &["config"],
             )
         }
+        "qq_send_poke" => (json!({"targetUserId":id}), &[]),
+        "qq_react_emoji" => (
+            json!({"messageId":id,"emojiId":id,"set":boolean}),
+            &["messageId", "emojiId"],
+        ),
+        "qq_recall_message" => (json!({"messageId":id}), &["messageId"]),
+        "qq_reply" => (
+            json!({"groupId":id,"message":string,"replyToMessageId":id}),
+            &["groupId", "message", "replyToMessageId"],
+        ),
+        "qq_send_group_message" => (
+            json!({"groupId":id,"message":string,"replyToMessageId":id}),
+            &["groupId", "message"],
+        ),
+        "qq_send_private_message" => (
+            json!({"userId":id,"message":string,"replyToMessageId":id}),
+            &["userId", "message"],
+        ),
         "qq_send_message" => (
             json!({"messages":{"anyOf":[string,{"type":"array","minItems":1,"items":string}]},
             "throughSeq":id,"replyToMessageId":id,"atUserId":id,"stickerId":string}),

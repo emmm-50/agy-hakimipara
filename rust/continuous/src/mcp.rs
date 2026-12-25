@@ -26,6 +26,7 @@ use std::{
 
 #[derive(Clone)]
 struct Turn {
+    key: String,
     id: String,
     permissions: Value,
 }
@@ -63,9 +64,10 @@ impl Bridge {
     pub(crate) fn path(&self) -> &Path {
         &self.socket.path
     }
-    pub(crate) fn bind(&self, turn_id: &str, permissions: &Value) {
+    pub(crate) fn bind(&self, key: &str, turn_id: &str, permissions: &Value) {
         if let Ok(mut slot) = self.binding.write() {
             *slot = Some(Turn {
+                key: key.into(),
                 id: turn_id.to_owned(),
                 permissions: permissions.clone(),
             });
@@ -180,6 +182,29 @@ impl Endpoint {
             if self.closed.load(Ordering::Acquire) {
                 break;
             }
+            if let Some(query) = line.strip_prefix(b"guard ") {
+                // A hook receives one bit only. The tool still has to pass
+                // the ordinary MCP dispatcher and the frozen host policy.
+                let ok = serde_json::from_slice::<Value>(query)
+                    .ok()
+                    .is_some_and(|q| {
+                        let Some(tool) = q["tool"].as_str() else {
+                            return false;
+                        };
+                        self.model
+                            .as_ref()
+                            .and_then(|m| m.read().ok())
+                            .is_some_and(|slot| {
+                                slot.as_ref().is_some_and(|turn| {
+                                    (q["key"].is_null() || q["key"] == turn.key)
+                                        && (tool.is_empty()
+                                            || tools::allowed(tool, &turn.permissions))
+                                })
+                            })
+                    });
+                stream.write_all(if ok { b"1\n" } else { b"0\n" })?;
+                break;
+            }
             if let Some(reply) = state.process(self, &line) {
                 serde_json::to_writer(&mut stream, &reply)?;
             }
@@ -188,7 +213,22 @@ impl Endpoint {
         Ok(())
     }
 }
-fn transport(path: &Path, admin: bool) -> io::Result<()> {
+pub(crate) fn guard_allowed(path: &Path, tool: &str, key: Option<&str>) -> bool {
+    fn check(path: &Path, tool: &str, key: Option<&str>) -> io::Result<bool> {
+        let mut stream = connect(path, false)?;
+        let timeout = Some(std::time::Duration::from_secs(2));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+        writeln!(
+            stream,
+            "guard {}",
+            serde_json::json!({"tool":tool,"key":key})
+        )?;
+        Ok(frame(&mut BufReader::new(stream), 4)?.is_some_and(|data| data == b"1\n"))
+    }
+    check(path, tool, key).unwrap_or(false)
+}
+fn connect(path: &Path, admin: bool) -> io::Result<UnixStream> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -206,7 +246,10 @@ fn transport(path: &Path, admin: bool) -> io::Result<()> {
     {
         return Err(io::Error::other("invalid_mcp_socket"));
     }
-    let mut channel = UnixStream::connect(path)?;
+    UnixStream::connect(path)
+}
+fn transport(path: &Path, admin: bool) -> io::Result<()> {
+    let mut channel = connect(path, admin)?;
     let mut reader = BufReader::new(channel.try_clone()?);
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();

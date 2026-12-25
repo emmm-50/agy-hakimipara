@@ -272,6 +272,7 @@ fn prepare(
         "stickerRoll",
         "_stickerTurnRoll",
         "canReadSharedMemory",
+        "sharedPublicApproved",
         "canWriteSharedMemory",
         "allowLegacyMarkAll",
     ] {
@@ -279,6 +280,8 @@ fn prepare(
             basis[field] = v.clone();
         }
     }
+    basis["sharedOwner"] = crate::ledger::owner(&input).into();
+    basis["allowPublic"] = (input["policy"]["sharedMemory"]["allowCatWritePublic"] == true).into();
     if let Some(card) = input["contextRequest"].get("roleCard") {
         basis["roleCard"] = card.clone();
     }

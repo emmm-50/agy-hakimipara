@@ -300,22 +300,12 @@ impl Pool {
                 .create(&endpoint)
                 .map_err(|_| "workspace_failed")?;
             let bridge = Bridge::start(&endpoint, self.handle.clone())?;
-            bridge.bind(id, permissions);
-            let plugin = workspace.join(".agents/plugins/qq-cat-runtime");
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&plugin)
-                .map_err(|_| "workspace_failed")?;
-            let exe = std::env::current_exe().map_err(|_| "workspace_failed")?;
-            let config =
-                json!({"mcpServers":{"onebot":{"command":exe,"args":["--mcp",bridge.path()]}}});
-            fs::write(plugin.join("mcp_config.json"), config.to_string())
-                .map_err(|_| "workspace_failed")?;
+            bridge.bind(key, id, permissions);
             Some(bridge)
         } else {
             None
         };
+        install_protocol(&workspace, bridge.as_ref()).map_err(|_| "workspace_failed")?;
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&workspace)
             .env_clear()
@@ -459,7 +449,7 @@ impl Pool {
         }
         let w = self.workers.get_mut(key).unwrap();
         if let Some(b) = &w.bridge {
-            b.bind(id, permissions);
+            b.bind(key, id, permissions);
         }
         w.turn = Some(id.into());
         w.deadline = Instant::now() + self.timeout;
@@ -481,7 +471,7 @@ impl Pool {
         for (key, w) in &self.workers {
             if let (Some(id), Some(bridge)) = (&w.turn, &w.bridge) {
                 if host.bound_key(id) == Some(key.as_str()) {
-                    bridge.bind(id, &host.model_permissions(key));
+                    bridge.bind(key, id, &host.model_permissions(key));
                 } else {
                     bridge.clear();
                 }
@@ -624,4 +614,57 @@ impl Pool {
             json!({"op":if done{"complete"}else{"cliStream"},"turnId":id,"turn":{"model":model,"cliEvents":[event]}}),
         )
     }
+}
+
+// Only compile in the fork's own operating rules and static manifest. The
+// launch command and socket come from the current executable and private
+// runtime directory. There is no user-controlled hook or fallback to Node.
+fn install_protocol(workspace: &Path, bridge: Option<&Bridge>) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let write = |path: PathBuf, data: &str| -> std::io::Result<()> {
+        if path.try_exists()? {
+            fs::remove_file(&path)?;
+        }
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(data.as_bytes())
+    };
+    if workspace.canonicalize()? != workspace {
+        return Err(std::io::Error::other("invalid_workspace"));
+    }
+    let mut plugin = workspace.to_owned();
+    for name in [".agents", "plugins", "qq-cat-runtime"] {
+        plugin.push(name);
+        if !plugin.try_exists()? {
+            fs::DirBuilder::new().mode(0o700).create(&plugin)?;
+        }
+        if plugin.canonicalize()? != plugin {
+            return Err(std::io::Error::other("invalid_workspace"));
+        }
+    }
+    let rules = include_str!("../../../../cat-workspace/AGENTS.md")
+        .replace("工具带当前 key、token，", "工具由宿主绑定当前会话，");
+    write(workspace.join("AGENTS.md"), &rules)?;
+    write(
+        plugin.join("plugin.json"),
+        include_str!("../../../../cat-workspace/.agents/plugins/qq-cat-runtime/plugin.json"),
+    )?;
+    let exe = std::env::current_exe()?;
+    let path = bridge.map_or(Path::new("-"), Bridge::path);
+    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace(char::from(39), "'\\''"));
+    let guard = format!("{} --guard {}", quote(&exe), quote(path));
+    let hooks = json!({"qq-cat-safety-guard":{"enabled":true,"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":guard,"timeout":10}]}]}});
+    write(plugin.join("hooks.json"), &hooks.to_string())?;
+    let servers = if bridge.is_some() {
+        json!({"onebot":{"command":exe,"args":["--mcp",path]}})
+    } else {
+        json!({})
+    };
+    write(
+        plugin.join("mcp_config.json"),
+        &json!({"mcpServers":servers}).to_string(),
+    )
 }

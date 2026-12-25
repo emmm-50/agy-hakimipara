@@ -1,4 +1,5 @@
 //! UI resources and app-only RPC live exclusively on the operator socket.
+mod memory;
 use crate::{
     http_console::{api, assets},
     runtime::Handle,
@@ -102,7 +103,7 @@ pub(super) fn read(params: &Value) -> Option<Value> {
     Some(json!({"contents":[{"uri":uri,"mimeType":MIME,"text":html()?,"_meta":meta()}]}))
 }
 pub(super) fn list() -> Value {
-    json!({"tools":[
+    let mut list = json!({"tools":[
         {"name":"open_qq_cat_console","title":"QQ 控制台","description":"打开本地控制台",
         "inputSchema":{"type":"object","properties":{"page":{"type":"string"}},"additionalProperties":false},
         "_meta":{"ui":{"resourceUri":URIS[1],"visibility":["model","app"]},
@@ -110,9 +111,17 @@ pub(super) fn list() -> Value {
         {"name":"qq_cat_api_proxy","description":"Internal console API",
         "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"method":{"type":"string"},"body":{"type":"string"}},"required":["path"],"additionalProperties":false},
         "_meta":{"ui":{"visibility":["app"]}}}
-    ]})
+    ]});
+    list["tools"]
+        .as_array_mut()
+        .unwrap()
+        .extend(memory::tools());
+    list
 }
 pub(super) fn call(handle: &Handle, name: &str, args: &Value) -> Option<Value> {
+    if name.starts_with("desktop_hakimi_memory_") {
+        return memory::call(handle, name, args);
+    }
     if name == "open_qq_cat_console" {
         let page = args["page"]
             .as_str()

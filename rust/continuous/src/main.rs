@@ -1,3 +1,4 @@
+mod guard;
 mod http_console;
 mod mcp;
 mod platform;
@@ -19,6 +20,9 @@ fn main() -> io::Result<()> {
     let mut realtime = false;
     let invalid = || io::Error::other("invalid arguments");
     while let Some(arg) = args.next() {
+        if arg == "--guard" && std::env::args_os().len() == 3 {
+            return guard::run(std::path::Path::new(&args.next().ok_or_else(invalid)?));
+        }
         if (arg == "--mcp" || arg == "--mcp-console") && std::env::args_os().len() == 3 {
             let path = std::path::PathBuf::from(args.next().ok_or_else(invalid)?);
             return if arg == "--mcp" {
