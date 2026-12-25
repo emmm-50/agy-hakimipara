@@ -210,3 +210,7 @@ tick 由调用方传当前毫秒 now，处理同会话到期、重试和待重�
 ## 会话内记忆维护
 
 getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMemory、canRemoveMemory 在准备和本次调用都为 true。处理本会话话题、待办想法或成员印象。实测追加话题、改名、读取、删除、再次读取按序生效，各步工具响应都不含 st。该路径不联动删除长期事实或共享条目。
+
+## 隔离用量记录
+
+启用历史库后，prepare 可选择 recordUsage=true，用 turnId 在 complete 记录一次，confirm 不重复计算。incoming 和 deliver 的单次调用需另给正整数 usageTurn 去重。usageSummary、usageSeries、usageRecent、usageTurns 查询仅限当前 key，需 canReadUsage=true，回合内另需同 turnId 与准备时授权。仅保留规范化计数、已知模型名和可选审计数字，不计算价格。合成 12 未缓存、3 缓存命中、2 缓存写入和 5 输出合计 22，推理用量不重复累加；追认后仍为 1 轮，异群为 0。

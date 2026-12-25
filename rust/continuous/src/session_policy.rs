@@ -210,6 +210,7 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         ("canUpdateMemory", "memory"),
         ("canRemoveMemory", "memory"),
         ("canRecallFacts", "memory"),
+        ("canReadUsage", "usage"),
         ("canReadSharedMemory", "memory"),
         ("canWriteSharedMemory", "memory"),
         ("canReadImages", "getImages"),

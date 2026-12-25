@@ -63,6 +63,12 @@ impl Flight {
         }
     }
 
+    pub(crate) fn usage_request(&self, input: &Value) -> Option<Value> {
+        (self.basis["recordUsage"] == true).then(|| {
+            json!({"key":input["key"],"op":"complete","turnId":self.id,
+            "now":input["now"],"recordUsage":true,"promptAudit":self.basis["promptAudit"]})
+        })
+    }
     pub(crate) fn wake(&self) -> &Value {
         &self.basis["wake"]
     }
@@ -108,6 +114,9 @@ fn prepare(
     let Some((Some(reason), direct, _, _)) = incoming::consume_ready(&mut input, true) else {
         return Ok((response(&mut input, "", "not_ready", Value::Null), vec![]));
     };
+    if input["recordUsage"] == true && db.is_none() {
+        return Err("history_disabled");
+    }
     crate::rotation::apply(&mut input);
     if input["contextRequest"].is_object() && input["canReadSharedMemory"] == true {
         let db = db.ok_or("history_disabled")?;
@@ -160,6 +169,8 @@ fn prepare(
         "canUpdateMemory",
         "canRemoveMemory",
         "canRecallFacts",
+        "recordUsage",
+        "canReadUsage",
         "canReadSharedMemory",
         "canWriteSharedMemory",
         "allowLegacyMarkAll",
@@ -172,6 +183,13 @@ fn prepare(
         patch[field] = result["state"][field].take();
     }
     if let Some(context) = result.get("context") {
+        if basis["recordUsage"] == true {
+            for name in ["totalChars", "totalTokens"] {
+                if context["audit"][name].is_number() {
+                    basis["promptAudit"][name] = context["audit"][name].clone();
+                }
+            }
+        }
         for field in ["roleInjection", "injectedMemoryLines"] {
             if let Some(v) = input["st"].get(field) {
                 patch[field] = v.clone();

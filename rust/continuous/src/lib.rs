@@ -49,6 +49,7 @@ mod shared;
 mod speaker;
 mod staged;
 mod stream;
+mod usage_records;
 mod view;
 
 use serde_json::Value;

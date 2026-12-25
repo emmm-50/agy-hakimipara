@@ -158,6 +158,7 @@ impl Sessions {
         let owner = self.owner.as_ref().map(|(db, _)| db);
         let db = owner.or(db);
         let notice = crate::notice::handles(input["op"].as_str().unwrap_or_default());
+        let usage = crate::usage_records::handles(input["op"].as_str().unwrap_or_default());
         let ledger = crate::ledger::handles(input["op"].as_str().unwrap_or_default());
         let fact = matches!(
             input["op"].as_str(),
@@ -169,7 +170,8 @@ impl Sessions {
                 input["op"].as_str(),
                 Some("prepare" | "complete" | "confirm" | "cancel" | "cliStream")
             );
-        if !ledger
+        if !usage
+            && !ledger
             && !notice
             && !fact
             && !staged
@@ -252,7 +254,7 @@ impl Sessions {
             input["wake"]["preSleepWaitEnabled"] = false.into();
         }
         let now = input["now"].as_f64().unwrap_or_default() as i64;
-        if fact || ledger {
+        if fact || ledger || usage {
             return self.storage_operation(&input, &key, now, db, ledger);
         }
         let mut flight = self.active.get(&key).cloned();
@@ -354,6 +356,18 @@ impl Sessions {
                 }
             }
         }
+        let usage = match input["op"].as_str() {
+            Some("complete") => flight.as_ref().and_then(|f| f.usage_request(&input)),
+            Some("incoming" | "deliver")
+                if input["recordUsage"] == true
+                    && input["usageTurn"].as_u64().is_some_and(|n| n > 0) =>
+            {
+                Some(
+                    json!({"op":input["op"],"recordUsage":true,"usageTurn":input["usageTurn"],"key":key,"now":now,"delivered":input["delivered"]}),
+                )
+            }
+            _ => None,
+        };
         let explicit = input["turn"]["hadExplicitWakeConfig"] == true
             || input["turn"]["hadExplicitMarkRead"] == true;
         let delivered = input["delivered"] != false;
@@ -408,6 +422,17 @@ impl Sessions {
                 || output["turn"]["outcome"]["turnReplied"] == true
             {
                 wake_config::ensure(&mut output["st"], &wake, &key, now);
+            }
+        }
+        if let Some(request) = usage {
+            let Some(db) = db else {
+                return reject("history_disabled");
+            };
+            if crate::usage_records::init(db)
+                .and_then(|_| crate::usage_records::record(&request, &output, db))
+                .is_err()
+            {
+                return reject("history_failed");
             }
         }
         if redact {
@@ -510,7 +535,10 @@ impl Sessions {
         let Some(db) = db else {
             return reject("history_disabled");
         };
-        let flag = if ledger {
+        let usage = crate::usage_records::handles(input["op"].as_str().unwrap_or_default());
+        let flag = if usage {
+            "canReadUsage"
+        } else if ledger {
             if input["op"] == "querySharedMemory" {
                 "canReadSharedMemory"
             } else {
@@ -533,7 +561,9 @@ impl Sessions {
         let Ok(tx) = db.unchecked_transaction() else {
             return reject("history_failed");
         };
-        let result = if ledger {
+        let result = if usage {
+            crate::usage_records::init(db).and_then(|_| crate::usage_records::run(input, db))
+        } else if ledger {
             crate::ledger::init(db).and_then(|_| crate::ledger::run(input, db))
         } else {
             crate::facts::init(db)
