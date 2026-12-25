@@ -56,6 +56,7 @@ pub(crate) fn compact(output: &Value) -> Value {
     if turn.is_object() {
         let mut decision = pick(turn, &["reason", "isDirect", "plan", "outcome", "usage"]);
         if result.is_object() {
+            if let Some(audit)=result["context"].get("audit"){decision["audit"]=audit.clone();}
             decision["blocked"] = result["blocked"].clone();
             if let Some(plan) = result.get("sendPlan") {
                 decision["sendPlan"] = plan.clone();

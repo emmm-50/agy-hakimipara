@@ -1,5 +1,6 @@
 //! Offline owner of the trusted envelope and fair session dispatch. No real
 //! transport, background timer, credential, or CLI process is involved.
+mod console_api;
 mod input;
 use crate::sessions::{Reply, Sessions};
 use rusqlite::Connection;
@@ -40,6 +41,8 @@ impl Output {
 
 pub struct Host {
     sessions: Sessions,
+    settings: crate::console::Settings,
+    activity: crate::console::Activity,
     config: Value,
     keys: VecDeque<String>,
     // Absent = state changed; None = idle. Never rewrite all idle databases on each CLI delta.
@@ -52,6 +55,8 @@ impl Host {
     pub fn new(sessions: Sessions) -> Self {
         Self {
             sessions,
+            settings: Default::default(),
+            activity: Default::default(),
             config: Value::Null,
             keys: VecDeque::new(),
             due: HashMap::new(),
@@ -67,12 +72,20 @@ impl Host {
         }
     }
     fn call(&mut self, input: Value, db: Option<&Connection>) -> Result<Reply> {
-        self.sessions
+        let meta=matches!(input["op"].as_str(),Some("toolCall"|"prepare")).then(||json!({"op":input["op"],"now":self.now,"key":input["key"],"tool":{"name":input["tool"]["name"]},"recordUsage":input["recordUsage"]}));
+        let reply = self
+            .sessions
             .exchange(input, db, true)
-            .map_err(|_| "processing_failed")
+            .map_err(|_| "processing_failed")?;
+        if let Some(meta) = meta {
+            self.activity.record(&meta, &reply.value);
+        }
+        Ok(reply)
     }
     fn request(&self, key: &str, op: &str) -> Value {
-        input::request(&self.config, key, op, self.now)
+        let mut v = input::request(&self.config, key, op, self.now);
+        self.settings.inject(&mut v);
+        v
     }
     fn allowed(&self, key: &str) -> bool {
         let mut req = self.request(key, "tick");
@@ -104,6 +117,7 @@ impl Host {
                     }
                     v["config"]["permissions"]["canReadSharedMemory"] = false.into();
                 }
+                self.settings = crate::console::Settings::new(&v["config"])?;
                 self.limit = limit;
                 self.config = v["config"].take();
                 self.due.clear();
@@ -129,7 +143,7 @@ impl Host {
                 }
                 out.result = r.encoded;
             }
-            "console" => return Err("unsupported_operation"),
+            "console" => out.result = self.console(v, db)?,
             _ => self.external(&op, v, db, &mut out)?,
         }
         self.pump(db, &mut out)?;
@@ -153,30 +167,9 @@ impl Host {
         req["turnId"] = id.clone().into();
         match op {
             "toolCall" => {
-                req.as_object_mut().unwrap().retain(|k, _| {
-                    matches!(
-                        k.as_str(),
-                        "canAtMention"
-                            | "canSendMessage"
-                            | "canWaitMessages"
-                            | "canReadMyRecent"
-                            | "canReadMessageDetail"
-                            | "canReadUnread"
-                            | "canReadRecent"
-                            | "canMarkRead"
-                            | "canSetWakeConfig"
-                            | "canAppendMemory"
-                            | "canReadMemory"
-                            | "canUpdateMemory"
-                            | "canRemoveMemory"
-                            | "canReadStatus"
-                            | "canReadPrompt"
-                            | "canReadHistory"
-                    ) || matches!(
-                        k.as_str(),
-                        "op" | "now" | "key" | "turnId" | "policy" | "auditAllowed"
-                    )
-                });
+                req.as_object_mut()
+                    .unwrap()
+                    .retain(|k, _| crate::tool_bridge::host_field(k));
                 req["tool"] = v["tool"].take();
             }
             "complete" | "cliStream" => {
@@ -186,7 +179,13 @@ impl Host {
                 req["turn"] = v["turn"].take();
             }
             "confirm" | "confirmSend" => {
-                for name in ["sent", "sentMessages", "sentMessageIds", "sendId"] {
+                for name in [
+                    "sent",
+                    "sentMessages",
+                    "sentMessageIds",
+                    "sendId",
+                    "affectionEval",
+                ] {
                     if let Some(val) = v.get_mut(name) {
                         req[name] = val.take();
                     }
@@ -282,6 +281,7 @@ impl Host {
                     self.due.insert(key.clone(), Some(at));
                     out.due(at);
                 } else {
+                    self.sessions.end_wait(&key);
                     out.effect(
                         json!({"type":"toolResult","key":key,"turnId":id,"result":r.value}),
                         &r,

@@ -292,7 +292,9 @@ pub(crate) fn assemble(
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
+    let slang = req["slangLine"].as_str().filter(|_| first).unwrap_or("");
     let mut text = [
+        slang,
         role_line.as_str(),
         &initial,
         companion,
@@ -324,6 +326,9 @@ pub(crate) fn assemble(
             "snapshot":snapshot_block,
         }
     });
+    if !slang.is_empty() {
+        context["auditSections"]["slang"] = slang.into();
+    }
     if req["audit"] == true {
         context["audit"] = crate::audit::sections(input, reason, &context["auditSections"]);
     }

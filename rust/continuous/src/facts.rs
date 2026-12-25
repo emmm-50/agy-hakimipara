@@ -25,11 +25,11 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
         ) WITHOUT ROWID;")
 }
 
-fn text(v: &Value) -> &str {
+pub(crate) fn text(v: &Value) -> &str {
     js_trim(v.as_str().unwrap_or_default())
 }
 
-fn uid(v: &Value) -> String {
+pub(crate) fn uid(v: &Value) -> String {
     let s = js_to_string(v);
     if s.len() <= 48 && s.bytes().all(|b| b.is_ascii_digit()) {
         s
@@ -38,7 +38,7 @@ fn uid(v: &Value) -> String {
     }
 }
 
-fn bounded(v: &Value, default: i64, min: i64, max: i64) -> i64 {
+pub(crate) fn bounded(v: &Value, default: i64, min: i64, max: i64) -> i64 {
     v.as_f64()
         .filter(|x| *x != 0.)
         .map_or(default, |x| x.round() as i64)
@@ -46,7 +46,7 @@ fn bounded(v: &Value, default: i64, min: i64, max: i64) -> i64 {
 }
 
 // Conservative local filter for synthetic input. No credential lookup.
-fn acceptable(s: &str) -> bool {
+pub(crate) fn acceptable(s: &str) -> bool {
     if !(4..=500).contains(&s.encode_utf16().count())
         || s.chars()
             .all(|c| "哈啊哦嗯哼啧呃额呵嘿嘻呀哇草艹卧槽牛批6？?！!。.、,~～".contains(c))
@@ -201,7 +201,8 @@ pub(crate) fn run(db: &Connection, op: &str, input: &Value) -> Result<Value> {
 
 pub(crate) fn inject(db: &Connection, input: &mut Value) -> Result<()> {
     let req = &input["contextRequest"];
-    if req["recallFacts"] != true {
+    let facts = req["recallFacts"] == true && input["canRecallFacts"] == true;
+    if !facts && !(req["recallProfiles"] == true && input["canRecallProfiles"] == true) {
         return Ok(());
     }
     let scope = text(&input["key"]);
@@ -228,7 +229,11 @@ pub(crate) fn inject(db: &Connection, input: &mut Value) -> Result<()> {
                 .unwrap_or(&m["senderId"]))
         })
         .unwrap_or_default();
-    let rows = rank::recall(db, input, &query, &owner, 4, req)?;
+    let rows = if facts {
+        rank::recall(db, input, &query, &owner, 4, req)?
+    } else {
+        vec![]
+    };
     let mut lines = Vec::new();
     for row in rows {
         let id = text(&row["owner_uid"]);
@@ -243,7 +248,10 @@ pub(crate) fn inject(db: &Connection, input: &mut Value) -> Result<()> {
         };
         lines.push(format!("- {tag}{}", sanitize_str(text(&row["content"]))));
     }
-    if !private && !owner.is_empty() {
+    if let Some(profile) = crate::profiles::prompt(db, input, &owner)? {
+        lines.push(profile);
+    }
+    if facts && !private && !owner.is_empty() {
         let summary: Option<String> = db
             .query_row(
                 "SELECT summary FROM session_impressions_v1 WHERE scope=? AND target=?",

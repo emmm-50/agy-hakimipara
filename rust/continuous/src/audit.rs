@@ -5,7 +5,7 @@ use hakimi_bm25::usage::{normalize_usage, UsageInput};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 
-const LABELS: [(&str, &str); 8] = [
+pub(crate) const LABELS: [(&str, &str); 8] = [
     ("role", "角色卡"),
     ("sqliteMemory", "SQLite 长期记忆"),
     ("sharedMemory", "跨端共享记忆"),

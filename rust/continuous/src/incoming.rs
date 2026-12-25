@@ -134,7 +134,7 @@ pub(crate) fn consume_ready(
     let private = key.starts_with("private:");
     input["st"].as_object_mut()?.remove("readyWake");
     if (session && !crate::session_clock::allowed(input, &reason))
-        || !backlog::relevant(input, &reason, seq)
+        || (!(session && seq==0 && matches!(reason.as_str(),"admin"|"bootstrap")) && !backlog::relevant(input, &reason, seq))
     {
         return None;
     }

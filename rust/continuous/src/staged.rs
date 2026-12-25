@@ -29,11 +29,23 @@ pub(crate) struct Flight {
 }
 
 impl Flight {
+    fn render(&self, input: &Value, plan: &mut Value) {
+        if plan["messages"].is_array() {
+            let mut cfg = json!({"selfUserId":self.basis["selfUserId"],"selfDisplayName":self.basis["selfDisplayName"],"longForward":self.basis["longForward"]});
+            cfg["canSendForward"] =
+                (self.basis["canSendForward"] == true && input["canSendForward"] == true).into();
+            plan["wire"] =
+                crate::wire::render(input["key"].as_str().unwrap_or_default(), plan, &cfg);
+        }
+    }
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
     pub(crate) fn deadline(&self) -> i64 {
         self.started.saturating_add(TTL)
+    }
+    pub(crate) fn drop_wait(&mut self) {
+        self.wait = None;
     }
     pub(crate) fn waiting(&self) -> bool {
         self.wait.is_some()
@@ -41,7 +53,7 @@ impl Flight {
     pub(crate) fn allows(&self, input: &Value, flag: &str, now: i64) -> bool {
         input["turnId"] == self.id.as_str()
             && self.basis[flag] == true
-            && self.pending.is_none()
+            && !self.awaiting_confirmation()
             && now >= self.started
             && !self.expired(now)
     }
@@ -77,6 +89,20 @@ impl Flight {
             json!({"key":input["key"],"op":"complete","turnId":self.id,
             "now":input["now"],"recordUsage":true,"promptAudit":self.basis["promptAudit"]})
         })
+    }
+    fn record_affection(&self, input: &mut Value, db: Option<&rusqlite::Connection>) -> Result<()> {
+        if input["affectionEval"].is_object()
+            && self.basis["affectionConfig"]["autoBackgroundEval"] == true
+        {
+            input["affectionConfig"] = self.basis["affectionConfig"].clone();
+            for flag in ["canAdjustAffection", "canReadRecent", "canReadUnread"] {
+                input[flag] = (input[flag] == true && self.basis[flag] == true).into();
+            }
+            if let Some(db) = db {
+                crate::profiles::confirmed(db, input).map_err(|_| "history_failed")?;
+            }
+        }
+        Ok(())
     }
     pub(crate) fn wake(&self) -> &Value {
         &self.basis["wake"]
@@ -133,9 +159,14 @@ fn prepare(
             .and_then(|_| crate::ledger::inject(&mut input, db))
             .map_err(|_| "history_failed")?;
     }
-    if input["contextRequest"]["recallFacts"] == true {
+    if input["contextRequest"]["recallFacts"] == true
+        || input["contextRequest"]["recallProfiles"] == true
+    {
         input["contextRequest"]["sqliteMemory"] = Value::Null;
-        if input["canRecallFacts"] == true {
+        if (input["canRecallFacts"] == true && input["contextRequest"]["recallFacts"] == true)
+            || (input["canRecallProfiles"] == true
+                && input["contextRequest"]["recallProfiles"] == true)
+        {
             let db = db.ok_or("history_disabled")?;
             crate::facts::init(db)
                 .and_then(|_| crate::facts::inject(db, &mut input))
@@ -147,6 +178,7 @@ fn prepare(
     if !enabled && input["contextRequest"].is_object() {
         input["contextRequest"]["directReplyEnabled"] = false.into();
     }
+    crate::local_hints::prepare(&mut input, &reason);
     let mut cuts = PreviewCuts::new(&input);
     let meta = json!({"reason":reason,"isDirect":direct});
     let mut result = message::process_with_turn(&input, &meta, &mut cuts);
@@ -179,7 +211,29 @@ fn prepare(
         "canRemoveMemory",
         "canRecallFacts",
         "recordUsage",
+        "sessionRole",
+        "exposeUserId",
+        "canReadActiveMembers",
+        "canSendForward",
+        "longForward",
+        "canReadHistory",
+        "canReadStatus",
+        "canReadPrompt",
         "canReadUsage",
+        "canReadProfiles",
+        "canWriteProfiles",
+        "canAdjustAffection",
+        "canMaintainFacts",
+        "canRecallProfiles",
+        "affectionConfig",
+        "canReadImages",
+        "canReadForward",
+        "canSendSticker",
+        "canListStickers",
+        "stickerConfig",
+        "stickerEntries",
+        "stickerRoll",
+        "_stickerTurnRoll",
         "canReadSharedMemory",
         "canWriteSharedMemory",
         "allowLegacyMarkAll",
@@ -187,6 +241,9 @@ fn prepare(
         if let Some(v) = input.get(field) {
             basis[field] = v.clone();
         }
+    }
+    if let Some(card) = input["contextRequest"].get("roleCard") {
+        basis["roleCard"] = card.clone();
     }
     for field in ["modelSeenSeqs", "shownContextSeqs"] {
         patch[field] = result["state"][field].take();
@@ -394,6 +451,7 @@ pub(crate) fn run(
     let mut turn = json!({"reason":f.reason,"isDirect":f.direct,"result":{"blocked":false,"direct":candidate,"markedCount":0}});
     if !confirm && !f.send_plan.is_null() {
         turn["result"]["sendPlan"] = f.send_plan.clone();
+        f.render(&input, &mut turn["result"]["sendPlan"]);
     }
     if model["usage"].is_object() {
         turn["usage"] = crate::audit::usage(&model["usage"], &model["model"]);
@@ -422,6 +480,9 @@ pub(crate) fn run(
     let sent_count = sent.len();
     if !f.send_plan.is_null() {
         crate::outbound::rollback(&mut input["st"], &f.send_plan, sent_count);
+    }
+    if sent_count > 0 {
+        f.record_affection(&mut input, db)?;
     }
     if sent_count > 0 || candidate["kind"] == "silent" {
         let st = input["st"].as_object();

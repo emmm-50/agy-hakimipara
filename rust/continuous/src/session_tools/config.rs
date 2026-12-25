@@ -72,7 +72,7 @@ fn normalize(raw: &Value) -> Result<Value, &'static str> {
     Ok(out)
 }
 
-pub(super) fn update(
+pub(crate) fn update(
     next: &mut Value,
     cfg: &Value,
     wake: &Value,

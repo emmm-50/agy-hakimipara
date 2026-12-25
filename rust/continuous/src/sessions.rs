@@ -180,6 +180,11 @@ impl Sessions {
     pub(crate) fn flight(&self, key: &str) -> Option<&crate::staged::Flight> {
         self.active.get(key)
     }
+    pub(crate) fn end_wait(&mut self, key: &str) {
+        if let Some(f) = self.active.get_mut(key) {
+            f.drop_wait();
+        }
+    }
     pub(crate) fn ready(&self, key: &str) -> bool {
         self.states
             .get(key)
@@ -199,20 +204,23 @@ impl Sessions {
         }
         let owner = self.owner.as_ref().map(|(db, _)| db);
         let db = owner.or(db);
+        let console = host && input["op"] == "consoleView";
         let notice = crate::notice::handles(input["op"].as_str().unwrap_or_default());
         let usage = crate::usage_records::handles(input["op"].as_str().unwrap_or_default());
         let ledger = crate::ledger::handles(input["op"].as_str().unwrap_or_default());
-        let fact = matches!(
-            input["op"].as_str(),
-            Some("addFact" | "archiveFact" | "restoreFact" | "recallFacts")
-        );
+        let fact = crate::profiles::permission(input["op"].as_str().unwrap_or_default()).is_some()
+            || matches!(
+                input["op"].as_str(),
+                Some("addFact" | "archiveFact" | "restoreFact" | "recallFacts")
+            );
         let tool = crate::session_tools::handles(input["op"].as_str().unwrap_or_default());
         let staged = tool
             || matches!(
                 input["op"].as_str(),
                 Some("prepare" | "complete" | "confirm" | "cancel" | "cliStream")
             );
-        if !usage
+        if !console
+            && !usage
             && !ledger
             && !notice
             && !fact
@@ -276,6 +284,20 @@ impl Sessions {
             input["op"].as_str(),
             Some("searchHistory" | "listHistoryPage" | "getHistoryContext")
         ) {
+            if input.get("turnId").is_some() {
+                let Some(now) = crate::js::safe_seq_i64(input.get("now")) else {
+                    return reject("invalid_clock");
+                };
+                if crate::incoming::paused(&input)
+                    || !self.active.get(&key).is_some_and(|f| {
+                        ["canReadHistory", "canReadRecent"]
+                            .iter()
+                            .all(|&flag| input[flag] == true && f.allows(&input, flag, now))
+                    })
+                {
+                    return reject("tool_denied");
+                }
+            }
             return match crate::process_value(input, db, true) {
                 Ok((value, escapes)) => Reply::new(value, escapes),
                 Err(_) => reject("history_failed"),
@@ -313,6 +335,7 @@ impl Sessions {
         let Ok(tx) = tx else {
             return reject("history_failed");
         };
+        let mut exists = true;
         let mut escapes = if let Some(saved) = self.states.get(&key) {
             if input.get("st").is_some() {
                 return reject("state_override");
@@ -334,6 +357,7 @@ impl Sessions {
                 wake_config::ensure(&mut state, &wake, &key, now);
                 Saved { state, tails }.restore(&mut input, None)
             } else {
+                exists = false;
                 if !initialize(&mut input, &key) {
                     return reject("invalid_seed");
                 }
@@ -350,6 +374,14 @@ impl Sessions {
                 } else {
                     input["st"]["mutedUntil"] = 0.into();
                 }
+            }
+        }
+        if console {
+            input["sessionExists"] = exists.into();
+            if input["consoleRead"] == true {
+                let (value, more) = crate::console::view(&mut input);
+                escapes.extend(more);
+                return Reply::new(value, escapes);
             }
         }
         let expired = flight.as_ref().is_some_and(|f| f.expired(now));
@@ -417,7 +449,15 @@ impl Sessions {
         let explicit = input["turn"]["hadExplicitWakeConfig"] == true
             || input["turn"]["hadExplicitMarkRead"] == true;
         let delivered = input["delivered"] != false;
-        let (mut output, new_escapes) = if notice {
+        let (mut output, new_escapes) = if console {
+            let (mut reply, more) = crate::console::view(&mut input);
+            if reply["ok"] != true {
+                escapes.extend(more);
+                return Reply::new(reply, escapes);
+            }
+            reply["st"] = input["st"].take();
+            (reply, more)
+        } else if notice {
             let mut response = crate::notice::process(&mut input);
             if response["action"] == "muted"
                 && flight.as_ref().is_some_and(|f| !f.awaiting_confirmation())
@@ -487,7 +527,8 @@ impl Sessions {
         escapes.extend(new_escapes);
         output.as_object_mut().unwrap().remove("seenMessageIds");
         output["key"] = Value::String(key.clone());
-        let tool_state = tool.then(|| output.as_object_mut().unwrap().remove("st").unwrap());
+        let tool_state =
+            (tool || console).then(|| output.as_object_mut().unwrap().remove("st").unwrap());
         let wire = if accounting_tool {
             Some(
                 json!({"key":key,"ok":output["ok"],"sent":output["sent"],"failed":output["failed"]}),
@@ -586,7 +627,10 @@ impl Sessions {
             return reject("history_disabled");
         };
         let usage = crate::usage_records::handles(input["op"].as_str().unwrap_or_default());
-        let flag = if usage {
+        let profile = crate::profiles::permission(input["op"].as_str().unwrap_or_default());
+        let flag = if let Some(flag) = profile {
+            flag
+        } else if usage {
             "canReadUsage"
         } else if ledger {
             if input["op"] == "querySharedMemory" {
@@ -611,7 +655,9 @@ impl Sessions {
         let Ok(tx) = db.unchecked_transaction() else {
             return reject("history_failed");
         };
-        let result = if usage {
+        let result = if profile.is_some() {
+            crate::profiles::run(db, input)
+        } else if usage {
             crate::usage_records::init(db).and_then(|_| crate::usage_records::run(input, db))
         } else if ledger {
             crate::ledger::init(db).and_then(|_| crate::ledger::run(input, db))

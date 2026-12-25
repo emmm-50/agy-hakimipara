@@ -14,6 +14,12 @@ pub(super) fn tool(
         "canWaitMessages",
         "canReadMyRecent",
         "canReadMessageDetail",
+        "canReadImages",
+        "canReadForward",
+        "canSendSticker",
+        "canListStickers",
+        "canReadStatus",
+        "canReadPrompt",
         "canReadUnread",
         "canReadRecent",
         "canMarkRead",
@@ -56,15 +62,30 @@ pub(super) fn tool(
             .unwrap()
             .remove("activeMessageWait");
         (result, vec![])
+    } else if crate::media::permission(input["op"].as_str().unwrap_or_default()).is_some() {
+        (crate::media::run(&input, &mut f.basis), vec![])
+    } else if input["op"] == "getActiveMembers" {
+        (
+            crate::profiles::active(&input, &f.basis, db).map_err(|_| "history_failed")?,
+            vec![],
+        )
+    } else if matches!(input["op"].as_str(), Some("socialState" | "getPrompt")) {
+        if input["op"] == "socialState" && input["canReadStatus"] != true {
+            return Err("tool_denied");
+        }
+        input["sessionRole"] = f.basis["sessionRole"].clone();
+        input["contextRequest"] = serde_json::json!({"roleCard":f.basis["roleCard"]});
+        crate::console::view(&mut input)
     } else if input["op"] == "sendMessage" {
         if !f.send_plan.is_null() {
             return Err("pending_send");
         }
         input["canSendMessage"] = input["toolSendAllowed"].clone();
         let now = input["now"].as_i64().ok_or("invalid_request")?;
-        let result = crate::send_tool::reserve(&mut input, &f.basis, now);
+        let mut result = crate::send_tool::reserve(&mut input, &f.basis, now);
         if result["ok"] == true {
             f.send_plan = result["plan"].clone();
+            f.render(&input, &mut result["plan"]);
         }
         (result, vec![])
     } else if matches!(
@@ -118,6 +139,7 @@ fn confirm_send(
     let mut escapes = vec![];
     if !sent.is_empty() {
         f.tool_sent = true;
+        f.record_affection(&mut input, db)?;
         f.marked |= reply["markedRead"] == true;
         if let Some(db) = db {
             crate::history::record_sent_rows(db, &input, sent).map_err(|_| "history_failed")?;

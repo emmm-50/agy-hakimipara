@@ -100,7 +100,7 @@ fn card_name(s: &str, start: usize) -> Option<&str> {
         .filter(|name| !name.contains('\u{fffd}'))
 }
 
-fn nickname(raw: &Value) -> String {
+pub(crate) fn nickname(raw: &Value) -> String {
     if let Some(s) = raw.as_str().filter(|s| s.bytes().any(|b| b < 32)) {
         let start = usize::from(s.starts_with('\n'));
         if let Some(name) = (0..=start).rev().find_map(|i| card_name(s, i)) {

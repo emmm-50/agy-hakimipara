@@ -181,6 +181,7 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         && tool(if private { "sendPrivate" } else { "sendGroup" })
         && action(matrix, group, "sendText");
     let at = send && action(matrix, group, "atMention");
+    let allow_forward = action(matrix, group, "sendForward");
     let all = send && !private && action(matrix, group, "atAll");
     input["ownerQQ"] = if owner.is_empty() {
         Value::Null
@@ -210,16 +211,43 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         ("canUpdateMemory", "memory"),
         ("canRemoveMemory", "memory"),
         ("canRecallFacts", "memory"),
+        ("canReadHistory", "searchHistory"),
+        ("canReadStatus", "socialState"),
+        ("canReadPrompt", "getPrompt"),
+        ("canReadActiveMembers", "getActiveMembers"),
         ("canReadUsage", "usage"),
         ("canReadSharedMemory", "memory"),
         ("canWriteSharedMemory", "memory"),
+        ("canReadProfiles", "memory"),
+        ("canWriteProfiles", "memory"),
+        ("canAdjustAffection", "memory"),
+        ("canRecallProfiles", "memory"),
+        ("canMaintainFacts", "memory"),
+        ("canReadForward", "getForwardMsg"),
+        ("canListStickers", "listStickers"),
+        ("canSendSticker", "sendSticker"),
         ("canReadImages", "getImages"),
+        ("canReadGroupStyle", "memory"),
+        ("canReadSlang", "memory"),
         ("canWaitMessages", "waitMessages"),
         ("canReadMyRecent", "getMyRecent"),
         ("canReadMessageDetail", "getMessageDetail"),
         ("allowLegacyMarkAll", "markRead"),
     ] {
         input[field] = (enabled && input[field] == true && p[field] != false && tool(name)).into();
+    }
+    input["exposeUserId"] = (p["privacy"]["exposeUserId"] == true).into();
+    input["canSendForward"] = (send
+        && input["canSendForward"] == true
+        && allow_forward
+        && p["actions"]["sendForward"] != false)
+        .into();
+    let mode = p["mode"].as_str().unwrap_or("reserved2");
+    if mode != "reserved2" {
+        input["canReadForward"] = false.into();
+    }
+    if !matches!(mode, "reserved2" | "closed-agent") {
+        input["canReadImages"] = false.into();
     }
     true
 }

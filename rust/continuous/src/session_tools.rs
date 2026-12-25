@@ -1,6 +1,6 @@
 //! Reserved2 model tools. The session owner binds the active turn and
 //! intersects its original permissions with those of this request.
-mod config;
+pub(crate) mod config;
 use crate::js::{js_truthy, num, raw_number, safe_seq_i64, JsKey};
 use crate::{view, wake_config};
 pub(crate) use config::wait_error;
@@ -14,6 +14,9 @@ fn permission(op: &str) -> Option<&'static str> {
         "getRecent" => "canReadRecent",
         "markRead" => "canMarkRead",
         "setWakeConfig" => "canSetWakeConfig",
+        "getActiveMembers" => "canReadActiveMembers",
+        "getPrompt" => "canReadPrompt",
+        "socialState" => "canReadStatus",
         "getMemory" => "canReadMemory",
         "updateMemory" => "canUpdateMemory",
         "removeMemory" => "canRemoveMemory",
@@ -27,6 +30,7 @@ pub(crate) fn handles(op: &str) -> bool {
         op,
         "sendMessage" | "confirmSend" | "waitForMessages" | "getMyRecent" | "getMessageDetail"
     ) || permission(op).is_some()
+        || crate::media::permission(op).is_some()
 }
 
 fn list(v: &Value) -> &[Value] {

@@ -81,6 +81,14 @@ fn recall(input: &mut Value) -> Option<Value> {
     let mut result = None;
     for field in ["recentMessages", "unread"] {
         for m in input["st"][field].as_array_mut().into_iter().flatten() {
+            if js_to_string(&m["replyToMessageId"]) == mid {
+                m["media"] = json!([]);
+                m["forwardIds"] = json!([]);
+                m["hasMedia"] = false.into();
+                m["hasForward"] = false.into();
+                m["quote"] = Value::Null;
+                m["text"] = m["plain"].clone();
+            }
             if js_to_string(&m["messageId"]) != mid {
                 continue;
             }

@@ -57,7 +57,7 @@ fn strings(v: &Value, max: usize) -> Value {
     )
 }
 
-fn wake_config(w: &Value, private: bool) -> Value {
+pub(crate) fn wake_config(w: &Value, private: bool) -> Value {
     let mut wc = fields(
         w,
         &[
