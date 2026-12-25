@@ -3,19 +3,19 @@
 基线 `8caba65`。默认入口使用 JS。标准库核心和 Node 22 扩展可独立构建。以下为副本根目录中的显式构造示例，`filePath` 和 `stateDir` 由调用方提供，分别指向隔离账本和 SQLite 目录。仅需评分与融合时，只导入 `rust/node/index.mjs` 即可。
 
 ```js
-import { createSharedMemoryStore } from './src/shared-memory.js';
-import { createSqliteMemoryEngine } from './src/memory-sqlite.js';
-import { createSemanticAuxClient } from './src/semantic-backend.js';
-import * as memoryOps from './rust/node/index.mjs';
-import { computeLocalSemanticVector } from './rust/node/local-vector.mjs';
+import {
+  createSharedMemoryStore, createSqliteMemoryEngine, createSemanticAuxClient,
+  buildPrivateCrossGroupMemory,
+} from './rust/node/memory.mjs';
 
-const store = createSharedMemoryStore({ filePath, memoryOps });
-const engine = createSqliteMemoryEngine({ stateDir, memoryOps });
+const store = createSharedMemoryStore({ filePath });
+const engine = createSqliteMemoryEngine({ stateDir });
 const client = createSemanticAuxClient({
   getConfig: () => ({ enabled: true, embeddingEnabled: true, embeddingBackend: 'local-hash' }),
-  localVector: computeLocalSemanticVector,
 });
 ```
+
+`memory.mjs` 自动传入各计算函数，`buildPrivateCrossGroupMemory(options)` 也沿用原参数。显式传入的 `ranker`、`fuse`、`localVector` 和 `memoryOps` 中的同名函数可覆盖对应默认值。原始 `src/` 模块仍可独立使用 JS。仅导入入口不会启动服务。
 
 将 `client.embedText` 作为 `embedFn` 传给 `syncMissingEmbeddings`、`runSleepConsolidationAsync` 或 `recallAsync`。前两者分别用 `modelName` 和 `embedModel` 记录模型名 `local-hash-256d`。使用结束调用 `engine.close()`。生产入口、外部嵌入和服务未切换。
 
@@ -111,8 +111,15 @@ Node 22 通过 `computeLocalSemanticVector` 与 `upsertFactEmbedding` 写入 7 �
 
 ## 混合召回
 
-上面的 `memoryOps` 同时用于共享记忆提示词与 SQLite 历史搜索。跨群摘要可在代码中调用 `buildPrivateCrossGroupMemory(options, memoryOps)`，筛选群与话题共用同一选择器，原有权限过滤在 JS 中完成。单独传入自定义 `ranker` 时沿用原 JS 混合逻辑以保留回调语义。
+单入口中的 `memoryOps` 同时用于共享记忆提示词与 SQLite 历史搜索。跨群摘要可在代码中调用 `buildPrivateCrossGroupMemory(options, memoryOps)`，筛选群与话题共用同一选择器，原有权限过滤在 JS 中完成。单独传入自定义 `ranker` 时沿用原 JS 混合逻辑以保留回调语义。
 
 Rust 负责置顶、BM25 配额和近期补齐。短列表保留重复引用，超限时按原对象身份去重。JS 在进入扩展前读取置顶与时间，回调应是无副作用的取值函数，调用次数和顺序可能与 JS 比较器不同。
 
 14 组直接调用在两端返回相同对象和顺序，包含空查询、纯停词、同分、重复引用、置顶占满与小数上限。观察到 `selectHybrid` 在两页 SQLite 历史、四组共享记忆提示词、跨群选群和话题筛选实际执行。主人和普通好友各自的摘要均与原 JS 一致，未加入任何群的陌生人得到空串。
+
+
+## 记忆衰减和单入口
+
+JS 保留时间读取、短期状态正则及重要度至少 5 时直接返回 1 的逻辑。Rust 处理缺失时间、未来时间、半衰期、最低权重与短期过期。33 组时序与异常输入对照一致，短期恰好 36 小时仍为 0.15，再过 1 毫秒为 0。其他时间的幂函数末位可能随运行库不同而变化。
+
+使用 `memory.mjs` 复核共享账本、跨群摘要、SQLite 分页、批量补向量、归档、整理及异步召回。真实临时库的同步和异步路径均调用了原生衰减函数，保留 35.9 小时的短期记录和 48 小时的置顶记录，剔除 36.1 小时的普通短期记录，结果与 JS 一致。

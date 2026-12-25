@@ -494,6 +494,7 @@ export function createSqliteMemoryEngine({
 } = {}) {
   const {
     cosineSimilarity: cosine = cosineSimilarity,
+    computeMemoryDecayFactor: decay = computeMemoryDecayFactor,
     tokenizeMultilingual: tokenize = tokenizeMultilingual,
     selectHybridMemories: select = selectHybridMemories,
     jaccardBigram: similarity = jaccardBigram,
@@ -1995,7 +1996,7 @@ export function createSqliteMemoryEngine({
     if (!allCandidates.length) return [];
 
     const nowMs = Date.now();
-    const factDecay = (row) => computeMemoryDecayFactor(
+    const factDecay = (row) => decay(
       Number(row.updated_at) || Number(row.created_at) || 0,
       nowMs,
       { isTransient: isShortTermStateFact(row.content), importance: Number(row.importance) || 3 },
@@ -2104,7 +2105,7 @@ export function createSqliteMemoryEngine({
     const vw = Math.min(0.85, Math.max(0.05, Number(vectorWeight) || 0.35));
     const tw = 1 - vw;
     const nowMs = Date.now();
-    const factDecay = (row) => computeMemoryDecayFactor(
+    const factDecay = (row) => decay(
       Number(row.updated_at) || Number(row.created_at) || 0,
       nowMs,
       { isTransient: isShortTermStateFact(row.content), importance: Number(row.importance) || 3 },

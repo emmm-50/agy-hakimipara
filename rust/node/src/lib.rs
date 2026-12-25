@@ -85,3 +85,8 @@ pub fn select_hybrid(rows: Vec<(u32, bool, f64, String)>, query: String, limit: 
         .map(|i| i as u32)
         .collect()
 }
+
+#[napi]
+pub fn memory_decay(elapsed_ms: Option<f64>, transient: bool) -> f64 {
+    hakimi_bm25::fusion::memory_decay(elapsed_ms, transient)
+}

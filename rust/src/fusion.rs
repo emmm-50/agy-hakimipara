@@ -75,3 +75,22 @@ pub fn fuse_rrf_and_mmr(items: &[Candidate], limit: usize, k: f64, lambda: f64) 
     }
     selected.into_iter().map(|item| item.index).collect()
 }
+
+/// Decay for unpinned facts. Missing timestamps have a separate default weight.
+pub fn memory_decay(elapsed_ms: Option<f64>, transient: bool) -> f64 {
+    let Some(elapsed_ms) = elapsed_ms else {
+        return if transient { 0.5 } else { 0.85 };
+    };
+    if elapsed_ms.is_nan() {
+        return f64::NAN;
+    }
+    let hours = (elapsed_ms / 3_600_000.0).max(0.0);
+    if transient {
+        if hours > 36.0 {
+            return 0.0;
+        }
+        0.5_f64.powf(hours / 12.0).max(0.15)
+    } else {
+        0.5_f64.powf(hours / (45.0 * 24.0)).max(0.35)
+    }
+}

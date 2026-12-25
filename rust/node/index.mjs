@@ -111,3 +111,9 @@ export function selectHybridMemories(allItems, opts = {}, ranker = rankByBm25) {
   }
   return native.selectHybrid(rows, query, limit).map((i) => list[i]);
 }
+
+export function computeMemoryDecayFactor(updatedAt, nowMs = Date.now(), { isTransient = false, importance = 3 } = {}) {
+  if (Number(importance) >= 5) return 1;
+  const timestamp = Number(updatedAt) || 0;
+  return native.memoryDecay(timestamp > 0 ? nowMs - timestamp : null, Boolean(isTransient));
+}
