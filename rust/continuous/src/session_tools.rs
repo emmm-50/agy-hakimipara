@@ -14,6 +14,9 @@ fn permission(op: &str) -> Option<&'static str> {
         "getRecent" => "canReadRecent",
         "markRead" => "canMarkRead",
         "setWakeConfig" => "canSetWakeConfig",
+        "getMemory" => "canReadMemory",
+        "updateMemory" => "canUpdateMemory",
+        "removeMemory" => "canRemoveMemory",
         "appendMemory" => "canAppendMemory",
         _ => return None,
     })

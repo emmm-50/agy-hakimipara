@@ -206,3 +206,7 @@ prepare 的 contextGuard 对象开启轮转判断，可设 maxContextTokens、ma
 ## 手动时钟
 
 tick 由调用方传当前毫秒 now，处理同会话到期、重试和待重放项，返回 dispatch 和 nextDueAt。显式 proactive 配置可启用主动检查，私聊限主人。直接回复不挂回复检查，工具成功且未自动标读时才按预睡设置安排。prepare 或 deliver 消费定时选择时仍须满足相同配置。实测固定间隔 60000 毫秒，到期前 1 毫秒 idle，到期时选中 proactiveCheck 并可 prepare。程序不使用后台计时器。
+
+## 会话内记忆维护
+
+getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMemory、canRemoveMemory 在准备和本次调用都为 true。处理本会话话题、待办想法或成员印象。实测追加话题、改名、读取、删除、再次读取按序生效，各步工具响应都不含 st。该路径不联动删除长期事实或共享条目。

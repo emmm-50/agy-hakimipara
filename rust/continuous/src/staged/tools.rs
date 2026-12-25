@@ -19,6 +19,9 @@ pub(super) fn tool(
         "canMarkRead",
         "canSetWakeConfig",
         "canAppendMemory",
+        "canReadMemory",
+        "canUpdateMemory",
+        "canRemoveMemory",
         "allowLegacyMarkAll",
     ] {
         input[field] = (f.basis[field] == true && input[field] == true).into();
@@ -64,6 +67,12 @@ pub(super) fn tool(
             f.send_plan = result["plan"].clone();
         }
         (result, vec![])
+    } else if matches!(
+        input["op"].as_str(),
+        Some("getMemory" | "updateMemory" | "removeMemory")
+    ) {
+        let op = input["op"].as_str().unwrap().to_owned();
+        crate::memory_tools::run(&op, &mut input)
     } else if input["op"] == "appendMemory" {
         crate::session_memory::append(&mut input)
     } else {

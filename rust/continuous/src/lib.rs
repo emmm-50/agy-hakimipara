@@ -23,6 +23,7 @@ mod incoming;
 mod ingest;
 mod js;
 mod ledger;
+mod memory_tools;
 mod message;
 mod notice;
 mod outbound;

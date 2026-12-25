@@ -3,7 +3,7 @@ use crate::js::{js_to_string, js_trim, js_truthy, num, num_json};
 use crate::{context, recall, view::sanitize_str, PreviewCuts};
 use serde_json::{json, Value};
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     let mut remaining = max;
     for (at, ch) in text.char_indices() {
         if ch.len_utf16() > remaining {
@@ -14,7 +14,7 @@ fn clip(text: &str, max: usize) -> String {
     text.to_owned()
 }
 
-fn clean(st: &mut Value, now: f64) {
+pub(crate) fn clean(st: &mut Value, now: f64) {
     if let Some(items) = st["pendingThoughts"].as_array_mut() {
         items.retain(|v| {
             js_truthy(v) && (!js_truthy(&v["expiresAt"]) || now < num(v.get("expiresAt")))
@@ -121,6 +121,10 @@ fn impression(st: &mut Value, target: &str, text: &str, now: f64) {
         target.to_owned(),
         json!({"traits":traits,"interactionCount":num_json(count+1.),"lastSeenAt":num_json(now)}),
     );
+    cap(map);
+}
+
+pub(crate) fn cap(map: &mut serde_json::Map<String, Value>) {
     if map.len() > 50 {
         let mut oldest: Vec<_> = map
             .iter()

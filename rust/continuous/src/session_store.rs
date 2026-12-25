@@ -149,7 +149,7 @@ fn message(m: &Value) -> Value {
     out
 }
 
-fn memories(st: &Value, out: &mut Value) {
+pub(crate) fn memories(st: &Value, out: &mut Value) {
     for (field, extra, keys) in [
         (
             "activeTopics",
@@ -190,7 +190,7 @@ fn memories(st: &Value, out: &mut Value) {
         }
         for (k, v) in entries {
             let mut item = fields(v, &["lastSeenAt", "interactionCount", "updatedAt", "note"]);
-            item["traits"] = strings(&v["traits"], 11);
+            item["traits"] = strings(&v["traits"], 20);
             impressions.insert(k.clone(), item);
         }
     }
