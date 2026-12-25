@@ -3,6 +3,7 @@ pub mod fusion;
 pub mod hybrid;
 pub mod mux;
 pub mod semantic;
+pub mod turn;
 pub mod usage;
 use std::collections::HashMap;
 
