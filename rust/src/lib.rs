@@ -4,6 +4,7 @@ pub mod fusion;
 pub mod hybrid;
 pub mod mux;
 pub mod semantic;
+pub mod text;
 pub mod turn;
 pub mod usage;
 pub mod wake;

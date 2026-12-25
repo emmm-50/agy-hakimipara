@@ -135,3 +135,5 @@ JS 保留时间读取、短期状态正则及重要度至少 5 时直接返回 1
 `rust/node/affection.mjs` 提供分数舍入、关系阶段和好感度增减阻尼。`memory.mjs` 的 SQLite 构造器传入 `computeDampedAffectionDelta`，默认原入口仍走 JS。21 个分数与 12 组增减分对照一致，包含负半数、斗嘴、单次与当日上限及中文说明。两份临时库连续手动改分五次，返回与资料一致，Rust 入口实际执行五次。原好感度纯函数两项通过。
 
 `rust/node/wake.mjs` 与 `src/message-merge.js` 对照，默认等待 2000 毫秒、最大 10000 毫秒。剩余 50 毫秒时不再延迟，51 毫秒时仍等待。14 种触发原因、沉默退避到期前后、关联冷却与两批实际抽签一致。
+
+`rust/node/text.mjs` 转导原 `mdToPlain`。分片与首尾截断的 10 组对照一致，含 70000 码元、换行、上限 1 和畸形代理码元。各分片重组后与输入相同，原 `test-md-to-plain.mjs` 通过。
