@@ -6,6 +6,7 @@ pub mod mux;
 pub mod semantic;
 pub mod turn;
 pub mod usage;
+pub mod wake;
 use std::collections::HashMap;
 
 const STOP_CHARS: &[char] = &[
