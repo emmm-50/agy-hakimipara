@@ -72,3 +72,11 @@ export function cosineSimilarity(vecA, vecB) {
   }
   return native.cosineSimilarity(a, b);
 }
+
+export function tokenizeMultilingual(text) {
+  return native.tokenizeText(String(text ?? ''));
+}
+
+export function jaccardBigram(a, b) {
+  return native.jaccardBigram(String(a ?? ''), String(b ?? ''));
+}

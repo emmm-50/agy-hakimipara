@@ -23,6 +23,11 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     common as f64 / (a.len() + b.len() - common) as f64
 }
 
+pub fn jaccard_bigram(a: &str, b: &str) -> f64 {
+    let tokens = |text: &str| tokenize_multilingual(text).into_iter().collect();
+    jaccard(&tokens(a), &tokens(b))
+}
+
 /// Returns original candidate indices. Parameters are normalized by the caller.
 pub fn fuse_rrf_and_mmr(items: &[Candidate], limit: usize, k: f64, lambda: f64) -> Vec<usize> {
     let mut remaining = Vec::with_capacity(items.len());

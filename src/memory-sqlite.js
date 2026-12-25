@@ -492,7 +492,11 @@ export function createSqliteMemoryEngine({
   ranker = memoryOps.rankByBm25 ?? rankByBm25,
   fuse = memoryOps.fuseRrfAndMmr ?? fuseRrfAndMmr,
 } = {}) {
-  const { cosineSimilarity: cosine = cosineSimilarity } = memoryOps;
+  const {
+    cosineSimilarity: cosine = cosineSimilarity,
+    tokenizeMultilingual: tokenize = tokenizeMultilingual,
+    jaccardBigram: similarity = jaccardBigram,
+  } = memoryOps;
   fs.mkdirSync(stateDir, { recursive: true });
   const dbPath = path.join(stateDir, 'memory-v2.sqlite');
   const db = new DatabaseSync(dbPath);
@@ -918,7 +922,7 @@ export function createSqliteMemoryEngine({
     }
 
     const pool = new Map();
-    const ftsTokens = tokenizeMultilingual(q).filter((t) => t.length >= 2).slice(0, 6);
+    const ftsTokens = tokenize(q).filter((t) => t.length >= 2).slice(0, 6);
     if (ftsTokens.length > 0) {
       const matchExpr = ftsTokens.map((t) => `"${t.replace(/"/g, '')}"`).join(' OR ');
       try {
@@ -1091,7 +1095,7 @@ export function createSqliteMemoryEngine({
         reason = `同属性键「${newRow.fact_key}」存在不同表述`;
       } else if (
         (() => {
-          const sim = jaccardBigram(row.content, newRow.content);
+          const sim = similarity(row.content, newRow.content);
           return sim >= 0.38 && sim < 0.78;
         })()
       ) {
@@ -1147,7 +1151,7 @@ export function createSqliteMemoryEngine({
       (r) => (r.visibility || 'public') === vis && String(r.owner_uid || '').trim() === cleanOwner,
     );
     for (const row of existing) {
-      if (row.content === clean || jaccardBigram(row.content, clean) >= 0.78) {
+      if (row.content === clean || similarity(row.content, clean) >= 0.78) {
         stmtBumpFact.run(imp, nowMs, row.id);
         return { ok: true, id: row.id, merged: true };
       }
@@ -1936,7 +1940,7 @@ export function createSqliteMemoryEngine({
 
     const pool = new Map();
     if (q) {
-      const tokens = [...new Set(tokenizeMultilingual(q).filter((t) => t.length >= 2))].slice(0, 8);
+      const tokens = [...new Set(tokenize(q).filter((t) => t.length >= 2))].slice(0, 8);
       if (tokens.length > 0) {
         const matchExpr = tokens.slice(0, 6).map((t) => `"${t.replace(/"/g, '')}"`).join(' OR ');
         try {
@@ -2285,7 +2289,7 @@ export function createSqliteMemoryEngine({
         const dup = kept.find(
           (k) => (k.visibility || 'public') === (r.visibility || 'public')
             && String(k.owner_uid || '').trim() === String(r.owner_uid || '').trim()
-            && jaccardBigram(k.content, r.content) >= 0.78,
+            && similarity(k.content, r.content) >= 0.78,
         );
         if (dup) {
           db.prepare(`UPDATE memory_facts SET hits = hits + ?, updated_at = MAX(updated_at, ?) WHERE id = ?`).run(r.hits, r.updated_at, dup.id);

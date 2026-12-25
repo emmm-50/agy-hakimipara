@@ -57,3 +57,13 @@ pub fn local_features(text: String, dim: u32) -> Vec<f64> {
 pub fn cosine_similarity(a: Vec<f64>, b: Vec<f64>) -> f64 {
     hakimi_bm25::semantic::cosine_similarity(&a, &b)
 }
+
+#[napi]
+pub fn tokenize_text(text: String) -> Vec<String> {
+    tokenize_multilingual(&text)
+}
+
+#[napi]
+pub fn jaccard_bigram(a: String, b: String) -> f64 {
+    hakimi_bm25::fusion::jaccard_bigram(&a, &b)
+}

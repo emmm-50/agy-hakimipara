@@ -38,7 +38,7 @@ const client = createSemanticAuxClient({
 
 默认 JS 与显式 Rust 使用相同输入的两份临时库。每批限 2 条，连续补向量各写入 2、2、1、0 条，无失败。新增事实后，夜间整理仅传本地向量函数，不传 LLM 回调，各补 1 条，再次同步均为 0。两库 5 条活跃事实均有向量。补向量前归档的事实未写入，之后归档的事实保留已有向量，两条均未参与召回。直接读库核对归档标志、模型、维度、向量 JSON 均一致，两群和一私聊的异步召回结果也一致。
 
-已复核两个包的离线 release 构建及格式检查。临时移开扩展后，`test-bm25-and-cards.mjs` 和 `test-shared-memory.mjs` 均通过，恢复扩展后完成上述组合调用。`test-second-batch.mjs` 仅运行 L0 历史、Issue #8、semantic-backend 和向量第三通道四项，均通过。原测试中的模型模拟只覆盖接口行为，本地链路实际使用 local-hash。
+已复核两个包的离线 release 构建及格式检查。临时移开扩展后，`test-bm25-and-cards.mjs` 和 `test-shared-memory.mjs` 均通过，恢复扩展后完成上述组合调用。`test-second-batch.mjs` 定向运行 L0 历史、Issue #8、semantic-backend、向量第三通道、分层存储与夜间整理、高级记忆六项，均通过。原测试中的模型模拟只覆盖接口行为，本地链路实际使用 local-hash。
 
 ## 分项证据与边界
 
@@ -104,3 +104,7 @@ Node 22 通过 `computeLocalSemanticVector` 与 `upsertFactEmbedding` 写入 7 �
 ## SQLite 计算函数
 
 `memoryOps` 接受显式传入的函数集合。缺省函数仍走 JS，原有单独的 `ranker` 和 `fuse` 参数优先。向量通道通过 `cosineSimilarity` 比较向量，JS 负责数组检查和逐项数值转换，Rust 按原顺序累计点积与平方和。14 组输入与 JS 逐项一致，涵盖稀疏数组、无效数值、溢出、零向量及维度不符。相似度恰为 0.05 时不入选，略大于 0.05 时入选。复跑两库批量补向量、归档与异步召回，结果一致。
+
+`tokenizeMultilingual` 用于历史事件和事实的两处分词预筛。冲突判断、写入合并和夜间整理使用 `jaccardBigram`，与 MMR 复用同一套 Rust 分词和集合相似度。SQL、阈值、可见范围与归属过滤仍由原入口处理。
+
+临时 SQLite 两路实测，50 个不同词元中重叠 18 个时不冲突，19 个（0.38）和 38 个（0.76）时产生冲突，39 个（0.78）时合并。两条记录经编辑变为近重复后，夜间整理合并一条。历史搜索、65 条更新记录后的旧中文事实召回、同步和异步结果一致。未测外部向量服务，未切换默认实现。
