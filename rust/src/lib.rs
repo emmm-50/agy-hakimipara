@@ -5,6 +5,7 @@ pub mod fusion;
 pub mod hybrid;
 pub mod mux;
 pub mod outcome;
+pub mod pending;
 pub mod receipt;
 pub mod semantic;
 pub mod silence;
