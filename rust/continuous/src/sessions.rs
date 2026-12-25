@@ -16,7 +16,7 @@ pub struct Sessions {
     seen: VecDeque<String>,
 }
 
-fn canonical(raw: &str) -> Option<String> {
+pub(crate) fn canonical(raw: &str) -> Option<String> {
     let (kind, digits) = js_trim(raw).split_once(':')?;
     if !matches!(kind, "group" | "private") || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -134,8 +134,25 @@ impl Saved {
     }
 }
 
-fn reject(code: &str) -> serde_json::Result<String> {
-    serde_json::to_string(&json!({"error":code}))
+// Preserve typed decisions and request-local UTF-16 cuts for host projection.
+// The sessions CLI emits exactly the JSON validated before committing the row.
+pub(crate) struct Reply {
+    pub value: Value,
+    pub escapes: Vec<(char, u16)>,
+    pub encoded: String,
+}
+impl Reply {
+    pub fn new(value: Value, escapes: Vec<(char, u16)>) -> serde_json::Result<Self> {
+        let encoded = crate::encode(&value, escapes.clone())?;
+        Ok(Self {
+            value,
+            escapes,
+            encoded,
+        })
+    }
+}
+fn reject(code: &str) -> serde_json::Result<Reply> {
+    Reply::new(json!({"error":code}), vec![])
 }
 
 impl Sessions {
@@ -152,9 +169,28 @@ impl Sessions {
     }
     pub fn process(
         &mut self,
-        mut input: Value,
+        input: Value,
         db: Option<&rusqlite::Connection>,
     ) -> serde_json::Result<String> {
+        self.exchange(input, db, false).map(|r| r.encoded)
+    }
+    pub(crate) fn persistent_enabled(&self) -> bool {
+        self.owner.is_some()
+    }
+    pub(crate) fn flight(&self, key: &str) -> Option<&crate::staged::Flight> {
+        self.active.get(key)
+    }
+    pub(crate) fn ready(&self, key: &str) -> bool {
+        self.states
+            .get(key)
+            .is_some_and(|s| s.state["readyWake"].is_object())
+    }
+    pub(crate) fn exchange(
+        &mut self,
+        mut input: Value,
+        db: Option<&rusqlite::Connection>,
+        host: bool,
+    ) -> serde_json::Result<Reply> {
         if input["op"] == "toolCall" {
             input = match crate::tool_bridge::project(&input) {
                 Ok(projected) => projected,
@@ -220,9 +256,10 @@ impl Sessions {
                 self.policies.insert(key.clone(), p);
             }
         }
-        if !allowed
-            || (!matches!(input["op"].as_str(), Some("confirm" | "confirmSend"))
-                && (input["sessionAllowed"] == false || input["enabled"] == false))
+        if !(host && input["op"] == "cancel")
+            && (!allowed
+                || (!matches!(input["op"].as_str(), Some("confirm" | "confirmSend"))
+                    && (input["sessionAllowed"] == false || input["enabled"] == false)))
         {
             return reject("session_denied");
         }
@@ -239,7 +276,10 @@ impl Sessions {
             input["op"].as_str(),
             Some("searchHistory" | "listHistoryPage" | "getHistoryContext")
         ) {
-            return crate::process_with_history(input, db);
+            return match crate::process_value(input, db, true) {
+                Ok((value, escapes)) => Reply::new(value, escapes),
+                Err(_) => reject("history_failed"),
+            };
         }
         if !input["now"].is_number()
             || (matches!(input["op"].as_str(), Some("incoming" | "enqueue"))
@@ -251,7 +291,7 @@ impl Sessions {
             && input["normalizeEvent"] == true
             && !crate::segments::normalize(&mut input)
         {
-            return serde_json::to_string(&json!({"key":key,"stored":false,"status":"ignored"}));
+            return Reply::new(json!({"key":key,"stored":false,"status":"ignored"}), vec![]);
         }
         if input["wake"].is_null() {
             input["wake"] = json!({});
@@ -411,7 +451,7 @@ impl Sessions {
         };
         if tool && !output["st"].is_object() {
             escapes.extend(new_escapes);
-            return crate::encode(&output, escapes);
+            return Reply::new(output, escapes);
         }
         if !output["st"].is_object() {
             return reject("processing_failed");
@@ -491,7 +531,11 @@ impl Sessions {
             self.active.remove(&key);
         }
         self.states.insert(key, saved);
-        Ok(encoded)
+        Ok(Reply {
+            value: wire.unwrap_or(output),
+            escapes,
+            encoded,
+        })
     }
 }
 
@@ -537,7 +581,7 @@ impl Sessions {
         now: i64,
         db: Option<&rusqlite::Connection>,
         ledger: bool,
-    ) -> serde_json::Result<String> {
+    ) -> serde_json::Result<Reply> {
         let Some(db) = db else {
             return reject("history_disabled");
         };
@@ -582,6 +626,10 @@ impl Sessions {
         if tx.commit().is_err() {
             return reject("history_failed");
         }
-        Ok(encoded)
+        Ok(Reply {
+            value: result,
+            escapes: vec![],
+            encoded,
+        })
     }
 }

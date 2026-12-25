@@ -19,6 +19,8 @@ mod history;
 mod history_query;
 mod history_store;
 pub use history::open as open_history;
+mod host;
+pub use host::Host;
 mod incoming;
 mod ingest;
 mod js;

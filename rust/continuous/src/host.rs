@@ -1,0 +1,350 @@
+//! Offline owner of the trusted envelope and fair session dispatch. No real
+//! transport, background timer, credential, or CLI process is involved.
+mod input;
+use crate::sessions::{Reply, Sessions};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+// Each operation retains its own UTF-16 marker namespace. Join already encoded
+// JSON fragments only, never parse JS's escaped isolated high surrogates.
+#[derive(Default)]
+struct Output {
+    result: String,
+    effects: Vec<String>,
+    next: Option<i64>,
+}
+impl Output {
+    fn due(&mut self, at: i64) {
+        self.next = Some(self.next.map_or(at, |old| old.min(at)));
+    }
+    fn effect(&mut self, body: Value, reply: &Reply) {
+        self.effects
+            .push(crate::encode(&body, reply.escapes.clone()).expect("JSON value"));
+    }
+    fn render(self, now: i64) -> String {
+        let result = if self.result.is_empty() {
+            "null"
+        } else {
+            &self.result
+        };
+        format!(
+            r#"{{"ok":true,"now":{now},"nextDueAt":{},"result":{result},"effects":[{}]}}"#,
+            json!(self.next),
+            self.effects.join(",")
+        )
+    }
+}
+
+pub struct Host {
+    sessions: Sessions,
+    config: Value,
+    keys: VecDeque<String>,
+    // Absent = state changed; None = idle. Never rewrite all idle databases on each CLI delta.
+    due: HashMap<String, Option<i64>>,
+    limit: usize,
+    now: i64,
+    cooldown: i64,
+}
+impl Host {
+    pub fn new(sessions: Sessions) -> Self {
+        Self {
+            sessions,
+            config: Value::Null,
+            keys: VecDeque::new(),
+            due: HashMap::new(),
+            limit: 2,
+            now: 0,
+            cooldown: 0,
+        }
+    }
+    pub fn process(&mut self, value: Value, db: Option<&Connection>) -> serde_json::Result<String> {
+        match self.handle(value, db) {
+            Ok(out) => Ok(out.render(self.now)),
+            Err(error) => serde_json::to_string(&json!({"ok":false,"error":error})),
+        }
+    }
+    fn call(&mut self, input: Value, db: Option<&Connection>) -> Result<Reply> {
+        self.sessions
+            .exchange(input, db, true)
+            .map_err(|_| "processing_failed")
+    }
+    fn request(&self, key: &str, op: &str) -> Value {
+        input::request(&self.config, key, op, self.now)
+    }
+    fn allowed(&self, key: &str) -> bool {
+        let mut req = self.request(key, "tick");
+        crate::session_policy::apply(&mut req, &mut None) && !crate::incoming::paused(&req)
+    }
+    fn handle(&mut self, mut v: Value, db: Option<&Connection>) -> Result<Output> {
+        let (op, now) = input::validate(&v)?;
+        if now < self.now {
+            return Err("clock_reversed");
+        }
+        if op != "init" && self.config.is_null() {
+            return Err("not_initialized");
+        }
+        let op = op.to_owned();
+        let mut out = Output::default();
+        self.now = now;
+        match op.as_str() {
+            "init" | "configure" => {
+                if op == "init" && !self.config.is_null() {
+                    return Err("already_initialized");
+                }
+                let limit = input::config(&v["config"])?;
+                if db.is_none() && !self.sessions.persistent_enabled() {
+                    if v["config"]["recordUsage"] == true
+                        || v["config"]["contextRequest"]["recallFacts"] == true
+                        || v["config"]["contextRequest"]["recallProfiles"] == true
+                    {
+                        return Err("history_disabled");
+                    }
+                    v["config"]["permissions"]["canReadSharedMemory"] = false.into();
+                }
+                self.limit = limit;
+                self.config = v["config"].take();
+                self.due.clear();
+                out.result = json!({"maxConcurrentTurns":self.limit}).to_string();
+            }
+            "tick" => (),
+            "message" | "notice" => {
+                let key = input::event_key(&v["event"])?;
+                let mut req =
+                    self.request(&key, if op == "message" { "enqueue" } else { "notice" });
+                req["event"] = v["event"].take();
+                req["normalizeEvent"] = true.into();
+                let previous = self.sessions.flight(&key).map(|f| f.id().to_owned());
+                let r = self.call(req, db)?;
+                if let Some(id) = previous.filter(|_| self.sessions.flight(&key).is_none()) {
+                    out.effect(json!({"type":"cancelled","key":key,"turnId":id}), &r);
+                }
+                if r.value.get("error").is_none() {
+                    self.due.remove(&key);
+                    if !self.keys.contains(&key) {
+                        self.keys.push_back(key);
+                    }
+                }
+                out.result = r.encoded;
+            }
+            "console" => return Err("unsupported_operation"),
+            _ => self.external(&op, v, db, &mut out)?,
+        }
+        self.pump(db, &mut out)?;
+        Ok(out)
+    }
+    fn external(
+        &mut self,
+        op: &str,
+        mut v: Value,
+        db: Option<&Connection>,
+        out: &mut Output,
+    ) -> Result<()> {
+        let id = v["turnId"].as_str().ok_or("invalid_turn")?.to_owned();
+        let key = self
+            .keys
+            .iter()
+            .find(|k| self.sessions.flight(k).is_some_and(|f| f.id() == id))
+            .cloned()
+            .ok_or("invalid_turn")?;
+        let mut req = self.request(&key, op);
+        req["turnId"] = id.clone().into();
+        match op {
+            "toolCall" => {
+                req.as_object_mut().unwrap().retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "canAtMention"
+                            | "canSendMessage"
+                            | "canWaitMessages"
+                            | "canReadMyRecent"
+                            | "canReadMessageDetail"
+                            | "canReadUnread"
+                            | "canReadRecent"
+                            | "canMarkRead"
+                            | "canSetWakeConfig"
+                            | "canAppendMemory"
+                            | "canReadMemory"
+                            | "canUpdateMemory"
+                            | "canRemoveMemory"
+                            | "canReadStatus"
+                            | "canReadPrompt"
+                            | "canReadHistory"
+                    ) || matches!(
+                        k.as_str(),
+                        "op" | "now" | "key" | "turnId" | "policy" | "auditAllowed"
+                    )
+                });
+                req["tool"] = v["tool"].take();
+            }
+            "complete" | "cliStream" => {
+                if self.sessions.flight(&key).is_some_and(|f| f.waiting()) && op == "complete" {
+                    return Err("wait_pending");
+                }
+                req["turn"] = v["turn"].take();
+            }
+            "confirm" | "confirmSend" => {
+                for name in ["sent", "sentMessages", "sentMessageIds", "sendId"] {
+                    if let Some(val) = v.get_mut(name) {
+                        req[name] = val.take();
+                    }
+                }
+            }
+            "fail" => {
+                let ms = match v["kind"].as_str() {
+                    Some("failed") => 0,
+                    Some("rateLimited" | "rate_limit") => self.config["rateLimitCooldownMs"]
+                        .as_i64()
+                        .unwrap_or(45000)
+                        .max(1000),
+                    Some("upstream" | "fatal_auth") => self.config["fatalAuthCooldownMs"]
+                        .as_i64()
+                        .unwrap_or(180000)
+                        .max(5000),
+                    _ => return Err("invalid_failure"),
+                };
+                if self
+                    .sessions
+                    .flight(&key)
+                    .is_some_and(|f| f.awaiting_confirmation() || f.expired(self.now))
+                {
+                    return Err("invalid_stage");
+                }
+                self.cooldown = self.cooldown.max(self.now.saturating_add(ms));
+                req["op"] = "cancel".into();
+            }
+            "cancel" => (),
+            _ => return Err("invalid_operation"),
+        }
+        let r = self.call(req, db)?;
+        if self.sessions.flight(&key).is_none() {
+            self.due.remove(&key);
+            self.keys.retain(|k| k != &key);
+            self.keys.push_back(key.clone());
+        } else if let Some(rem) = r.value["remainingMs"].as_i64() {
+            self.due
+                .insert(key.clone(), Some(self.now.saturating_add(rem.max(1))));
+        }
+        if r.value["status"] == "awaiting_confirmation" {
+            out.effect(
+                json!({"type":"send","key":key,"turnId":id,"plan":r.value["turn"]["sendPlan"]}),
+                &r,
+            );
+        } else if op == "toolCall" && r.value["plan"]["sendId"].is_string() {
+            out.effect(
+                json!({"type":"toolSend","key":key,"turnId":id,"plan":r.value["plan"]}),
+                &r,
+            );
+        }
+        out.result = r.encoded;
+        Ok(())
+    }
+    fn pump(&mut self, db: Option<&Connection>, out: &mut Output) -> Result<()> {
+        let mut running = 0usize;
+        // Release leases first so a later key in the rotation cannot hold a
+        // stale slot while a different key is already due.
+        for key in self.keys.clone() {
+            let Some(f) = self.sessions.flight(&key) else {
+                continue;
+            };
+            let id = f.id().to_owned();
+            let allowed = self.allowed(&key);
+            if f.expired(self.now) || (!allowed && !f.awaiting_confirmation()) {
+                let mut req = self.request(&key, "cancel");
+                req["turnId"] = id.clone().into();
+                let r = self.call(req, db)?;
+                if self.sessions.flight(&key).is_none() {
+                    self.due.remove(&key);
+                    out.effect(json!({"type":"cancelled","key":key,"turnId":id}), &r);
+                    continue;
+                }
+            }
+            let f = self.sessions.flight(&key).unwrap();
+            running += 1;
+            out.due(f.deadline());
+            if f.waiting() && allowed {
+                if let Some(Some(at)) = self
+                    .due
+                    .get(&key)
+                    .filter(|v| v.is_some_and(|n| n > self.now))
+                {
+                    out.due(*at);
+                    continue;
+                }
+                let mut req = self.request(&key, "waitForMessages");
+                req["turnId"] = id.clone().into();
+                req["phase"] = "poll".into();
+                let r = self.call(req, db)?;
+                if let Some(rem) = r.value["remainingMs"].as_i64() {
+                    let at = self.now.saturating_add(rem.max(1));
+                    self.due.insert(key.clone(), Some(at));
+                    out.due(at);
+                } else {
+                    out.effect(
+                        json!({"type":"toolResult","key":key,"turnId":id,"result":r.value}),
+                        &r,
+                    );
+                }
+            }
+        }
+        if self.cooldown > self.now {
+            out.due(self.cooldown);
+        }
+        // Move only dispatched keys to the tail. A hot first key cannot take
+        // the next freed slot from a ready peer.
+        for key in self.keys.clone() {
+            if self.sessions.flight(&key).is_some() {
+                continue;
+            }
+            if let Some(cached) = self.due.get(&key) {
+                match cached {
+                    None => continue,
+                    Some(at) if *at > self.now => {
+                        out.due(*at);
+                        continue;
+                    }
+                    _ => (),
+                }
+            }
+            if !self.allowed(&key) {
+                self.due.insert(key, None);
+                continue;
+            }
+            if !self.sessions.ready(&key) {
+                let tick = self.call(self.request(&key, "tick"), db)?;
+                if tick.value["dispatch"]["action"] != "ready" {
+                    let next = tick.value["nextDueAt"].as_i64();
+                    self.due.insert(key.clone(), next);
+                    if let Some(at) = next {
+                        out.due(at);
+                    }
+                    continue;
+                }
+            }
+            if self.now < self.cooldown || self.limit > 0 && running >= self.limit {
+                continue;
+            }
+            self.due.remove(&key);
+            let r = self.call(self.request(&key, "prepare"), db)?;
+            if r.value["status"] != "prepared" {
+                if r.value.get("error").is_some() {
+                    out.effect(
+                        json!({"type":"error","key":key,"error":r.value["error"]}),
+                        &r,
+                    );
+                }
+                continue;
+            }
+            running += 1;
+            if let Some(end) = r.value["expiresAt"].as_i64() {
+                out.due(end);
+            }
+            out.effect(json!({"type":"model","key":key,"turnId":r.value["turnId"],"expiresAt":r.value["expiresAt"],"reason":r.value["turn"]["reason"],"text":r.value["turn"]["text"]}),&r);
+            self.keys.retain(|k| k != &key);
+            self.keys.push_back(key);
+        }
+        Ok(())
+    }
+}

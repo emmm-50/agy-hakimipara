@@ -244,3 +244,22 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 | qq_memory_remove | removeMemory |
 
 以上 11 项用合成事件通过同一 JSONL 入口验证，响应均不带内部 st。跨会话 key、工具参数内篡改权限及未知工具名均被拒绝。未映射的操作不会回退为任意会话命令。
+
+## 由 Rust 管理回合的离线宿主
+
+`--host` 与 `--sessions` 二选一，可搭配上述隔离库和持久化参数。每行输入的 now 由可信上层传入，必须单调不减。可信 init 和 configure 提供完整配置，普通消息与模型只交事件或结果。不得提供真实数据和凭据。输入只应来自能区分控制命令、业务消息与模型回传的可信调用方，标准输入没有身份认证。
+
+```jsonl
+{"op":"init","now":1000,"config":{"maxConcurrentTurns":2,"policy":{"selfUserId":"900","allow":{"group":["1001"]}},"permissions":{"canReadUnread":true,"canSendMessage":true},"send":{"auditAllowed":true}}}
+{"op":"message","now":1100,"event":{"group_id":1001,"user_id":103,"message_id":77,"message":"周末路线"}}
+{"op":"tick","now":20100}
+```
+
+收到 effects 中的 model 后，用其 turnId 替换下列示意值。也可通过 cliStream 分批提交合成事件，或通过 toolCall 提交受限的工具调用。
+
+```jsonl
+{"op":"complete","now":20200,"turnId":"本轮ID","turn":{"completed":true,"finalText":"建议走河岸"}}
+{"op":"confirm","now":20300,"turnId":"本轮ID","sent":true}
+```
+
+只有可信上层确认实际成功后才能传 sent=true。发送需要配置授权与可信 send.auditAllowed=true，示例仅表示合成内容已获批。程序不替代内容审核。send 计划用 confirm 追认，toolSend 计划用 confirmSend 和 sendId 追认。等待由后续事件或 tick 推进，结束返回 toolResult。中断可返回 cancelled。fail 只接受分类 rateLimited、upstream、failed，不接收原始错误文本。默认两槽，0 不限，正数上限 16；相同 key 串行，已派发会话移至队尾。nextDueAt 是外部下次推进时刻，进程不自行唤醒。未启用历史库时共享读取许可不会单独触发开库，显式用量记录或库召回会在应用配置前拒绝。

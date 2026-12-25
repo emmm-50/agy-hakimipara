@@ -29,6 +29,15 @@ pub(crate) struct Flight {
 }
 
 impl Flight {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+    pub(crate) fn deadline(&self) -> i64 {
+        self.started.saturating_add(TTL)
+    }
+    pub(crate) fn waiting(&self) -> bool {
+        self.wait.is_some()
+    }
     pub(crate) fn allows(&self, input: &Value, flag: &str, now: i64) -> bool {
         input["turnId"] == self.id.as_str()
             && self.basis[flag] == true

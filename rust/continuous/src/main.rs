@@ -6,11 +6,13 @@ fn main() -> io::Result<()> {
     panic::set_hook(Box::new(|_| {}));
     let mut args = std::env::args_os().skip(1);
     let mut sessions = None;
+    let mut host_mode = false;
     let mut path = None;
     let mut persist = false;
     let invalid = || io::Error::other("invalid arguments");
     while let Some(arg) = args.next() {
-        if arg == "--sessions" && sessions.is_none() {
+        if (arg == "--host" || arg == "--sessions") && sessions.is_none() {
+            host_mode = arg == "--host";
             sessions = Some(hakimi_continuous::Sessions::default());
         } else if arg == "--persist-sessions" && !persist {
             persist = true;
@@ -37,6 +39,11 @@ fn main() -> io::Result<()> {
                 .map_err(|_| io::Error::other("session_store_unavailable"))?,
         );
     }
+    let mut host = if host_mode {
+        Some(hakimi_continuous::Host::new(sessions.take().unwrap()))
+    } else {
+        None
+    };
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = Vec::new();
@@ -49,9 +56,10 @@ fn main() -> io::Result<()> {
             let Ok(value) = serde_json::from_slice(&line) else {
                 return r#"{"error":"invalid_json"}"#.to_owned();
             };
-            match &mut sessions {
-                Some(s) => s.process(value, db.as_ref()),
-                None => hakimi_continuous::process_with_history(value, db.as_ref()),
+            match (&mut host, &mut sessions) {
+                (Some(h), _) => h.process(value, db.as_ref()),
+                (_, Some(s)) => s.process(value, db.as_ref()),
+                _ => hakimi_continuous::process_with_history(value, db.as_ref()),
             }
             .unwrap_or_else(|_| r#"{"error":"processing_failed"}"#.to_owned())
         }))
