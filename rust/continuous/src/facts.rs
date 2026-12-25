@@ -54,43 +54,7 @@ pub(crate) fn acceptable(s: &str) -> bool {
     {
         return false;
     }
-    let compact: String = s
-        .to_lowercase()
-        .chars()
-        .filter(|c| {
-            !c.is_whitespace()
-                && !matches!(c, '.' | '_' | '-' | '\u{200b}'..='\u{200f}' | '\u{feff}')
-        })
-        .map(|c| match c {
-            '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
-            _ => c,
-        })
-        .collect();
-    ![
-        "/home/",
-        "/users/",
-        "/etc/",
-        "/var/",
-        "/root/",
-        ":\\",
-        "\\\\",
-        "token",
-        "密码",
-        "密钥",
-        "口令",
-        "password",
-        "passwd",
-        "secret",
-        "apikey",
-        "authorization",
-        "bearer",
-        "accesskey",
-        "credential",
-        "sessdata",
-        "bilijct",
-    ]
-    .iter()
-    .any(|p| compact.contains(*p))
+    !crate::content_guard::sensitive(s)
 }
 
 fn add(db: &Connection, input: &Value, appended: bool) -> Result<Value> {

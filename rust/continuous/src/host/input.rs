@@ -217,6 +217,7 @@ pub(super) fn request(cfg: &Value, key: &str, op: &str, now: i64) -> Value {
     }
     let approved = cfg["send"]["auditAllowed"] == true;
     v["send"]["auditAllowed"] = approved.into();
+    v["send"]["contentGuard"] = (cfg["send"]["contentGuard"] != false).into();
     v["auditAllowed"] = approved.into();
     v["canSendMessage"] = (approved && v["canSendMessage"] == true).into();
     v

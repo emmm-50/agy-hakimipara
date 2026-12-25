@@ -8,6 +8,7 @@ mod carry;
 mod chain;
 mod cli_events;
 mod console;
+mod content_guard;
 mod context;
 mod cross_group;
 mod delay;

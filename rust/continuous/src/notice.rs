@@ -264,6 +264,9 @@ fn welcome(input: &mut Value, own: Option<&str>, reserved: bool) -> Option<Value
     let preview = (!ai).then(|| template(&clip(text), &name, &uid));
     input["st"]["lastWelcomeAt"] = num_json(now);
     if let Some(text) = preview {
+        if input["send"]["contentGuard"] == true && crate::content_guard::sensitive(&text) {
+            return None;
+        }
         if input["canSendMessage"] == false
             || input["canAtMention"] == false
             || js_truthy(&input["paused"])

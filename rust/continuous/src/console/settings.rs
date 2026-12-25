@@ -1,10 +1,13 @@
-//! Host-local cards and per-session operator notes. No file names, no I/O.
+//! Host-local cards and per-session operator notes. Only the explicitly
+//! enabled session owner supplies a connection for saving console edits.
+mod store;
 use crate::{history_store::valid_scope, js::js_trim};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Settings {
+    persist: bool,
     roles: BTreeMap<String, String>,
     current: Option<String>,
     overrides: BTreeMap<String, String>,
@@ -60,7 +63,7 @@ fn prompt(v: &Value, max: usize) -> Result<String> {
 }
 
 impl Settings {
-    pub(crate) fn new(config: &Value) -> Result<Self> {
+    fn new(config: &Value) -> Result<Self> {
         let mut settings = Self {
             max_prompt: config["initialPromptMaxChars"]
                 .as_f64()
@@ -75,6 +78,15 @@ impl Settings {
                 .clamp(1000., 20000.) as usize,
             ..Default::default()
         };
+        // With persistence enabled a reference can point to a saved card.
+        // Validate these references after applying saved edits and deletions.
+        let role_name = |settings: &Self, v: &Value| -> Result<String> {
+            if config["persistConsoleSettings"] == true {
+                Ok(name(v)?.into())
+            } else {
+                Ok(settings.existing(v)?.into())
+            }
+        };
         for field in ["roles", "roleOverrides", "initialPrompts"] {
             let Some(map) = config.get(field) else {
                 continue;
@@ -88,7 +100,7 @@ impl Settings {
                 } else if field == "roleOverrides" {
                     settings
                         .overrides
-                        .insert(k.clone(), settings.existing(v)?.into());
+                        .insert(k.clone(), role_name(&settings, v)?);
                 } else {
                     let s = prompt(v, settings.max_prompt)?;
                     if !s.is_empty() {
@@ -98,7 +110,7 @@ impl Settings {
             }
         }
         if !config["currentRole"].is_null() && config["currentRole"] != "" {
-            settings.current = Some(settings.existing(&config["currentRole"])?.into());
+            settings.current = Some(role_name(&settings, &config["currentRole"])?);
         }
         if let Some(map) = config["wake"]["sessionHintOverrides"].as_object() {
             for (key, value) in map {
@@ -166,23 +178,23 @@ impl Settings {
         }
     }
 
-    pub(crate) fn handle(&mut self, input: &Value) -> Option<Value> {
-        let path = input["request"]["path"].as_str()?;
-        if !matches!(
+    fn handles(path: &str) -> bool {
+        matches!(
             path,
             "/api/role" | "/api/socialV2/initial-prompt" | "/api/socialV2/session-hints"
-        ) && !path.starts_with("/api/roles")
-        {
-            return None;
-        }
-        Some(
-            self.dispatch(input)
-                .unwrap_or_else(|e| json!({"ok":false,"error":e})),
-        )
+        ) || path.starts_with("/api/roles")
     }
     fn dispatch(&mut self, input: &Value) -> Result<Value> {
         let (method, path, args) = super::params(input)?;
         let key = input["key"].as_str().ok_or("invalid_key")?;
+        let permission = match path {
+            "/api/socialV2/initial-prompt" => "canManageInitialPrompts",
+            "/api/socialV2/session-hints" => "canSetWakeConfig",
+            _ => "canManageRoles",
+        };
+        if input[permission] != true || input["policy"][permission] == false {
+            return Err("console_denied");
+        }
         // Settings bypass Sessions::exchange; consult the current policy
         // again before reading or replacing a conversation-specific value.
         if !key.is_empty() {
@@ -196,7 +208,7 @@ impl Settings {
             }
         }
         if path == "/api/socialV2/session-hints" {
-            if method != "POST" || input["canSetWakeConfig"] != true || !valid_scope(key) {
+            if method != "POST" || !valid_scope(key) {
                 return Err("console_denied");
             }
             if !HINTS.iter().any(|k| args.get(*k).is_some()) {
@@ -230,7 +242,7 @@ impl Settings {
             );
         }
         if path == "/api/socialV2/initial-prompt" {
-            if input["canManageInitialPrompts"] != true || !valid_scope(key) {
+            if !valid_scope(key) {
                 return Err("console_denied");
             }
             let now = input["now"].as_i64().ok_or("invalid_time")?;
@@ -258,9 +270,6 @@ impl Settings {
             return Ok(
                 json!({"ok":true,"key":key,"text":entry.map_or("",|p|p.0.as_str()),"exists":entry.is_some(),"createdAt":entry.map_or(0,|p|p.1),"updatedAt":entry.map_or(0,|p|p.2),"maxChars":self.max_prompt,"writable":true}),
             );
-        }
-        if input["canManageRoles"] != true {
-            return Err("console_denied");
         }
         let limits = json!({"nameMax":40,"contentMaxBytes":65536,"injectMaxChars":self.max_card});
         Ok(match (method, path) {

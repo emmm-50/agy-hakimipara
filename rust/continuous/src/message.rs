@@ -298,6 +298,12 @@ pub(crate) fn process_with_turn(
     Value::Object(response)
 }
 
+// A local interception closes only the displayed cursor, never a tool
+// failure or an external authorization rejection.
+pub(crate) fn handled_without_send(result: &Value) -> bool {
+    result["direct"]["kind"] == "silent" || result["sendPlan"]["error"] == "content_blocked"
+}
+
 pub(crate) fn confirmed_messages<'a>(turn: &'a Value, direct: &'a Value) -> &'a [Value] {
     if direct["kind"] != "reply" {
         return &[];

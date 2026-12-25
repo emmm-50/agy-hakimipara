@@ -166,6 +166,14 @@ pub(crate) fn run(input: &Value, db: &Connection) -> Result<Value> {
             return Ok(fail("public_review_required"));
         }
         let content = text::clean(input["content"].as_str().unwrap_or(""), !private);
+        if public
+            && (input["content"]
+                .as_str()
+                .is_some_and(crate::content_guard::sensitive)
+                || crate::content_guard::sensitive(&content))
+        {
+            return Ok(fail("content_blocked"));
+        }
         if content.is_empty() {
             return Ok(fail("empty_content"));
         }

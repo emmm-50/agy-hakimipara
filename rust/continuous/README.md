@@ -257,7 +257,7 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 
 ## 由 Rust 管理回合的离线宿主
 
-`--host` 与 `--sessions` 二选一，可搭配上述隔离库和持久化参数。每行输入的 now 由可信上层传入，必须单调不减。可信 init 和 configure 提供完整配置，普通消息与模型只交事件或结果。不得提供真实数据和凭据。输入只应来自能区分控制命令、业务消息与模型回传的可信调用方，标准输入没有身份认证。
+`--host` 与 `--sessions` 二选一，可搭配上述隔离库和持久化参数。普通模式每行输入的 now 由可信上层传入，必须单调不减；实时模式由宿主自行计时。可信 init 和 configure 提供完整配置，普通消息与模型只交事件或结果。不得提供真实数据和凭据。输入只应来自能区分控制命令、业务消息与模型回传的可信调用方，标准输入没有身份认证。
 
 ```jsonl
 {"op":"init","now":1000,"config":{"maxConcurrentTurns":2,"policy":{"selfUserId":"900","allow":{"group":["1001"]}},"permissions":{"canReadUnread":true,"canSendMessage":true},"send":{"auditAllowed":true}}}
@@ -277,7 +277,7 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 
 ### 宿主控制台和数据范围
 
-可信控制请求使用 `{"op":"console","now":21000,"request":{"method":"GET","path":"/api/sessions"}}`。配置需授予 canUseConsole 与该操作的具体权限，例如 canReadStatus。单会话可在顶层指定 key，或在 request.query、request.body 中指定 key、scope 或 groupId。冲突或未获授权的范围会被拒绝。角色卡、初始提示词与会话提示覆盖只保留在进程内。configure 用完整可信配置替换旧配置，已开始的回合不会因此获得更大的工具权限。
+可信控制请求使用 `{"op":"console","now":21000,"request":{"method":"GET","path":"/api/sessions"}}`。配置需授予 canUseConsole 与该操作的具体权限，例如 canReadStatus。单会话可在顶层指定 key，或在 request.query、request.body 中指定 key、scope 或 groupId。冲突或未获授权的范围会被拒绝。角色卡、初始提示词与会话提示覆盖默认只保留在进程内。configure 用完整可信配置替换旧配置，已开始的回合不会因此获得更大的工具权限。
 
 - 已接入的控制操作涵盖状态、会话列表、角色与提示词、用量、部分实时统计、唤醒配置、上下文轮转和单会话重置。compact 只重置上下文统计，保留短期消息。reset 删除指定键的短期会话、回执、去重与排队状态，终止旧回合，独立历史、事实和共享记忆继续保留。在线更新请求始终拒绝。
 - 画像和好感度使用隔离历史库，支持按会话查询维护、阻尼、锁定和日志。无范围的记忆概览只汇总当前授权的群，排除私聊。历史工具同时检查当前和准备时的 canReadHistory、canReadRecent。可读媒体只返回元数据和读取计划。撤回会移除关联引用及媒体，冷加载也会清除旧引用。
@@ -288,3 +288,14 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 ### 进程内实时推进
 
 仅显式 `--host --realtime` 启用。沿用宿主 JSONL，去掉每行外层 now，传入时拒绝并返回 host_clock_owned。启动时取一次系统时间，以单调时钟经过的毫秒数推进，空闲时阻塞等待标准输入或下一个期限。输入采用一个读取线程和容量为 1 的同步通道，状态、SQLite 和标准输出仍由主线程串行处理。输出除逐条响应外，还可能有带 `"event":"timer"` 的到期事件，按 effects 处理并用原 turnId 确认。输入结束后进程退出，不等待未来的到期项。默认 `--host` 仍由外层显式传 now 和 tick。没有新增监听、服务或后台计划任务。
+
+
+### 可选控制台设置持久化
+
+使用 `--host --persist-sessions --history-db 文件名`，在可信 config 中设 persistConsoleSettings=true，并在 permissions 中同时授予 canUseConsole、canPersistConsoleSettings 与相应的角色、初始提示或唤醒管理权限。仅此模式可把设置改动写入持锁隔离库。重启时按当前授权恢复，不从会话输入读取文件路径。未提供持锁库或权限不足会拒绝该配置。合成验证覆盖跨进程恢复、显式删除、撤权过滤和错误写入回滚。
+
+### 本地内容审核
+
+宿主默认开启 send.contentGuard，分阶段 `--sessions` 可在 prepare 的 send 中显式开启。离线规则识别常见本地路径、疑似凭据赋值、部分兼容字符和一层可解码文本。直出与工具发送检查整条、分气泡和合并内容，欢迎模板也在返回前筛查。推荐继续由可信上层执行独立审核。规则不会访问真实凭据，也不能保证识别所有敏感内容。设置、事实与公开账本写入同样进行本地筛查。公开写入仍需明确批准。
+
+本地审核拦截已获发送许可的直出时，按本轮实际展示水位收尾，更新 lastActionAt 并重置无行动计数，不记为成功回复，不扣发送额度，不外发通知。工具失败、未授权和外层审核拒绝不会触发该标读。实测展示 1 后又收到 2，本地拦截只确认 1，外层审核拒绝则保留两条未读。正常讨论 Token 的提示词可以保存和恢复。

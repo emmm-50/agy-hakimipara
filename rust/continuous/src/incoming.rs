@@ -325,7 +325,7 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
     }
     if !sent.is_empty() {
         store_sent(&input, &mut st, sent);
-    } else if result["direct"]["kind"] == "silent" {
+    } else if message::handled_without_send(result) {
         st["lastActionAt"] = input["now"].clone();
     }
     if let Some(state) = result.get("state").filter(|_| delivered) {

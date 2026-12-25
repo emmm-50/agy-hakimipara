@@ -148,7 +148,8 @@ impl Host {
                     }
                     v["config"]["permissions"]["canReadSharedMemory"] = false.into();
                 }
-                let settings = crate::console::Settings::new(&v["config"])?;
+                let settings =
+                    crate::console::Settings::open(&v["config"], self.sessions.persistent_db())?;
                 if op == "init" {
                     self.persisted = self
                         .sessions
@@ -157,6 +158,9 @@ impl Host {
                 }
                 v["config"]["contextGuard"] =
                     crate::console::guard_config(&v["config"]["contextGuard"]);
+                if v["config"]["send"]["contentGuard"] != false {
+                    self.sessions.require_content_guard();
+                }
                 self.settings = settings;
                 self.limit = limit;
                 self.config = v["config"].take();

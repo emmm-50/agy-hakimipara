@@ -11,12 +11,8 @@ pub fn plan(input: &Value, turn: &Value, result: &Value) -> Value {
     let is_silent_turn = turn.get("isSilentTurn").is_some_and(js_truthy);
     let completed = turn["completed"] == true;
 
-    let direct_kind = result
-        .get("direct")
-        .and_then(|d| d.get("kind"))
-        .and_then(Value::as_str);
     let direct_replied = !crate::message::confirmed_messages(turn, &result["direct"]).is_empty();
-    let direct_handled = direct_kind == Some("silent") || direct_replied;
+    let direct_handled = crate::message::handled_without_send(result) || direct_replied;
 
     let turn_start = num(turn.get("turnStart"));
     let last_action_at = num(st.get("lastActionAt"));

@@ -91,6 +91,12 @@ pub(crate) fn reserve(input: &mut Value, basis: &Value, now: i64) -> Value {
         return fail(403, "tool_denied");
     }
     let batch = messages(&input["messages"]);
+    if (send["contentGuard"] == true || input["send"]["contentGuard"] == true)
+        && (crate::content_guard::blocked(&input["messages"])
+            || crate::content_guard::blocked_batch(&batch))
+    {
+        return fail(403, "content_blocked");
+    }
     let count = batch.len();
     if count == 0 {
         return fail(400, "empty_messages");

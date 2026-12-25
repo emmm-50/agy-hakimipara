@@ -144,7 +144,10 @@ impl Host {
                     | "/api/tokens/recent"
             );
         if !aggregate {
-            if let Some(out) = self.settings.handle(&input) {
+            if let Some(out) = self
+                .settings
+                .dispatch_request(&input, self.sessions.persistent_db())
+            {
                 return Ok(out.to_string());
             }
             if key.is_empty() {
@@ -192,13 +195,16 @@ impl Host {
         if path == "/api/roles" && keys.is_empty() {
             rows.push(
                 self.settings
-                    .handle(&input)
+                    .dispatch_request(&input, self.sessions.persistent_db())
                     .ok_or("unsupported_console_route")?,
             );
         }
         for k in keys {
             let scoped = self.console_input(&k, req)?;
-            let row = if let Some(v) = self.settings.handle(&scoped) {
+            let row = if let Some(v) = self
+                .settings
+                .dispatch_request(&scoped, self.sessions.persistent_db())
+            {
                 v
             } else {
                 let mut projected = console::project(&scoped)?;

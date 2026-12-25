@@ -205,11 +205,19 @@ impl Sessions {
         })
         .collect()
     }
+    pub(crate) fn persistent_db(&self) -> Option<&rusqlite::Connection> {
+        self.owner.as_ref().map(|(db, _)| db)
+    }
     pub(crate) fn persistent_enabled(&self) -> bool {
         self.owner.is_some()
     }
     pub(crate) fn flight(&self, key: &str) -> Option<&crate::staged::Flight> {
         self.active.get(key)
+    }
+    pub(crate) fn require_content_guard(&mut self) {
+        for f in self.active.values_mut() {
+            f.require_content_guard();
+        }
     }
     pub(crate) fn end_wait(&mut self, key: &str) {
         if let Some(f) = self.active.get_mut(key) {
@@ -566,7 +574,7 @@ impl Sessions {
                 output["st"]["wakeConfig"] = wake_config::default_config(&wake);
                 output["st"]["bootstrapSent"] = true.into();
             } else if explicit
-                || output["turn"]["result"]["direct"]["kind"] == "silent"
+                || crate::message::handled_without_send(&output["turn"]["result"])
                 || output["turn"]["outcome"]["turnReplied"] == true
             {
                 wake_config::ensure(&mut output["st"], &wake, &key, now);

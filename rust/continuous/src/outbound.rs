@@ -120,6 +120,11 @@ pub(crate) fn reserve(
     if messages.len() as f64 > max_msgs.min(available) || messages.iter().any(|s| too_long(s)) {
         direct["messages"] = repack(&messages, max_chars as usize).into();
     }
+    if (send["contentGuard"] == true || input["send"]["contentGuard"] == true)
+        && crate::content_guard::blocked(&direct["messages"])
+    {
+        return json!({"status":403,"error":"content_blocked"});
+    }
     let messages = direct["messages"].as_array().unwrap();
     let count = messages.len();
     if count == 0 || count as f64 > max_msgs {

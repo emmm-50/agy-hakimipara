@@ -44,6 +44,9 @@ impl Flight {
     pub(crate) fn deadline(&self) -> i64 {
         self.started.saturating_add(TTL)
     }
+    pub(crate) fn require_content_guard(&mut self) {
+        self.basis["send"]["contentGuard"] = true.into();
+    }
     pub(crate) fn drop_wait(&mut self) {
         self.wait = None;
     }
@@ -440,8 +443,31 @@ pub(crate) fn run(
     let may_send = f.basis["directAllowed"] == true && input["canSendMessage"] != false;
     let mut candidate = candidate;
     if !confirm {
-        f.send_plan =
-            crate::outbound::reserve(&mut input, &f.basis["send"], &mut candidate, now, may_send);
+        let guarded =
+            f.basis["send"]["contentGuard"] == true || input["send"]["contentGuard"] == true;
+        if guarded
+            && candidate["kind"] == "reply"
+            && may_send
+            && f.basis["send"]["auditAllowed"] != false
+            && input["auditAllowed"] != false
+            && (model["finalText"]
+                .as_str()
+                .is_some_and(crate::content_guard::sensitive)
+                || candidate
+                    .get("messages")
+                    .is_some_and(crate::content_guard::blocked))
+        {
+            candidate = Value::Null;
+            f.send_plan = json!({"status":403,"error":"content_blocked"});
+        } else {
+            f.send_plan = crate::outbound::reserve(
+                &mut input,
+                &f.basis["send"],
+                &mut candidate,
+                now,
+                may_send,
+            );
+        }
         if !may_send && candidate["kind"] == "reply" {
             candidate = Value::Null;
         }
@@ -487,7 +513,7 @@ pub(crate) fn run(
     if sent_count > 0 {
         f.record_affection(&mut input, db)?;
     }
-    if sent_count > 0 || candidate["kind"] == "silent" {
+    if sent_count > 0 || message::handled_without_send(&turn["result"]) {
         let st = input["st"].as_object();
         let (count, state) = message::acknowledge(
             &input,
