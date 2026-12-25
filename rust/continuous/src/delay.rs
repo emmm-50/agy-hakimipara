@@ -61,7 +61,7 @@ pub(crate) fn normal_wake_batch_ms(st: &Value) -> f64 {
     )
 }
 
-fn looks_like_unfinished(text: &str) -> bool {
+pub(crate) fn looks_like_unfinished(text: &str) -> bool {
     let s = js_trim(text);
     let Some(last) = s.chars().next_back() else {
         return false;

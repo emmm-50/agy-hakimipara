@@ -102,3 +102,12 @@
 - 首轮由 `rotatedReason`、bootstrap、尚未首次唤醒或 `first=true` 触发；`first=false` 不会把真实首轮降为续聊。首轮生成本会话的话题、未过期想法和成员印象。续聊按 `st.injectedMemoryLines` 对授权的 `sqliteMemory` 正文去重。内部检索查询不回显。
 - `rotatedReason` 非空时忽略旧轮展示记录；具有读取近期历史权限且有快照时才补前情，`carryoverMaxMessages` 默认 14 条，最多 40 条。只读近期历史时按序号和消息 ID 排除重叠未读。补入序号记录在 `packet.carryoverSeqs`，只更新展示历史，不授权已读。
 - `delivered=false` 可预览，但不写入新增记忆行和展示记录。实际回放中，轮转补入序号 24、23，关闭未读权限后水位仍为 24。与原函数比对了话题、想法过期、成员排序、轮转摘要与续聊去重。未提供 `contextRequest` 的 28 个快照和消息输入仍与原 JS 一致。
+
+### 权限与分段
+
+- `contextRequest.sharedEntries` 是调用方提供的已规范化合成账本，配置在 `sharedConfig`。群会话只选公开条目，只有 `private:<ownerQQ>` 才允许主人条目。`isOwner` 不能提升会话权限。只要提供了 `sharedEntries`，即使数组为空、配置关闭或没有可见条目，也不会回退到预格式化的 `sharedMemory`。未提供数组时，调用方须已对预格式化文本完成授权过滤。
+- `groupEntries` 仅在首轮私聊按 `allowedGroupIds` 白名单选取。主人身份由会话键和根部 `ownerQQ` 判断。普通好友须有本人发言，仅引入本人消息与紧接的助手回复等原规则允许内容。关闭 `context.privateReadGroupMemory` 或不提供白名单时不加入跨群摘要。
+- 根部 `sessionRole` 与 `contextRequest.rolePick.full/text` 决定角色段。首轮可附 `initialPrompt`、`initialPromptMaxChars`、`companion` 与群聊的 `groupStyle`。另可显式传入已筛选的 `stickerLine`。首轮 `directReplyEnabled` 默认 true。参与度与主动提示沿用会话及全局配置，`participationHintEnabled` 和 `proactiveHintEnabled` 可逐次指定。媒体、等待提示分别需要根部 `canReadImages` 和 `canWaitMessages` 授权。提示中出现的工具名只作离线文案。
+- `context.text` 按原顺序拼接可用片段，`context.auditSections.snapshot` 在快照正文非空时为单个换行加正文，否则为空串。未生成令牌头，不访问角色文件、真实数据库或任何外部工具。这是上下文片段，不能当作完整生产提示词。
+
+原共享账本与跨群函数的 10 组合成对照覆盖群聊、主人与普通好友、授权缺失、空账本、关闭、续聊和读取权限差异。共享与跨群文本及快照换行均一致。
