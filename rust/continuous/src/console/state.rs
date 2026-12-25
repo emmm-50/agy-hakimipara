@@ -101,9 +101,9 @@ fn run(input: &mut Value, now: i64) -> Value {
             }
             json!({"ok":true,"config":{"wake":wake},"partial":true})
         }
-        "/api/sessions" => {
-            json!({"ok":true,"sessions":if exists{vec![json!({"key":key})]}else{vec![]}})
-        }
+        "/api/sessions" => super::control::sessions(input),
+        "/api/context-guard/compact" => super::control::compact(input),
+        "/api/session/reset" => super::control::reset(input),
         "/api/socialV2/state" => state(input, now),
         "/api/socialV2/states" => {
             let mut rows = vec![];

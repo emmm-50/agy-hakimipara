@@ -4,6 +4,7 @@ mod active;
 pub(crate) use active::active;
 mod affection;
 mod maintenance;
+mod overview;
 
 use crate::facts::{bounded, text, uid};
 use crate::session_memory::clip;
@@ -17,7 +18,8 @@ pub(crate) use affection::confirmed;
 
 pub(crate) fn permission(op: &str) -> Option<&'static str> {
     Some(match op {
-        "getProfile" | "listProfiles" | "listAffectionLogs" => "canReadProfiles",
+        "memoryOverview" | "affectionOverview" | "getMemberDetail" | "getProfile"
+        | "listProfiles" | "listAffectionLogs" => "canReadProfiles",
         "upsertProfile" | "deleteProfile" | "setMemberAffection" => "canWriteProfiles",
         "applyAffectionDelta" => "canAdjustAffection",
         "updateFact" | "deleteFact" | "consolidateFacts" => "canMaintainFacts",
@@ -117,6 +119,21 @@ fn update(p: &mut Value, input: &Value) {
     }
 }
 
+fn list(db: &Connection, key: &str, user: &str, limit: i64) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT user_id FROM member_profiles WHERE group_id=?1 AND (?2='' OR user_id=?2)
+        ORDER BY affinity DESC,msg_count DESC,last_seen_at DESC LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![gid(key), user, limit], |r| r.get::<_, String>(0))?;
+    let mut profiles = vec![];
+    for row in rows {
+        if let Some(p) = load(db, key, &row?)? {
+            profiles.push(p);
+        }
+    }
+    Ok(profiles)
+}
+
 pub(crate) fn run(db: &Connection, input: &Value) -> Result<Value> {
     let op = text(&input["op"]);
     let key = text(&input["key"]);
@@ -153,19 +170,15 @@ pub(crate) fn run(db: &Connection, input: &Value) -> Result<Value> {
     if let Some(id) = private {
         user = id.to_owned();
     }
+    if matches!(
+        op,
+        "memoryOverview" | "affectionOverview" | "getMemberDetail"
+    ) {
+        return overview::read(db, input, key, &user);
+    }
     let limit = bounded(&input["limit"], 40, 1, 100);
     if op == "listProfiles" {
-        let mut stmt = db.prepare(
-            "SELECT user_id FROM member_profiles WHERE group_id=?1 AND (?2='' OR user_id=?2)
-        ORDER BY affinity DESC,msg_count DESC,last_seen_at DESC LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![gid(key), user, limit], |r| r.get::<_, String>(0))?;
-        let mut profiles = vec![];
-        for row in rows {
-            if let Some(p) = load(db, key, &row?)? {
-                profiles.push(p);
-            }
-        }
+        let profiles = list(db, key, &user, limit)?;
         return Ok(json!({"ok":true,"profiles":profiles}));
     }
     if op == "listAffectionLogs" {

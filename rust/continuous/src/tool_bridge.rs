@@ -65,7 +65,7 @@ fn argument(op: &str, key: &str, v: &Value) -> bool {
         | ("getHistoryContext", "eventId" | "before" | "after" | "beforeId" | "limit") => {
             v.is_number()
         }
-        ("getUnread" | "getRecent" | "getMyRecent"|"getActiveMembers", "limit")
+        ("getUnread" | "getRecent" | "getMyRecent" | "getActiveMembers", "limit")
         | ("getRecent", "offset")
         | ("waitForMessages", "timeoutMs" | "minNewMessages" | "quietMs") => v.is_number(),
         ("getUnread", "afterSeq")
@@ -214,7 +214,9 @@ pub(crate) fn host_field(name: &str) -> bool {
             | "canAtMention"
             | "canSendMessage"
             | "canWaitMessages"
-            | "canReadActiveMembers" | "canSendForward" | "canReadProfiles"
+            | "canReadActiveMembers"
+            | "canSendForward"
+            | "canReadProfiles"
             | "canReadMyRecent"
             | "canReadMessageDetail"
             | "canReadUnread"
@@ -236,7 +238,7 @@ pub(crate) fn host_field(name: &str) -> bool {
 
 pub(crate) fn operation(name: &str) -> Option<&'static str> {
     Some(match name {
-        "qq_get_active_members"=>"getActiveMembers",
+        "qq_get_active_members" => "getActiveMembers",
         "qq_get_prompt" => "getPrompt",
         "qq_get_message_images" => "getImages",
         "qq_get_forward_msg" => "getForwardMsg",

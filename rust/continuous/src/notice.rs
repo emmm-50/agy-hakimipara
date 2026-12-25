@@ -81,14 +81,6 @@ fn recall(input: &mut Value) -> Option<Value> {
     let mut result = None;
     for field in ["recentMessages", "unread"] {
         for m in input["st"][field].as_array_mut().into_iter().flatten() {
-            if js_to_string(&m["replyToMessageId"]) == mid {
-                m["media"] = json!([]);
-                m["forwardIds"] = json!([]);
-                m["hasMedia"] = false.into();
-                m["hasForward"] = false.into();
-                m["quote"] = Value::Null;
-                m["text"] = m["plain"].clone();
-            }
             if js_to_string(&m["messageId"]) != mid {
                 continue;
             }
@@ -101,8 +93,12 @@ fn recall(input: &mut Value) -> Option<Value> {
             m["forwardIds"] = json!([]);
             m["hasMedia"] = false.into();
             m["hasForward"] = false.into();
+            m["quote"] = Value::Null;
             m["recalled"] = true.into();
         }
+    }
+    if result.is_some() {
+        strip_recalled_refs(&mut input["st"]);
     }
     result
 }
@@ -320,4 +316,60 @@ fn apply(input: &mut Value) -> Option<Value> {
 
 pub(crate) fn process(input: &mut Value) -> Value {
     apply(input).unwrap_or_else(|| json!({"action":"ignored"}))
+}
+
+// A host-supplied quotation may have been resolved before the recall.
+// Recheck after loading this key, including on the first request after restart.
+pub(crate) fn filter_recalled_quote(input: &mut Value) {
+    let Some(mid) = input["quote"]
+        .get("messageId")
+        .or_else(|| input.get("replyToMessageId"))
+        .filter(|v| !v.is_null())
+        .map(js_to_string)
+    else {
+        return;
+    };
+    if !["recentMessages", "unread"].iter().any(|&k| {
+        input["st"][k].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|m| m["recalled"] == true && js_to_string(&m["messageId"]) == mid)
+        })
+    }) {
+        return;
+    }
+    input["quote"] = Value::Null;
+    input["quoteTargetIsSelf"] = false.into();
+    input["replyToMessageId"] = Value::Null;
+    input["media"] = json!([]);
+    input["forwardIds"] = json!([]);
+    if input["normalizeEvent"] != true {
+        input["textContent"] = input["turn"]["plain"]
+            .as_str()
+            .unwrap_or("[引用消息]")
+            .into();
+    }
+}
+
+pub(crate) fn strip_recalled_refs(st: &mut Value) {
+    let ids: std::collections::HashSet<String> = ["recentMessages", "unread"]
+        .into_iter()
+        .flat_map(|k| st[k].as_array().into_iter().flatten())
+        .filter(|m| m["recalled"] == true && !m["messageId"].is_null())
+        .map(|m| js_to_string(&m["messageId"]))
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    for k in ["recentMessages", "unread"] {
+        for m in st[k].as_array_mut().into_iter().flatten() {
+            if ids.contains(&js_to_string(&m["replyToMessageId"])) {
+                m["media"] = json!([]);
+                m["forwardIds"] = json!([]);
+                m["hasMedia"] = false.into();
+                m["hasForward"] = false.into();
+                m["quote"] = Value::Null;
+                m["text"] = m["plain"].clone();
+            }
+        }
+    }
 }

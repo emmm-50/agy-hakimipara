@@ -7,7 +7,21 @@ use serde_json::{json, Value};
 impl Host {
     fn console_input(&self, key: &str, req: &Value) -> Result<Value> {
         let mut input = self.request(key, "console");
-        if input["canUseConsole"] != true {
+        if key.is_empty() {
+            for (flag, name) in [
+                ("canReadUsage", "usage"),
+                ("canReadStatus", "socialState"),
+                ("canReadToolLog", "toolLog"),
+            ] {
+                if input["policy"][flag] == false
+                    || input["policy"]["tools"][name] == false
+                    || input["policy"]["socialV2"]["tools"][name] == false
+                {
+                    input[flag] = false.into();
+                }
+            }
+        }
+        if input["canUseConsole"] != true || input["policy"]["canUseConsole"] == false {
             return Err("console_denied");
         }
         if !key.is_empty() && !crate::session_policy::apply(&mut input, &mut None) {
@@ -16,25 +30,61 @@ impl Host {
         input["request"] = req.clone();
         Ok(input)
     }
-    pub(super) fn console(&mut self, cmd: Value, db: Option<&Connection>) -> Result<String> {
+    pub(super) fn console(
+        &mut self,
+        cmd: Value,
+        db: Option<&Connection>,
+        out: &mut super::Output,
+    ) -> Result<String> {
         if console::update_disabled(&cmd) {
             return Ok(
                 json!({"ok":false,"status":403,"error":"online_updates_disabled"}).to_string(),
             );
         }
         let req = &cmd["request"];
-        let key = match cmd.get("key") {
-            None => String::new(),
-            Some(v) => canonical(v.as_str().ok_or("invalid_key")?).ok_or("invalid_key")?,
-        };
+        let mut key = String::new();
+        for group in [&cmd, &req["query"], &req["body"]] {
+            for name in ["key", "scope", "sessionKey", "groupId"] {
+                let Some(v) = group.get(name).filter(|v| !v.is_null() && **v != "") else {
+                    continue;
+                };
+                let candidate = if name == "groupId" {
+                    format!("group:{}", crate::js::js_to_string(v))
+                } else {
+                    v.as_str().ok_or("invalid_key")?.into()
+                };
+                let k = canonical(&candidate).ok_or("invalid_key")?;
+                if !key.is_empty() && key != k {
+                    return Err("scope_mismatch");
+                }
+                key = k;
+            }
+        }
         let mut input = self.console_input(&key, req)?;
         let (method, path, _) = console::params(&input)?;
         let read = method == "GET";
+        let post = method == "POST";
         let path = path.to_owned();
-        let keys = if key.is_empty() {
+        let overview = path == "/api/memory-v2/overview" && key.is_empty() && read;
+        let keys = if overview {
+            console::project(&input)?;
+            self.sessions
+                .memory_groups(db)
+                .map_err(|_| "history_failed")?
+                .into_iter()
+                .filter(|k| self.allowed(k))
+                .collect()
+        } else if key.is_empty() {
+            let mut seen = std::collections::HashSet::new();
             self.keys
                 .iter()
-                .filter(|k| self.allowed(k))
+                .chain(&self.persisted)
+                .chain(
+                    self.settings
+                        .scoped_keys()
+                        .filter(|_| matches!(path.as_str(), "/api/roles" | "/api/socialV2/config")),
+                )
+                .filter(|k| seen.insert((*k).clone()) && self.allowed(k))
                 .cloned()
                 .collect::<Vec<_>>()
         } else {
@@ -44,16 +94,51 @@ impl Host {
             .iter()
             .filter(|k| self.sessions.flight(k).is_some())
             .collect::<Vec<_>>());
-        if let Some(v) = self.activity.read(&input, &keys) {
+        if path == "/api/context-guard" {
+            let result = console::guard(&input)?;
+            if post {
+                self.config["contextGuard"] = result["contextGuard"].clone();
+            }
+            return Ok(result.to_string());
+        }
+        if path == "/api/live/abort" && !read {
+            if !post || key.is_empty() || input["canAbortTurn"] != true {
+                return Err("console_denied");
+            }
+            let Some(f) = self.sessions.flight(&key) else {
+                return Ok(json!({"ok":true,"key":key,"stopped":false}).to_string());
+            };
+            if f.awaiting_confirmation() {
+                return Err("session_busy");
+            }
+            let id = f.id().to_owned();
+            let mut cancel = self.request(&key, "cancel");
+            cancel["turnId"] = f.id().into();
+            let reply = self.call(cancel, db)?;
+            if self.sessions.flight(&key).is_some() {
+                return Err("abort_failed");
+            }
+            self.due.remove(&key);
+            out.effect(json!({"type":"cancelled","key":key,"turnId":id}), &reply);
+            return Ok(json!({"ok":true,"key":key,"stopped":true}).to_string());
+        }
+        let active_keys: Vec<_> = keys
+            .iter()
+            .filter(|k| self.keys.contains(*k) || self.persisted.contains(*k))
+            .cloned()
+            .collect();
+        if let Some(v) = self.activity.read(&input, &active_keys) {
             return Ok(v.to_string());
         }
         let aggregate = read
             && key.is_empty()
             && matches!(
                 path.as_str(),
-                "/api/sessions"
+                "/api/memory-v2/overview"
+                    | "/api/sessions"
                     | "/api/socialV2/states"
                     | "/api/roles"
+                    | "/api/socialV2/config"
                     | "/api/tokens/summary"
                     | "/api/tokens/series"
                     | "/api/tokens/recent"
@@ -77,8 +162,16 @@ impl Host {
             }
             let mut projected = console::project(&input)?;
             projected["consoleRead"] = read.into();
+            let prior = self.sessions.flight(&key).map(|f| f.id().to_owned());
             let mut reply = self.call(projected, db)?;
-            if !read && reply.value["ok"] == true {
+            if reply.value["reset"] == true && path == "/api/session/reset" {
+                self.keys.retain(|k| k != &key);
+                self.persisted.retain(|k| k != &key);
+                self.due.remove(&key);
+                if let Some(id) = prior {
+                    out.effect(json!({"type":"cancelled","key":key,"turnId":id}), &reply);
+                }
+            } else if !read && reply.value["ok"] == true {
                 self.due.remove(&key);
                 if !self.keys.contains(&key) {
                     self.keys.push_back(key);
@@ -91,6 +184,11 @@ impl Host {
             console::project(&input)?;
         }
         let mut rows = Vec::new();
+        if keys.is_empty() && path == "/api/socialV2/config" {
+            let mut projected = console::project(&input)?;
+            projected["st"] = json!({});
+            rows.push(console::view(&mut projected).0);
+        }
         if path == "/api/roles" && keys.is_empty() {
             rows.push(
                 self.settings
@@ -109,8 +207,66 @@ impl Host {
             };
             rows.push(row);
         }
-        let mut value = console::aggregate(&path, rows);
+        let mut value = if overview {
+            merge_overview(rows, &input)
+        } else {
+            console::aggregate(&path, rows)
+        };
+        if path == "/api/sessions" {
+            value["contextGuard"] = self.config["contextGuard"].clone();
+        }
         console::finish(req, &mut value);
         Ok(value.to_string())
     }
+}
+
+fn merge_overview(rows: Vec<Value>, input: &Value) -> Value {
+    let mut profiles = Vec::new();
+    let mut facts = Vec::new();
+    let mut counts = json!({"l2":0});
+    if input["canRecallFacts"] == true && input["policy"]["canRecallFacts"] != false {
+        counts["l1"] = 0.into();
+        counts["archived"] = 0.into();
+    }
+    if input["canReadHistory"] == true && input["policy"]["canReadHistory"] != false {
+        counts["l0"] = 0.into();
+    }
+    for mut row in rows {
+        if row["ok"] != true {
+            return row;
+        }
+        for (k, total) in counts.as_object_mut().unwrap() {
+            *total = (total.as_u64().unwrap_or(0) + row["counts"][k].as_u64().unwrap_or(0)).into();
+        }
+        if let Value::Array(items) = row["profiles"].take() {
+            profiles.extend(items);
+        }
+        if let Value::Array(items) = row["facts"].take() {
+            facts.extend(items);
+        }
+    }
+    profiles.sort_by(|a, b| {
+        crate::js::js_to_number(&b["affinity"])
+            .total_cmp(&crate::js::js_to_number(&a["affinity"]))
+            .then_with(|| b["msgCount"].as_u64().cmp(&a["msgCount"].as_u64()))
+            .then_with(|| b["lastSeenAt"].as_u64().cmp(&a["lastSeenAt"].as_u64()))
+    });
+    profiles.truncate(60);
+    facts.sort_by_key(|v| std::cmp::Reverse((v["updated_at"].as_u64(), v["id"].as_u64())));
+    facts.truncate(
+        if input["request"]["query"]["q"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            35
+        } else {
+            50
+        },
+    );
+    let mut out = json!({"ok":true,"counts":counts});
+    out["profiles"] = profiles.into();
+    if counts.get("l1").is_some() {
+        out["facts"] = facts.into();
+    }
+    out
 }

@@ -174,6 +174,37 @@ impl Sessions {
     ) -> serde_json::Result<String> {
         self.exchange(input, db, false).map(|r| r.encoded)
     }
+    pub(crate) fn memory_groups(
+        &self,
+        db: Option<&rusqlite::Connection>,
+    ) -> rusqlite::Result<Vec<String>> {
+        let Some(db) = self.owner.as_ref().map(|(db, _)| db).or(db) else {
+            return Ok(vec![]);
+        };
+        let mut sql=String::from("SELECT DISTINCT scope FROM raw_events WHERE scope LIKE 'group:%' UNION SELECT 'group:' || group_id FROM member_profiles WHERE group_id!='private'");
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_facts_v1')",[],|r|r.get::<_,bool>(0))? {
+            sql.push_str(" UNION SELECT scope FROM session_facts_v1 WHERE scope LIKE 'group:%'");
+        }
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.filter(|r| {
+            r.as_ref()
+                .map_or(true, |k| canonical(k).as_ref() == Some(k))
+        })
+        .collect()
+    }
+    pub(crate) fn persisted_keys(&self) -> rusqlite::Result<Vec<String>> {
+        let Some((db, _)) = &self.owner else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = db.prepare("SELECT scope FROM session_state_v1 ORDER BY scope")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.filter(|r| {
+            r.as_ref()
+                .map_or(true, |k| canonical(k).as_ref() == Some(k))
+        })
+        .collect()
+    }
     pub(crate) fn persistent_enabled(&self) -> bool {
         self.owner.is_some()
     }
@@ -309,12 +340,6 @@ impl Sessions {
         {
             return reject("invalid_request");
         }
-        if matches!(input["op"].as_str(), Some("incoming" | "enqueue"))
-            && input["normalizeEvent"] == true
-            && !crate::segments::normalize(&mut input)
-        {
-            return Reply::new(json!({"key":key,"stored":false,"status":"ignored"}), vec![]);
-        }
         if input["wake"].is_null() {
             input["wake"] = json!({});
         }
@@ -323,7 +348,18 @@ impl Sessions {
         }
         let now = input["now"].as_f64().unwrap_or_default() as i64;
         if fact || ledger || usage {
-            return self.storage_operation(&input, &key, now, db, ledger);
+            let operator = host && input["consoleRead"] == true;
+            if let Some(f) = self.active.get(&key) {
+                for flag in [
+                    "canReadHistory",
+                    "canRecallFacts",
+                    "canReadRecent",
+                    "canReadUnread",
+                ] {
+                    input[flag] = (input[flag] == true && f.granted(flag)).into();
+                }
+            }
+            return self.storage_operation(&input, &key, now, db, ledger, operator);
         }
         let mut flight = self.active.get(&key).cloned();
         let wake = flight.as_ref().map_or(&input["wake"], |f| f.wake()).clone();
@@ -365,6 +401,15 @@ impl Sessions {
             }
         };
 
+        if matches!(input["op"].as_str(), Some("incoming" | "enqueue")) {
+            crate::notice::filter_recalled_quote(&mut input);
+        }
+        if matches!(input["op"].as_str(), Some("incoming" | "enqueue"))
+            && input["normalizeEvent"] == true
+            && !crate::segments::normalize(&mut input)
+        {
+            return Reply::new(json!({"key":key,"stored":false,"status":"ignored"}), vec![]);
+        }
         if key.starts_with("group:") {
             if let Some(until) = input["st"]["mutedUntil"].as_f64().filter(|n| *n > 0.) {
                 if until > now as f64 {
@@ -378,6 +423,23 @@ impl Sessions {
         }
         if console {
             input["sessionExists"] = exists.into();
+            if input["consoleView"] == "/api/session/reset" {
+                let (value, more) = crate::console::view(&mut input);
+                let reply = Reply::new(value, more)?;
+                if reply.value["reset"] != true {
+                    return Ok(reply);
+                }
+                if owner.is_some_and(|db| crate::session_store::remove(db, &key).is_err())
+                    || tx.is_some_and(|t| t.commit().is_err())
+                {
+                    return reject("history_failed");
+                }
+                self.states.remove(&key);
+                self.active.remove(&key);
+                let prefix = format!("{key}:");
+                self.seen.retain(|id| !id.starts_with(&prefix));
+                return Ok(reply);
+            }
             if input["consoleRead"] == true {
                 let (value, more) = crate::console::view(&mut input);
                 escapes.extend(more);
@@ -622,6 +684,7 @@ impl Sessions {
         now: i64,
         db: Option<&rusqlite::Connection>,
         ledger: bool,
+        operator: bool,
     ) -> serde_json::Result<Reply> {
         let Some(db) = db else {
             return reject("history_disabled");
@@ -646,7 +709,7 @@ impl Sessions {
         if input[flag] != true
             || crate::incoming::paused(&input)
             || match self.active.get(key) {
-                Some(f) => !f.allows(&input, flag, now),
+                Some(f) => !operator && !f.allows(input, flag, now),
                 None => input.get("turnId").is_some(),
             }
         {

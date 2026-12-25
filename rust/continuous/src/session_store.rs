@@ -348,6 +348,7 @@ pub(crate) fn load(db: &Connection, key: &str, now: i64) -> Result<Option<Restor
     if let Value::Object(fields) = durable(key, &stored) {
         state.as_object_mut().unwrap().extend(fields);
     }
+    crate::notice::strip_recalled_refs(&mut state);
     let until = num(state.get("mutedUntil"));
     if !until.is_finite() || until <= now as f64 {
         state["mutedUntil"] = 0.into();
@@ -393,4 +394,10 @@ pub(crate) fn apply_wake(st: &mut Value, wake: &Value) {
     {
         tr["probability"] = 0.05.into();
     }
+}
+
+pub(crate) fn remove(db: &Connection, key: &str) -> Result<()> {
+    check_key(key)?;
+    db.execute("DELETE FROM session_state_v1 WHERE scope=?1", [key])?;
+    Ok(())
 }

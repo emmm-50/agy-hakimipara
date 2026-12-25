@@ -45,6 +45,7 @@ pub struct Host {
     activity: crate::console::Activity,
     config: Value,
     keys: VecDeque<String>,
+    persisted: Vec<String>,
     // Absent = state changed; None = idle. Never rewrite all idle databases on each CLI delta.
     due: HashMap<String, Option<i64>>,
     limit: usize,
@@ -59,6 +60,7 @@ impl Host {
             activity: Default::default(),
             config: Value::Null,
             keys: VecDeque::new(),
+            persisted: Vec::new(),
             due: HashMap::new(),
             limit: 2,
             now: 0,
@@ -117,7 +119,16 @@ impl Host {
                     }
                     v["config"]["permissions"]["canReadSharedMemory"] = false.into();
                 }
-                self.settings = crate::console::Settings::new(&v["config"])?;
+                let settings = crate::console::Settings::new(&v["config"])?;
+                if op == "init" {
+                    self.persisted = self
+                        .sessions
+                        .persisted_keys()
+                        .map_err(|_| "history_failed")?;
+                }
+                v["config"]["contextGuard"] =
+                    crate::console::guard_config(&v["config"]["contextGuard"]);
+                self.settings = settings;
                 self.limit = limit;
                 self.config = v["config"].take();
                 self.due.clear();
@@ -143,7 +154,21 @@ impl Host {
                 }
                 out.result = r.encoded;
             }
-            "console" => out.result = self.console(v, db)?,
+            "console" => {
+                let read = v["request"]["method"] == "GET";
+                out.result = self.console(v, db, &mut out)?;
+                if read {
+                    for at in self.due.values().flatten() {
+                        out.due(*at)
+                    }
+                    for key in &self.keys {
+                        if let Some(f) = self.sessions.flight(key) {
+                            out.due(f.deadline());
+                        }
+                    }
+                    return Ok(out);
+                }
+            }
             _ => self.external(&op, v, db, &mut out)?,
         }
         self.pump(db, &mut out)?;

@@ -50,6 +50,9 @@ impl Flight {
     pub(crate) fn waiting(&self) -> bool {
         self.wait.is_some()
     }
+    pub(crate) fn granted(&self, flag: &str) -> bool {
+        self.basis[flag] == true
+    }
     pub(crate) fn allows(&self, input: &Value, flag: &str, now: i64) -> bool {
         input["turnId"] == self.id.as_str()
             && self.basis[flag] == true

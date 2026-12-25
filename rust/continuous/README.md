@@ -4,6 +4,8 @@
 
 ## 当前入口与边界
 
+- [独立宿主](#由-rust-管理回合的离线宿主) 用 `--host` 运行。调用方只需提供可信配置、带外层时间的业务事件、工具参数和执行结果。Rust 自行选择到期会话、准备上下文并分派离线计划。它和逐步驱动的 `--sessions` 共用同一套状态与回执事务。
+
 - 无参数时适合逐条回放快照、message、event 和 incoming。每条由调用方提供状态。
 - `--sessions` 由进程按会话保存状态。普通分阶段流程为 enqueue → fire 或 tick → prepare → 可选工具操作与 cliStream → complete → 有待发候选时 confirm。工具发送单独调用 confirmSend。时间、授权、模型结果和实际发送结果都来自可信上层。
 - `--history-db 文件名` 只打开构建副本下的隔离历史库。与 `--sessions` 合用可显式启用事实、共享记忆和用量接口。需要跨进程恢复会话时再加 `--persist-sessions`。活动回合、工具授权和计时器不恢复。
@@ -242,8 +244,16 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 | qq_memory_append | appendMemory |
 | qq_memory_query | getMemory |
 | qq_memory_remove | removeMemory |
+| qq_get_active_members | getActiveMembers |
+| qq_get_prompt | getPrompt |
+| qq_get_message_images | getImages |
+| qq_get_forward_msg | getForwardMsg |
+| qq_list_stickers | listStickers |
+| qq_search_history | searchHistory |
+| qq_get_history_context | getHistoryContext |
+| qq_social_state | socialState |
 
-以上 11 项用合成事件通过同一 JSONL 入口验证，响应均不带内部 st。跨会话 key、工具参数内篡改权限及未知工具名均被拒绝。未映射的操作不会回退为任意会话命令。
+共映射 19 个工具名。首批 11 项用合成事件通过同一 JSONL 入口验证，响应均不带内部 st。跨会话 key、工具参数内篡改权限及未知工具名均被拒绝。未映射的操作不会回退为任意会话命令。
 
 ## 由 Rust 管理回合的离线宿主
 
@@ -263,3 +273,14 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 ```
 
 只有可信上层确认实际成功后才能传 sent=true。发送需要配置授权与可信 send.auditAllowed=true，示例仅表示合成内容已获批。程序不替代内容审核。send 计划用 confirm 追认，toolSend 计划用 confirmSend 和 sendId 追认。等待由后续事件或 tick 推进，结束返回 toolResult。中断可返回 cancelled。fail 只接受分类 rateLimited、upstream、failed，不接收原始错误文本。默认两槽，0 不限，正数上限 16；相同 key 串行，已派发会话移至队尾。nextDueAt 是外部下次推进时刻，进程不自行唤醒。未启用历史库时共享读取许可不会单独触发开库，显式用量记录或库召回会在应用配置前拒绝。
+
+
+### 宿主控制台和数据范围
+
+可信控制请求使用 `{"op":"console","now":21000,"request":{"method":"GET","path":"/api/sessions"}}`。配置需授予 canUseConsole 与该操作的具体权限，例如 canReadStatus。单会话可在顶层指定 key，或在 request.query、request.body 中指定 key、scope 或 groupId。冲突或未获授权的范围会被拒绝。角色卡、初始提示词与会话提示覆盖只保留在进程内。configure 用完整可信配置替换旧配置，已开始的回合不会因此获得更大的工具权限。
+
+- 已接入的控制操作涵盖状态、会话列表、角色与提示词、用量、部分实时统计、唤醒配置、上下文轮转和单会话重置。compact 只重置上下文统计，保留短期消息。reset 删除指定键的短期会话、回执、去重与排队状态，终止旧回合，独立历史、事实和共享记忆继续保留。在线更新请求始终拒绝。
+- 画像和好感度使用隔离历史库，支持按会话查询维护、阻尼、锁定和日志。无范围的记忆概览只汇总当前授权的群，排除私聊。历史工具同时检查当前和准备时的 canReadHistory、canReadRecent。可读媒体只返回元数据和读取计划。撤回会移除关联引用及媒体，冷加载也会清除旧引用。
+- 外部执行层仍须提供可信身份与审核、驱动 tick、接入真实模型和收发、处理取消并回传成功或失败。当前没有连接真实 CLI、HTTP、MCP 或消息服务，不读取真实媒体和角色文件。console 是本地 JSONL 参数映射，未覆盖完整控制台、原有全部插件或外部协议。未知命令不转发。重启恢复不自动派发旧回合，用户界面和默认 Node 路径均未切换。
+
+本轮合成实测包括两群单槽轮转、CLI 中途禁言取消、等待权限撤销后释放槽位、发送部分成功、会话重启与按权限聚合。已验证重置一群后另一群仍可恢复，历史计数未清零，收回授权后概览只统计剩余群。未进行线上联调或性能测试。

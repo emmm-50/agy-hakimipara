@@ -5,7 +5,7 @@ use hakimi_bm25::affection::{
 use std::sync::LazyLock;
 
 // Static data from AFFECTION_STAGES in src/affection-system.js.
-static STAGES: LazyLock<Value> =
+pub(super) static STAGES: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("stages.json")).unwrap());
 pub(super) fn stage(score: f64) -> &'static Value {
     &STAGES[resolve_affection_stage_index(score)]

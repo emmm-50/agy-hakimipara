@@ -2,6 +2,8 @@ mod activity;
 pub(crate) use activity::Activity;
 // Reserved2 console adapter. Authorization, conversation and clock come
 // from the host. No request field is merged into the session envelope.
+mod control;
+pub(crate) use control::{guard, guard_config};
 mod settings;
 pub(crate) use settings::Settings;
 mod state;
@@ -66,6 +68,22 @@ pub(crate) fn project(input: &Value) -> Result<Value, &'static str> {
             | "/api/socialV2/activity"
             | "/api/socialV2/config",
         ) => ("consoleView", "canReadStatus", &[]),
+        ("POST", "/api/context-guard/compact") => {
+            if args["all"] == true {
+                return Err("single_scope_required");
+            }
+            (
+                "consoleView",
+                "canManageContextGuard",
+                &["onlyOverThreshold"],
+            )
+        }
+        ("POST", "/api/session/reset") => {
+            if args["all"] == true {
+                return Err("single_scope_required");
+            }
+            ("consoleView", "canResetSession", &[])
+        }
         ("POST", "/api/socialV2/wake") => ("consoleView", "canWake", &["reason"]),
         ("POST", "/api/socialV2/wake-config") => ("consoleView", "canSetWakeConfig", &["config"]),
         ("POST", "/api/socialV2/wake-quota-reset") => ("consoleView", "canSetWakeConfig", &[]),
@@ -161,7 +179,15 @@ pub(crate) fn project(input: &Value) -> Result<Value, &'static str> {
             "canWriteProfiles",
             &["userId", "nickname", "affinity", "locked", "note", "reason"],
         ),
-        ("GET", "/api/memory-v2/member-detail") => ("getProfile", "canReadProfiles", &["userId"]),
+        ("GET", "/api/memory-v2/member-detail") => {
+            ("getMemberDetail", "canReadProfiles", &["userId"])
+        }
+        ("GET", "/api/memory-v2/overview") => ("memoryOverview", "canReadProfiles", &["q"]),
+        ("GET", "/api/memory-v2/affection") => (
+            "affectionOverview",
+            "canReadProfiles",
+            &["stage", "lockedOnly", "locked", "q", "limit"],
+        ),
         _ => return Err("unsupported_console_route"),
     };
     if input[permission] != true {
@@ -177,12 +203,23 @@ pub(crate) fn project(input: &Value) -> Result<Value, &'static str> {
         "enabled",
         "sessionAllowed",
         "roleState",
+        "contextGuard",
         "wake",
         "canUseConsole",
         permission,
     ] {
         if let Some(v) = input.get(k) {
             out[k] = v.clone();
+        }
+    }
+    if permission == "canReadProfiles" {
+        for k in [
+            "canRecallFacts",
+            "canReadHistory",
+            "canReadRecent",
+            "canReadUnread",
+        ] {
+            out[k] = (input[k] == true).into();
         }
     }
     if op == "consoleView" {
@@ -192,6 +229,9 @@ pub(crate) fn project(input: &Value) -> Result<Value, &'static str> {
         if let Some(v) = args.get(k) {
             out[k] = v.clone();
         }
+    }
+    if op == "affectionOverview" && (args["locked"] == "1" || args["locked"] == true) {
+        out["lockedOnly"] = true.into();
     }
     if op == "searchHistory" {
         if let Some(q) = args.get("q") {
