@@ -59,3 +59,16 @@ export function fuseRrfAndMmr(rankLists = [], opts = {}) {
   }));
   return native.fuseItems(candidates, limit, k, lambda).map((index) => rows[index].item);
 }
+
+export function cosineSimilarity(vecA, vecB) {
+  if (!Array.isArray(vecA) || !Array.isArray(vecB) || !vecA.length || vecA.length !== vecB.length) {
+    return 0;
+  }
+  const a = new Array(vecA.length);
+  const b = new Array(vecA.length);
+  for (let i = 0; i < vecA.length; i += 1) {
+    a[i] = Number(vecA[i]) || 0;
+    b[i] = Number(vecB[i]) || 0;
+  }
+  return native.cosineSimilarity(a, b);
+}

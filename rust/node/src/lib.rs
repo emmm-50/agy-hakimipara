@@ -52,3 +52,8 @@ pub fn fuse_items(items: Vec<FusionItem>, limit: f64, k: f64, lambda: f64) -> Ve
 pub fn local_features(text: String, dim: u32) -> Vec<f64> {
     hakimi_bm25::semantic::local_features(&text, dim as usize)
 }
+
+#[napi]
+pub fn cosine_similarity(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    hakimi_bm25::semantic::cosine_similarity(&a, &b)
+}

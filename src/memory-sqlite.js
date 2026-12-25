@@ -488,9 +488,11 @@ export function createSqliteMemoryEngine({
   stateDir = '',
   affectionConfig = DEFAULT_AFFECTION_CONFIG,
   log = () => {},
-  ranker = rankByBm25,
-  fuse = fuseRrfAndMmr,
+  memoryOps = {},
+  ranker = memoryOps.rankByBm25 ?? rankByBm25,
+  fuse = memoryOps.fuseRrfAndMmr ?? fuseRrfAndMmr,
 } = {}) {
+  const { cosineSimilarity: cosine = cosineSimilarity } = memoryOps;
   fs.mkdirSync(stateDir, { recursive: true });
   const dbPath = path.join(stateDir, 'memory-v2.sqlite');
   const db = new DatabaseSync(dbPath);
@@ -2085,7 +2087,7 @@ export function createSqliteMemoryEngine({
     for (const row of embRows) {
       let vec = null;
       try { vec = JSON.parse(row.vector_json || '[]'); } catch { vec = null; }
-      const sim = cosineSimilarity(queryVec, vec);
+      const sim = cosine(queryVec, vec);
       if (sim > 0.05) {
         vecScoreMap.set(row.id, sim);
         if (!candidateMap.has(row.id)) {

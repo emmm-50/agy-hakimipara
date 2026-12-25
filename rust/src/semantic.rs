@@ -47,3 +47,21 @@ pub fn local_features(text: &str, dim: usize) -> Vec<f64> {
     }
     values
 }
+
+/// Cosine for numeric vectors after JavaScript coercion.
+pub fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let (mut dot, mut norm_a, mut norm_b) = (0.0, 0.0, 0.0);
+    for (&x, &y) in a.iter().zip(b) {
+        dot += x * y;
+        norm_a += x * x;
+        norm_b += y * y;
+    }
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if !denom.is_finite() || denom <= 0.0 {
+        return 0.0;
+    }
+    (dot / denom).clamp(-1.0, 1.0)
+}

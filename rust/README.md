@@ -6,11 +6,11 @@
 import { createSharedMemoryStore } from './src/shared-memory.js';
 import { createSqliteMemoryEngine } from './src/memory-sqlite.js';
 import { createSemanticAuxClient } from './src/semantic-backend.js';
-import { rankByBm25, fuseRrfAndMmr } from './rust/node/index.mjs';
+import * as memoryOps from './rust/node/index.mjs';
 import { computeLocalSemanticVector } from './rust/node/local-vector.mjs';
 
-const store = createSharedMemoryStore({ filePath, ranker: rankByBm25 });
-const engine = createSqliteMemoryEngine({ stateDir, ranker: rankByBm25, fuse: fuseRrfAndMmr });
+const store = createSharedMemoryStore({ filePath, ranker: memoryOps.rankByBm25 });
+const engine = createSqliteMemoryEngine({ stateDir, memoryOps });
 const client = createSemanticAuxClient({
   getConfig: () => ({ enabled: true, embeddingEnabled: true, embeddingBackend: 'local-hash' }),
   localVector: computeLocalSemanticVector,
@@ -101,6 +101,6 @@ Node 22 通过 `computeLocalSemanticVector` 与 `upsertFactEmbedding` 写入 7 �
 
 三路输出一致。再次复测，普通查询和提示词的中位耗时较第一轮下降约 13% 和 15%，长查询对应收益约 4% 和 3%。尾延迟有波动，普通提示词第二次复测 P95 从 162.2 升至 194.2 微秒，不能据此保证尾延迟改善。
 
-## 续接建议
+## SQLite 计算函数
 
-下一处纯计算可先看 `src/memory-sqlite.js` 的 `cosineSimilarity`。核对维度不匹配、零向量与相似度 0.05 筛选边界，保留现有权限查询与候选顺序。当前仍由 JS 计算余弦相似度。
+`memoryOps` 接受显式传入的函数集合。缺省函数仍走 JS，原有单独的 `ranker` 和 `fuse` 参数优先。向量通道通过 `cosineSimilarity` 比较向量，JS 负责数组检查和逐项数值转换，Rust 按原顺序累计点积与平方和。14 组输入与 JS 逐项一致，涵盖稀疏数组、无效数值、溢出、零向量及维度不符。相似度恰为 0.05 时不入选，略大于 0.05 时入选。复跑两库批量补向量、归档与异步召回，结果一致。
