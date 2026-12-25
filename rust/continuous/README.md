@@ -198,3 +198,7 @@ prepare 的 contextGuard 对象开启轮转判断，可设 maxContextTokens、ma
 - sendMessage 在 prepare 和本次均需 canSendMessage=true，本次另需 auditAllowed=true。只生成带 sendId 的候选计划。confirmSend 提供同 turnId、sendId 和 sent 或 sentMessages，按成功子序列记账。部分成功不标读，完整成功后才按授权的 throughSeq 尝试标读。只要有实际成功的气泡，complete 就不会再次直出。撤权追认只返回最小回执。
 - waitForMessages 以 phase 为 begin、poll、cancel，用 now 推进。需 canWaitMessages 及至少一种读取权限。私有等待记录只随当前回合存在。getMyRecent、getMessageDetail 分别需 canReadMyRecent、canReadMessageDetail。仅允许近期读取时，按序号、消息 ID 和引用排除未读内容，不能因此提升标读上限。
 - 合成验证中，新增 30 后两条工具消息仅后条成功，水位仍 24；全部成功并标至 29 时仍留 30。只有近期权限时，轮询未出现新增未读正文，标读 30 返回 invalid_through_seq。
+
+## 授权共享账本
+
+在同一隔离库中，querySharedMemory 需要 canReadSharedMemory，upsertSharedMemory、pinSharedMemory 和 removeSharedMemory 需要 canWriteSharedMemory。回合内调用还要匹配 turnId 及准备时权限。prepare 若显式授权读取共享记忆，则从库中筛选并注入已请求的上下文。会话入口拒绝外部提供的账本、共享预拼接文本或共享配置，配置与主人身份来自已绑定 policy。公开写入还要求可信调用方明确传 sharedPublicApproved=true，程序本身不代做外部审核。合成库检查未审核公开写入被拒，主人私聊看到两项，群提示只有公开的一项。

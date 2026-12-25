@@ -42,9 +42,15 @@ fn admissible(input: &Value, key: &str) -> bool {
         || !bound_to(&input["quote"], key)
         || !bound_to(&input["st"], key)
         || input.get("seenMessageIds").is_some()
-        || ["groupEntries", "allowedGroupIds", "sharedEntries"]
-            .iter()
-            .any(|&field| input["contextRequest"].get(field).is_some())
+        || [
+            "groupEntries",
+            "allowedGroupIds",
+            "sharedEntries",
+            "sharedMemory",
+            "sharedConfig",
+        ]
+        .iter()
+        .any(|&field| input["contextRequest"].get(field).is_some())
     {
         return false;
     }
@@ -152,6 +158,7 @@ impl Sessions {
         let owner = self.owner.as_ref().map(|(db, _)| db);
         let db = owner.or(db);
         let notice = crate::notice::handles(input["op"].as_str().unwrap_or_default());
+        let ledger = crate::ledger::handles(input["op"].as_str().unwrap_or_default());
         let fact = matches!(
             input["op"].as_str(),
             Some("addFact" | "archiveFact" | "restoreFact" | "recallFacts")
@@ -162,7 +169,8 @@ impl Sessions {
                 input["op"].as_str(),
                 Some("prepare" | "complete" | "confirm" | "cancel" | "cliStream")
             );
-        if !notice
+        if !ledger
+            && !notice
             && !fact
             && !staged
             && !matches!(
@@ -209,7 +217,7 @@ impl Sessions {
         {
             return reject("session_denied");
         }
-        if notice {
+        if notice || ledger || input["op"] == "prepare" {
             if let Some(policy) = self.policies.get(&key) {
                 input["policy"] = policy.clone();
             }
@@ -243,8 +251,8 @@ impl Sessions {
             input["wake"]["preSleepWaitEnabled"] = false.into();
         }
         let now = input["now"].as_f64().unwrap_or_default() as i64;
-        if fact {
-            return self.fact(&input, &key, now, db);
+        if fact || ledger {
+            return self.storage_operation(&input, &key, now, db, ledger);
         }
         let mut flight = self.active.get(&key).cloned();
         let wake = flight.as_ref().map_or(&input["wake"], |f| f.wake()).clone();
@@ -490,17 +498,24 @@ fn initialize(input: &mut Value, key: &str) -> bool {
 }
 
 impl Sessions {
-    fn fact(
+    fn storage_operation(
         &self,
         input: &Value,
         key: &str,
         now: i64,
         db: Option<&rusqlite::Connection>,
+        ledger: bool,
     ) -> serde_json::Result<String> {
         let Some(db) = db else {
             return reject("history_disabled");
         };
-        let flag = if input["op"] == "recallFacts" {
+        let flag = if ledger {
+            if input["op"] == "querySharedMemory" {
+                "canReadSharedMemory"
+            } else {
+                "canWriteSharedMemory"
+            }
+        } else if input["op"] == "recallFacts" {
             "canRecallFacts"
         } else {
             "canAppendMemory"
@@ -517,9 +532,13 @@ impl Sessions {
         let Ok(tx) = db.unchecked_transaction() else {
             return reject("history_failed");
         };
-        let Ok(result) = crate::facts::init(db)
-            .and_then(|_| crate::facts::run(db, input["op"].as_str().unwrap(), &input))
-        else {
+        let result = if ledger {
+            crate::ledger::init(db).and_then(|_| crate::ledger::run(input, db))
+        } else {
+            crate::facts::init(db)
+                .and_then(|_| crate::facts::run(db, input["op"].as_str().unwrap(), input))
+        };
+        let Ok(result) = result else {
             return reject("history_failed");
         };
         let encoded = serde_json::to_string(&result)?;

@@ -22,6 +22,7 @@ pub use history::open as open_history;
 mod incoming;
 mod ingest;
 mod js;
+mod ledger;
 mod message;
 mod notice;
 mod outbound;

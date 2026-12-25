@@ -109,6 +109,12 @@ fn prepare(
         return Ok((response(&mut input, "", "not_ready", Value::Null), vec![]));
     };
     crate::rotation::apply(&mut input);
+    if input["contextRequest"].is_object() && input["canReadSharedMemory"] == true {
+        let db = db.ok_or("history_disabled")?;
+        crate::ledger::init(db)
+            .and_then(|_| crate::ledger::inject(&mut input, db))
+            .map_err(|_| "history_failed")?;
+    }
     if input["contextRequest"]["recallFacts"] == true {
         input["contextRequest"]["sqliteMemory"] = Value::Null;
         if input["canRecallFacts"] == true {
@@ -150,6 +156,8 @@ fn prepare(
         "canSetWakeConfig",
         "canAppendMemory",
         "canRecallFacts",
+        "canReadSharedMemory",
+        "canWriteSharedMemory",
         "allowLegacyMarkAll",
     ] {
         if let Some(v) = input.get(field) {
