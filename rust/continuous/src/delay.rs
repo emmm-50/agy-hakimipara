@@ -1,7 +1,7 @@
 //! New-wake scheduling plan extracted from `scheduleWakeV2`.
 use crate::js::{js_to_string, js_trim, js_truthy, num, num_json, safe_seq_i64};
 use hakimi_bm25::pending::{is_directed_wake_reason, is_timer_wake_reason};
-use hakimi_bm25::schedule::{plan_wake_schedule, WakeScheduleInput};
+use hakimi_bm25::schedule::{plan_wake_schedule, WakeScheduleInput, WakeSchedulePlan};
 use hakimi_bm25::wake::{normalize_message_merge_config, MessageMergeConfig};
 use serde_json::{json, Value};
 
@@ -112,40 +112,32 @@ fn find_message_by_seq(st: &Value, seq: Option<i64>) -> Option<&Value> {
         .or_else(|| find_message_in(st.get("recentMessages"), target))
 }
 
-pub fn plan(input: &Value, reason: &str) -> Value {
-    let key = input.get("key").map(js_to_string).unwrap_or_default();
-    let st = input.get("st").unwrap_or(&Value::Null);
-    let wake = input.get("wake").unwrap_or(&Value::Null);
-    let now = num(input.get("now"));
-    let replayed = input.get("replayed").is_some_and(js_truthy);
-    let is_timer = is_timer_wake_reason(reason);
+pub(crate) struct Timing<'a> {
+    pub direct: bool,
+    pub direct_ms: f64,
+    batch_ms: f64,
+    msg: Option<&'a Value>,
+    plain: String,
+}
 
-    let seq = match safe_seq_i64(input.get("triggerSeq")) {
-        Some(s) if s != 0 => Some(s),
-        _ if !is_timer => safe_seq_i64(st.get("lastUnreadSeq")).filter(|&s| s != 0),
-        _ => None,
-    };
-    let msg = if is_timer {
+pub(crate) fn timing<'a>(input: &'a Value, reason: &str, seq: i64) -> Timing<'a> {
+    let key = input["key"].as_str().unwrap_or_default();
+    let st = &input["st"];
+    let wake = &input["wake"];
+    let msg = if is_timer_wake_reason(reason) {
         None
     } else {
-        find_message_by_seq(st, seq)
+        find_message_by_seq(st, Some(seq))
     };
-
-    let plain_owned;
-    let plain = match msg.and_then(|m| m.get("plain")) {
-        Some(Value::String(s)) => js_trim(s),
-        Some(v) => {
-            plain_owned = js_to_string(v);
-            js_trim(&plain_owned)
-        }
-        None => "",
-    };
-
+    let plain = msg
+        .and_then(|m| m.get("plain"))
+        .map(js_to_string)
+        .unwrap_or_default();
     let role_call = input.get("roleCall").map(js_truthy).unwrap_or_else(|| {
         reason.starts_with("keyword:")
             && msg.is_some_and(|m| {
                 crate::address::role_call(
-                    plain,
+                    &plain,
                     input["sessionRole"].as_str().unwrap_or(""),
                     js_truthy(&m["replyToMessageId"]),
                     js_truthy(&m["quoteTargetIsSelf"]),
@@ -164,6 +156,27 @@ pub fn plan(input: &Value, reason: &str) -> Value {
         .filter(|v| !v.is_null())
         .or_else(|| wake.get("directBatchWindowMs"));
     let direct_ms = batch_ms.min(timer_delay(direct_window, 500.0, 300.0, 8000.0));
+    Timing {
+        direct,
+        direct_ms,
+        batch_ms,
+        msg,
+        plain,
+    }
+}
+
+pub(crate) fn plan_for(input: &Value, reason: &str, seq: i64, replayed: bool) -> WakeSchedulePlan {
+    let st = &input["st"];
+    let wake = &input["wake"];
+    let now = num(input.get("now"));
+    let Timing {
+        direct,
+        direct_ms,
+        batch_ms,
+        msg,
+        plain,
+    } = timing(input, reason, seq);
+    let plain = js_trim(&plain);
     let merge = merge_config(wake);
 
     let has_msg = msg.is_some();
@@ -176,7 +189,7 @@ pub fn plan(input: &Value, reason: &str) -> Value {
         && msg_plain_non_empty
         && looks_like_unfinished(plain);
 
-    let planned = plan_wake_schedule(&WakeScheduleInput {
+    plan_wake_schedule(&WakeScheduleInput {
         reason: reason.to_string(),
         clean_reason: js_trim(reason).to_string(),
         now,
@@ -196,8 +209,15 @@ pub fn plan(input: &Value, reason: &str) -> Value {
         last_incoming_at: num(st.get("lastIncomingAt")),
         last_sent: last_self_sent_at_ms(st),
         warm_ms: num(wake.get("speakerWarmWindowMs")),
-    });
+    })
+}
 
+pub fn plan(input: &Value, reason: &str) -> Value {
+    let seq = safe_seq_i64(input.get("triggerSeq"))
+        .filter(|&s| s != 0)
+        .or_else(|| safe_seq_i64(input["st"].get("lastUnreadSeq")))
+        .unwrap_or(0);
+    let planned = plan_for(input, reason, seq, js_truthy(&input["replayed"]));
     json!({
         "delayMs": num_json(planned.delay_ms),
         "firstAt": num_json(planned.first_at),

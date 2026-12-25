@@ -61,6 +61,30 @@ fn has_recent_self(recent_messages: &[Value], now_ms: f64) -> bool {
     })
 }
 
+pub(crate) fn blocked(input: &Value, turn: &Value, reason: &str, is_direct: bool) -> bool {
+    let (mode, threshold) = normalize_silence_config(turn);
+    if is_direct
+        || input["key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("private:"))
+        || mode == "off"
+    {
+        return false;
+    }
+    let plain = js_to_string(&turn["plain"]);
+    let recent = input["st"]["recentMessages"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    silence::evaluate_silence(SilenceInput {
+        text: js_trim(&plain),
+        reason,
+        recent_self: has_recent_self(recent, raw_number(input.get("now"))),
+        mode,
+        threshold,
+    })
+    .blocked
+}
+
 fn original_state(
     unread_seq_values: Vec<Value>,
     last_read_through_seq: i64,
@@ -96,7 +120,6 @@ pub(crate) fn process_with_turn(
     cuts: &mut crate::PreviewCuts<'_>,
 ) -> Value {
     let key = js_to_string(&input["key"]);
-    let now_ms = raw_number(input.get("now"));
     let st = input.get("st").and_then(Value::as_object);
 
     let unread = st
@@ -119,29 +142,15 @@ pub(crate) fn process_with_turn(
         safe_seq_i64(st.and_then(|o| o.get("lastReadThroughSeq"))).unwrap_or(0);
 
     let reason = js_to_string(&turn["reason"]);
-    let plain = js_to_string(&turn["plain"]);
     let is_direct = js_truthy(&turn["isDirect"]);
-    let (mode, threshold) = normalize_silence_config(turn);
-
-    // Direct wake, private chat, and judge off always bypass scoring.
-    let bypassed = is_direct || key.starts_with("private:") || mode == "off";
-    if !bypassed {
-        let decision = silence::evaluate_silence(SilenceInput {
-            text: js_trim(&plain),
-            reason: &reason,
-            recent_self: has_recent_self(recent_messages, now_ms),
-            mode,
-            threshold,
+    if blocked(input, turn, &reason, is_direct) {
+        return json!({
+            "blocked": true,
+            "snapshot": Value::Null,
+            "direct": Value::Null,
+            "markedCount": 0,
+            "state": original_state(unread_seq_values, last_read_through_seq, st),
         });
-        if decision.blocked {
-            return json!({
-                "blocked": true,
-                "snapshot": Value::Null,
-                "direct": Value::Null,
-                "markedCount": 0,
-                "state": original_state(unread_seq_values, last_read_through_seq, st),
-            });
-        }
     }
 
     // Build the wake snapshot exactly once.

@@ -1,12 +1,14 @@
 //! Local message and snapshot processing. One complete JSON request per call.
 mod activity;
 mod address;
+mod backlog;
 mod budget;
 mod carry;
 mod chain;
 mod context;
 mod cross_group;
 mod delay;
+mod dispatch;
 mod event;
 mod finish;
 mod hints;
@@ -31,6 +33,9 @@ pub fn process(input: &Value) -> serde_json::Result<String> {
 }
 
 pub fn process_owned(mut input: Value) -> serde_json::Result<String> {
+    if matches!(input["op"].as_str(), Some("enqueue" | "resume" | "fire")) {
+        return serde_json::to_string(&incoming::schedule(input));
+    }
     let incoming = input["op"] == "incoming";
     let stored = incoming && incoming::append(&mut input);
     let mut cuts = PreviewCuts {

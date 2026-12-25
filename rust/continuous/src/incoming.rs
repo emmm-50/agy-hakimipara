@@ -1,6 +1,6 @@
 //! Offline reserved2 ingress. Only caller-verified quote metadata is considered.
 use crate::js::{js_to_string, js_truthy, num_json, raw_number, safe_seq_i64};
-use crate::{event, ingest, message, route, speaker, PreviewCuts};
+use crate::{backlog, dispatch, event, ingest, message, route, speaker, PreviewCuts};
 use hakimi_bm25::trigger::{has_at_all_without_explicit_self, related_speaker, SpeakerAliasEntry};
 use serde_json::{json, Map, Value};
 
@@ -69,7 +69,19 @@ fn related(input: &Value) -> Value {
     )
 }
 
+fn permitted(input: &Value) -> bool {
+    input["enabled"] != false && input["sessionAllowed"] != false
+}
+
+fn paused(input: &Value) -> bool {
+    js_truthy(&input["paused"]) || (group(input) && js_truthy(&input["muted"]))
+}
+
 pub(crate) fn append(input: &mut Value) -> bool {
+    if !permitted(input) {
+        input["related"] = Value::Null;
+        return false;
+    }
     input["related"] = related(input);
     if !ingest::append(input) {
         return false;
@@ -98,32 +110,79 @@ pub(crate) fn append(input: &mut Value) -> bool {
     true
 }
 
-pub(crate) fn turn(input: &Value, stored: bool, cuts: &mut PreviewCuts<'_>) -> Value {
-    if !stored || (group(input) && js_truthy(&input["muted"])) || js_truthy(&input["paused"]) {
-        return Value::Null;
+fn route_stored(input: &Value, stored: bool) -> Option<(Option<String>, bool, bool, Value)> {
+    if !stored || paused(input) {
+        return None;
     }
     let st = &input["st"];
     let author = route::author(input.get("event"));
     let configured = !input["related"].is_null()
         || speaker::configured_speaker_probability(input.get("wake"), &author).is_some();
     if js_truthy(&st["bootstrapSent"]) || configured {
-        return event::process(input, cuts);
+        return Some(route::decide(input));
     }
     let (fallback, effective, segments) = route::mentions(input);
     if group(input) && has_at_all_without_explicit_self(&segments, &effective, &fallback) {
-        return Value::Null;
+        return None;
     }
-    // Initial wake bypasses the silence judge and does not draw a speaker chance.
-    event::process_routed(
-        input,
-        cuts,
-        (
-            Some("bootstrap".to_owned()),
-            true,
-            js_truthy(&st["postMuteWaitExplicitAt"]),
-            st["speakerWakeBatch"].clone(),
-        ),
-    )
+    Some((
+        Some("bootstrap".to_owned()),
+        true,
+        js_truthy(&st["postMuteWaitExplicitAt"]),
+        st["speakerWakeBatch"].clone(),
+    ))
+}
+
+pub(crate) fn turn(input: &Value, stored: bool, cuts: &mut PreviewCuts<'_>) -> Value {
+    route_stored(input, stored).map_or(Value::Null, |route| {
+        event::process_routed(input, cuts, route)
+    })
+}
+
+fn apply_route(st: &mut Value, reason: Option<&str>, post_mute: bool, batch: &Value) {
+    if reason == Some("bootstrap") {
+        st["bootstrapSent"] = true.into();
+    }
+    if !batch.is_null() {
+        st["speakerWakeBatch"] = batch.clone();
+    }
+    if js_truthy(&st["postMuteWaitExplicitAt"]) && !post_mute {
+        st["postMuteWaitExplicitAt"] = false.into();
+    }
+}
+
+fn enqueue(input: &mut Value, stored: bool) -> Value {
+    let Some((reason, direct, post_mute, batch)) = route_stored(input, stored) else {
+        return dispatch::empty("ignored");
+    };
+    apply_route(&mut input["st"], reason.as_deref(), post_mute, &batch);
+    if let Some(reason) = reason.as_deref() {
+        if message::blocked(input, &input["turn"], reason, direct) {
+            return dispatch::empty("blocked");
+        }
+    }
+    let seq = safe_seq_i64(input.get("triggerSeq")).unwrap_or(0);
+    dispatch::schedule(input, reason.as_deref(), seq)
+}
+
+pub(crate) fn schedule(mut input: Value) -> Value {
+    if input["op"] == "enqueue" {
+        let stored = append(&mut input);
+        let dispatch = enqueue(&mut input, stored);
+        return response(input, stored, "dispatch", dispatch);
+    }
+    // Never consume a timer or remove queued entries before these checks.
+    let dispatch = if !permitted(&input) || paused(&input) {
+        dispatch::empty("ignored")
+    } else if input["op"] == "fire" {
+        backlog::fire(&mut input)
+    } else {
+        backlog::resume(&mut input)
+    };
+    Value::Object(Map::from_iter([
+        ("st".into(), input["st"].take()),
+        ("dispatch".into(), dispatch),
+    ]))
 }
 
 pub(crate) fn sent_records(input: &Value, turn: &Value, cuts: &mut PreviewCuts<'_>) -> Vec<Value> {
@@ -166,15 +225,12 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
         }
     }
     if !turn.is_null() {
-        if turn["reason"] == "bootstrap" {
-            st["bootstrapSent"] = true.into();
-        }
-        if !turn["speakerWakeBatch"].is_null() {
-            st["speakerWakeBatch"] = turn["speakerWakeBatch"].clone();
-        }
-        if js_truthy(&st["postMuteWaitExplicitAt"]) && turn["postMuteWaitExplicitAt"] == false {
-            st["postMuteWaitExplicitAt"] = false.into();
-        }
+        apply_route(
+            &mut st,
+            turn["reason"].as_str(),
+            js_truthy(&turn["postMuteWaitExplicitAt"]),
+            &turn["speakerWakeBatch"],
+        );
         if delivered && turn["outcome"]["countChanged"] == true {
             st["wakeConfig"]["noActionCount"] = turn["outcome"]["noActionCount"].clone();
         }
@@ -201,6 +257,11 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
             }
         }
     }
+    input["st"] = st;
+    response(input, stored, "turn", turn)
+}
+
+fn response(mut input: Value, stored: bool, field: &str, value: Value) -> Value {
     let ids = input
         .get_mut("seenMessageIds")
         .map(Value::take)
@@ -208,9 +269,9 @@ pub(crate) fn finish(mut input: Value, stored: bool, turn: Value, sent: Vec<Valu
         .unwrap_or_else(|| Value::Array(vec![]));
     Value::Object(Map::from_iter([
         ("stored".into(), stored.into()),
-        ("st".into(), st),
+        ("st".into(), input["st"].take()),
         ("seenMessageIds".into(), ids),
         ("related".into(), input["related"].take()),
-        ("turn".into(), turn),
+        (field.into(), value),
     ]))
 }

@@ -108,16 +108,17 @@ fn pick_label_raw<'a>(
         .filter(|v| js_truthy(v))
 }
 
-fn resolve_policy(
+pub(crate) fn resolve_policy(
     input: &Value,
     st: &Value,
     id: &str,
     related: bool,
     base_probability: f64,
+    trigger_seq: Option<&Value>,
 ) -> Option<hakimi_bm25::wake::SpeakerWakePolicy> {
     let wake = input.get("wake");
     let now = num(input.get("now"));
-    let before_seq = match input.get("triggerSeq") {
+    let before_seq = match trigger_seq {
         Some(Value::Null) => 0.0,
         Some(v) => js_to_number(v),
         None => match st.get("lastUnreadSeq") {
@@ -184,7 +185,7 @@ fn resolve_policy(
 
 pub(crate) fn policy_streak(input: &Value, st: &Value, id: &str) -> f64 {
     configured_speaker_probability(input.get("wake"), id)
-        .and_then(|base| resolve_policy(input, st, id, false, base))
+        .and_then(|base| resolve_policy(input, st, id, false, base, input.get("triggerSeq")))
         .map_or(0.0, |policy| policy.streak)
 }
 
@@ -203,7 +204,14 @@ pub fn choose(
 
     let st = input.get("st");
     let now = num(input.get("now"));
-    let policy = resolve_policy(input, &input["st"], id, related, base_probability);
+    let policy = resolve_policy(
+        input,
+        &input["st"],
+        id,
+        related,
+        base_probability,
+        input.get("triggerSeq"),
+    );
 
     let label = if policy.is_some() {
         sanitize_display_name(pick_label_raw(wake, input.get("event"), id))

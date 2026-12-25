@@ -111,3 +111,9 @@
 - `context.text` 按原顺序拼接可用片段，`context.auditSections.snapshot` 在快照正文非空时为单个换行加正文，否则为空串。未生成令牌头，不访问角色文件、真实数据库或任何外部工具。这是上下文片段，不能当作完整生产提示词。
 
 原共享账本与跨群函数的 10 组合成对照覆盖群聊、主人与普通好友、授权缺失、空账本、关闭、续聊和读取权限差异。共享与跨群文本及快照换行均一致。
+
+## 显式排队与到期选择
+
+`enqueue` 只入队、判断唤醒与静默、计算调度。返回 `stored`、`st`、`seenMessageIds`、`related` 和 `dispatch`。关闭或无授权时拒绝入队，暂停或群禁言时只记录。传入 `busy` 的 pendingWake、promptRunning、promptQueued、turnStartedAt 描述繁忙状态。排队后由调用方传回同一会话状态和当前毫秒时间，`resume` 重放仍相关的候选，`fire` 仅处理到期计划，两者返回 `st` 与 `dispatch`。
+
+`dispatch` 含 action、reason、seq 和 dueAt。无动作 idle、拒绝 ignored 和静默拦截 blocked 的后三项为 null。忙时 queued，首次安排 armed，合并已有计划 merged，到期选中 ready。进程不自行启动定时器。17 组入站数据改用 enqueue 后都未提前标读。忙队列回放在到期前 1 毫秒保持 idle，暂停、群禁言、关闭和权限不足时不消费计划，到期选中时 5 条未读和水位 24 保持不变。
