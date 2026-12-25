@@ -3,6 +3,8 @@
 mod cq;
 mod delivery;
 mod health;
+mod inline;
+pub(crate) use inline::Inline;
 mod picture;
 mod query;
 mod socket;
@@ -32,6 +34,7 @@ struct Shared {
     http: Option<String>,
     auth: Option<String>,
     health: Mutex<health::Health>,
+    inline: Mutex<inline::Store>,
     silence_ms: u64,
 }
 impl Shared {
@@ -194,6 +197,7 @@ impl Platform {
             http,
             auth,
             health: Mutex::new(health::Health::default()),
+            inline: Mutex::new(inline::Store::default()),
             silence_ms: config["silenceWarnMs"]
                 .as_u64()
                 .filter(|v| *v > 0)

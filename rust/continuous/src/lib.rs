@@ -45,6 +45,7 @@ mod plain;
 mod profiles;
 mod recall;
 mod role;
+mod repeat;
 mod rotation;
 mod route;
 mod segments;

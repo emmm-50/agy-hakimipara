@@ -208,6 +208,106 @@ impl Sessions {
     pub(crate) fn persistent_db(&self) -> Option<&rusqlite::Connection> {
         self.owner.as_ref().map(|(db, _)| db)
     }
+    pub(crate) fn recheck_media(&self, mut input: Value, key: &str, now: i64) -> Option<Value> {
+        let mut f = self.active.get(key)?.clone();
+        if f.expired(now)
+            || f.awaiting_confirmation()
+            || input["turnId"] != f.id()
+            || !matches!(
+                input["op"].as_str(),
+                Some("getImages" | "getForwardMsg" | "getMessageDetail")
+            )
+            || !crate::session_policy::apply(&mut input, &mut None)
+            || crate::incoming::paused(&input)
+        {
+            return None;
+        }
+        self.states.get(key)?.restore(&mut input, Some(&f));
+        let (mut value, _) = crate::staged::read_media(input, &mut f)?;
+        value.as_object_mut()?.remove("st");
+        value["key"] = key.into();
+        Some(value)
+    }
+    pub(crate) fn sync_wake(
+        &mut self,
+        keys: &[String],
+        wake: &Value,
+        force: bool,
+        now: i64,
+    ) -> rusqlite::Result<usize> {
+        let mut updates = vec![];
+        let db = self.owner.as_ref().map(|(db,_)|db);
+        let tx = db.map(|db| db.unchecked_transaction()).transpose()?;
+        let mut count = 0;
+        for key in keys {
+            let cold;
+            let (st, tails) = if let Some(v) = self.states.get(key) {
+                (&v.state, &v.tails)
+            } else if let Some(db) = db {
+                cold = session_store::load(db, key, now)?;
+                let Some((st, tails)) = &cold else { continue };
+                (st, tails)
+            } else {
+                continue;
+            };
+            let mut next = st.clone();
+            if force {
+                next["wakeConfig"]["confirmedBy"] = "default".into();
+            }
+            if wake_config::refresh(&mut next, wake) {
+                count += 1;
+                if let Some(db) = db {
+                    session_store::save(db, key, &next, tails, self.active.get(key))?;
+                }
+                updates.push((key, next["wakeConfig"].take()));
+            }
+        }
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        for (key, wake) in updates {
+            if let Some(v) = self.states.get_mut(key) {
+                v.state["wakeConfig"] = wake;
+            }
+        }
+        for key in keys {
+            if let Some(v) = self.states.get_mut(key) {
+                v.state["proactiveTimer"] = Value::Null;
+            }
+        }
+        Ok(count)
+    }
+    pub(crate) fn seen_in(&self, key: &str, mid: &str) -> bool {
+        self.seen.contains(&format!("{key}:{mid}"))
+            || self.states.get(key).is_some_and(|saved| {
+                saved.state["recentMessages"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|m| js_to_string(&m["messageId"]) == mid))
+            })
+    }
+    pub(crate) fn send_budget(
+        &self,
+        key: &str,
+        now: i64,
+        input: &mut Value,
+    ) -> rusqlite::Result<bool> {
+        let saved;
+        let state = if let Some(v) = self.states.get(key) {
+            &v.state
+        } else if let Some(db) = self.persistent_db() {
+            saved = session_store::load(db, key, now)?
+                .map(|v| v.0)
+                .unwrap_or_default();
+            &saved
+        } else {
+            &Value::Null
+        };
+        input["st"] = json!({"sendTimes":state["sendTimes"]});
+        Ok(state["notInGroup"] == true
+            || state["mutedUntil"]
+                .as_f64()
+                .is_some_and(|until| until > now as f64))
+    }
     pub(crate) fn clear_schedules(&mut self, keys: &[String]) {
         for key in keys {
             if let Some(saved) = self.states.get_mut(key) {
@@ -472,6 +572,30 @@ impl Sessions {
                     input["st"]["mutedUntil"] = 0.into();
                 }
             }
+        }
+        if host && input["op"] == "confirm" && input["_confirmedReply"].is_string() {
+            let text = input["_confirmedReply"].clone();
+            let messages = std::slice::from_ref(&text);
+            let mut cuts = PreviewCuts::new(&input);
+            let rows =
+                crate::incoming::sent_rows(&input, messages, &input["sentMessageIds"], &mut cuts);
+            escapes.extend(cuts.escapes);
+            if db.is_some_and(|db| crate::history::record_sent_rows(db, &input, messages).is_err())
+            {
+                return reject("history_failed");
+            }
+            let mut st = input["st"].take();
+            crate::incoming::store_sent(&input, &mut st, rows);
+            crate::outbound::charge(&mut st, now, 1);
+            let saved = Saved::capture(st, &escapes);
+            if owner.is_some_and(|db| {
+                session_store::save(db, &key, &saved.state, &saved.tails, flight.as_ref()).is_err()
+            }) || tx.is_some_and(|tx| tx.commit().is_err())
+            {
+                return reject("history_failed");
+            }
+            self.states.insert(key, saved);
+            return Reply::new(json!({"ok":true}), vec![]);
         }
         if host && flight.is_none() && input["refreshWakeDefaults"] == true {
             crate::wake_config::refresh(&mut input["st"], &wake);

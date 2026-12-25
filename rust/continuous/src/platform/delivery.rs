@@ -163,6 +163,19 @@ impl Batch {
                             .enumerate()
                             .all(|(j, p)| match p["type"].as_str() {
                                 Some("reply" | "at" | "text") => true,
+                                Some("face") => {
+                                    effect["source"] == "repeat"
+                                        && kind == "group"
+                                        && bubbles.len() == 1
+                                        && parts.len() <= 21
+                                        && parts.iter().filter(|seg| seg["type"] == "face").count()
+                                            <= 10
+                                        && p["data"].as_object().is_some_and(|d| d.len() == 1)
+                                        && p["data"]["id"].as_str().is_some_and(|s| {
+                                            (1..=6).contains(&s.len())
+                                                && s.bytes().all(|b| b.is_ascii_digit())
+                                        })
+                                }
                                 Some("image") => {
                                     !send_id.is_empty()
                                         && i + 1 == bubbles.len()

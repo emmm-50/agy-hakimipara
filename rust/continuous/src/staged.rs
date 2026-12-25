@@ -141,6 +141,10 @@ fn response(input: &mut Value, id: &str, status: &str, turn: Value) -> Value {
     output
 }
 
+pub(crate) fn read_media(input: Value, flight: &mut Flight) -> Option<Output> {
+    tools::tool(input, flight, None).ok()
+}
+
 fn prepare(
     mut input: Value,
     now: i64,

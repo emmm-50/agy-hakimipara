@@ -66,13 +66,13 @@ impl Settings {
             let key: String = db(row.get(1))?;
             let flag = match kind.as_str() {
                 "card" | "role" | "history" | "mode" => "canManageRoles",
-                "wake" => "canSetWakeConfig",
+                "wake" | "preset" => "canSetWakeConfig",
                 "prompt" => "canManageInitialPrompts",
                 k if HINTS.contains(&k) => "canSetWakeConfig",
                 _ => return Err(FAILED),
             };
             let global = matches!(kind.as_str(), "card" | "history")
-                || (matches!(kind.as_str(), "role" | "mode" | "wake") && key.is_empty());
+                || (matches!(kind.as_str(), "role" | "mode" | "wake" | "preset") && key.is_empty());
             if !authorized(config, flag) || (!global && !scope_allowed(config, &key, flag)) {
                 continue;
             }
@@ -90,6 +90,22 @@ impl Settings {
                         Some("silent") => true,
                         Some("active") => false,
                         _ => return Err(FAILED),
+                    }
+                }
+                "preset" => {
+                    if let Some(raw) = text.filter(|_| {
+                        config["policy"]["tools"]["setWakeConfig"] != false
+                            && config["policy"]["socialV2"]["tools"]["setWakeConfig"] != false
+                    }) {
+                        let saved: Value = serde_json::from_str(&raw).map_err(|_| FAILED)?;
+                        let mut patch = saved["socialV2"].clone();
+                        if !patch.is_object() {
+                            return Err(FAILED);
+                        }
+                        patch["maxConcurrentTurns"] = saved["maxConcurrentTurns"].clone();
+                        let mut clean = super::social::validated(&self.base, &json!({}), &patch)?;
+                        let max = clean.as_object_mut().unwrap().remove("maxConcurrentTurns");
+                        self.preset = json!({"savedAt":saved["savedAt"].as_i64().ok_or(FAILED)?,"maxConcurrentTurns":max,"socialV2":clean});
                     }
                 }
                 "wake" => {
@@ -220,6 +236,13 @@ impl Settings {
                 0,
                 0,
             )?,
+            "/api/socialV2/custom-preset" => {
+                let saved = self.preset.is_object().then(|| self.preset.to_string());
+                write("preset", "", saved.as_deref(), 0, 0)?;
+                if body["action"] == "apply" {
+                    write("wake", "", Some(&self.global.to_string()), 0, 0)?;
+                }
+            }
             "/api/socialV2/config" => write("wake", "", Some(&self.global.to_string()), 0, 0)?,
             "/api/socialV2/initial-prompt" => {
                 if let Some((s, c, u)) = self.prompts.get(key) {

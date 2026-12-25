@@ -368,6 +368,8 @@ impl<'a> Runtime<'a> {
                     "/api/whitelist"
                         | "/api/permissions"
                         | "/api/role-mode"
+                        | "/api/socialV2/activity"
+                        | "/api/socialV2/custom-preset"
                         | "/api/socialV2/config"
                 )
             );
@@ -391,7 +393,6 @@ impl<'a> Runtime<'a> {
             return Ok(());
         }
         let key = self.host.bound_key(&id).map(str::to_owned);
-        req["now"] = now.into();
         let check = rpc.is_some()
             && self.platform.is_some()
             && (req["request"]["path"] == "/api/onebot/contacts"
@@ -400,6 +401,23 @@ impl<'a> Runtime<'a> {
                     Some("qq_get_message_detail" | "qq_get_message_images" | "qq_get_forward_msg")
                 ));
         let original = check.then(|| req.clone());
+        req["now"] = now.into();
+        if op == "toolCall" && resolved.is_some() {
+            let (plan, reply) = resolved.unwrap();
+            let current = self.host.recheck_media(&req, now).unwrap_or_default();
+            let result = resolve::finish(&plan, &current, &reply, &[]);
+            if let Some(tx) = rpc {
+                let _ = tx.try_send(Ok(result.to_string()));
+            }
+            if let Some(key) = key {
+                self.publish(&key, "tool_result", now, None);
+            }
+            return Ok(());
+        }
+        let inline = self
+            .platform
+            .as_ref()
+            .and_then(|p| p.stage_inline(&mut req));
         let view = (op == "console"
             && req["request"]["method"] == "GET"
             && req["request"]["path"]
@@ -424,6 +442,9 @@ impl<'a> Runtime<'a> {
                 return output(&json!({"ok":false,"error":error}).to_string());
             }
         };
+        if let Some(p) = &self.platform {
+            p.commit_inline(inline, &out.result);
+        }
         if let (Some(request), Some(mut status)) = (view, out.console_status.take()) {
             let config = json!({"permissions":self.config["permissions"],"policy":self.config["policy"],"__overviewKeys":self.host.overview_keys(&request)});
             if status["ok"] == true {
@@ -463,6 +484,9 @@ impl<'a> Runtime<'a> {
                 {
                     out.result = json!({"ok":false,"error":"platform_busy"}).to_string();
                 } else {
+                    if let Some(k) = key.as_deref() {
+                        self.publish(k, "tool_call", now, None);
+                    }
                     self.queries.insert(
                         id,
                         Query {

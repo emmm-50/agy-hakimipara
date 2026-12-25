@@ -248,6 +248,11 @@ fn read(owner: &Shared, cancel: &Cancel, plan: &Value) -> Result<Value> {
             )
         }
         Some("images" | "detail") => {
+            if plan["kind"] == "images" {
+                if let Some(data) = super::inline::images(owner, plan) {
+                    return Ok(data);
+                }
+            }
             let id = number(&plan["messageId"]).ok_or("invalid_message_id")?;
             let data = fetch(owner, cancel, "get_msg", json!({"message_id":id}))?;
             if number(&data["message_id"]) != Some(id)

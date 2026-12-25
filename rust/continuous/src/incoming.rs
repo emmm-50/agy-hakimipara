@@ -204,6 +204,11 @@ fn enqueue(input: &mut Value, stored: bool) -> Value {
     let Some((reason, direct, post_mute, batch)) = route_stored(input, stored) else {
         return dispatch::empty("ignored");
     };
+    if input["_hostEnqueue"] == true {
+        if let Some(plan) = crate::repeat::observe(input, reason.as_deref()) {
+            return plan;
+        }
+    }
     apply_route(&mut input["st"], reason.as_deref(), post_mute, &batch);
     let judge = reason
         .as_deref()

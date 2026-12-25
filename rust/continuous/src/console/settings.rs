@@ -1,6 +1,7 @@
 //! Host-local cards and per-session operator notes. Only the explicitly
 //! enabled session owner supplies a connection for saving console edits.
 mod snapshots;
+mod social;
 mod store;
 mod wake;
 use crate::{history_store::valid_scope, js::js_trim};
@@ -11,6 +12,9 @@ use std::collections::BTreeMap;
 pub(crate) struct Settings {
     persist: bool,
     global: Value,
+    base: Value,
+    preset: Value,
+    force_sync: bool,
     snapshots: BTreeMap<String, Vec<snapshots::Snapshot>>,
     silent: bool,
     inject_every: u64,
@@ -72,6 +76,7 @@ impl Settings {
     fn new(config: &Value) -> Result<Self> {
         let mut settings = Self {
             global: json!({}),
+            base: social::initial(config),
             silent: config["roleMode"] == "silent" || config["roleState"]["mode"] == "silent",
             inject_every: config["role"]["injectEveryNWakes"]
                 .as_u64()
@@ -143,7 +148,10 @@ impl Settings {
     // Only candidates for the host's current-policy filter. A saved
     // override can predate the first message for a conversation.
     pub(crate) fn scoped_keys(&self) -> impl Iterator<Item = &String> {
-        self.overrides.keys().chain(self.hints.keys())
+        self.overrides
+            .keys()
+            .chain(self.hints.keys())
+            .chain(self.prompts.keys())
     }
 
     fn existing<'a>(&self, v: &'a Value) -> Result<&'a str> {
@@ -208,6 +216,7 @@ impl Settings {
         matches!(
             path,
             "/api/socialV2/config"
+                | "/api/socialV2/custom-preset"
                 | "/api/role"
                 | "/api/role-mode"
                 | "/api/socialV2/initial-prompt"
@@ -219,7 +228,7 @@ impl Settings {
         let key = input["key"].as_str().ok_or("invalid_key")?;
         let permission = match path {
             "/api/socialV2/config" if method == "GET" => "canReadStatus",
-            "/api/socialV2/config" => "canSetWakeConfig",
+            "/api/socialV2/config" | "/api/socialV2/custom-preset" => "canSetWakeConfig",
             "/api/socialV2/initial-prompt" => "canManageInitialPrompts",
             "/api/socialV2/session-hints" => "canSetWakeConfig",
             _ => "canManageRoles",
@@ -238,6 +247,14 @@ impl Settings {
             {
                 return Err("console_denied");
             }
+        }
+        if path == "/api/socialV2/custom-preset" {
+            if input["policy"]["tools"]["setWakeConfig"] == false
+                || input["policy"]["socialV2"]["tools"]["setWakeConfig"] == false
+            {
+                return Err("console_denied");
+            }
+            return self.preset(input, method, args);
         }
         if path == "/api/socialV2/config" {
             return self.social_config(input, method, args);
@@ -278,6 +295,7 @@ impl Settings {
         }
         if path == "/api/socialV2/initial-prompt" && method == "GET" && key.is_empty() {
             let mut entries:Vec<_>=self.prompts.iter().filter(|(scope,_)|{
+                if input["authorizedPromptKeys"].as_array().is_some_and(|keys|!keys.iter().any(|k|k==scope.as_str())){return false;}
                 let mut req=json!({"op":"console","key":scope,"policy":input["policy"]});
                 crate::session_policy::apply(&mut req,&mut None)
             }).map(|(scope,(text,c,u))|json!({"key":scope,"createdAt":c,"updatedAt":u,"chars":text.encode_utf16().count(),"preview":snapshots::preview(text)})).collect();

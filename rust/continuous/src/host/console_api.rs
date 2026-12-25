@@ -27,6 +27,13 @@ impl Host {
         if !key.is_empty() && !crate::session_policy::apply(&mut input, &mut None) {
             return Err("console_denied");
         }
+        if key.is_empty() && req["path"] == "/api/socialV2/initial-prompt" {
+            input["authorizedPromptKeys"] = json!(self
+                .settings
+                .scoped_keys()
+                .filter(|k| self.allowed(k))
+                .collect::<Vec<_>>());
+        }
         input["request"] = req.clone();
         Ok(input)
     }
@@ -172,7 +179,13 @@ impl Host {
             .iter()
             .filter(|k| self.sessions.flight(k).is_some())
             .collect::<Vec<_>>());
+        if path == "/api/session/reset" && self.commands.busy(&key) {
+            return Err("session_busy");
+        }
         if path == "/api/socialV2/reset" {
+            if keys.iter().any(|k| self.commands.busy(k)) {
+                return Err("session_busy");
+            }
             if !post
                 || input["canResetSession"] != true
                 || input["policy"]["canResetSession"] == false
@@ -274,12 +287,27 @@ impl Host {
                     | "/api/tokens/recent"
             );
         if !aggregate {
-            if let Some(out) = self
+            if let Some(mut out) = self
                 .settings
                 .dispatch_request(&input, self.sessions.persistent_db())
             {
                 if post && out["ok"] == true {
                     self.due.clear();
+                    if path == "/api/socialV2/config"
+                        || path == "/api/socialV2/custom-preset" && out["action"] == "apply"
+                    {
+                        self.limit = self.settings.limit().unwrap_or(self.limit);
+                        let force = self.settings.take_force_sync();
+                        let fresh = self.request("", "console");
+                        let n = self
+                            .sessions
+                            .sync_wake(&keys, &fresh["wake"], force, self.now)
+                            .map_err(|_| "history_failed")?;
+                        out["forceSyncedCount"] = if force { n } else { 0 }.into();
+                        if !self.settings.enabled() {
+                            self.sessions.clear_schedules(&keys);
+                        }
+                    }
                 }
                 return Ok(out.to_string());
             }

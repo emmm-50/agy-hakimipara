@@ -37,6 +37,13 @@ pub(super) fn plan(req: &Value, result: &Value, keys: &[String]) -> Option<Value
                 && !result["info"]["messageId"].is_null()
                 && !result["info"]["seq"].is_null() =>
         {
+            let requested = result["messageId"].as_str()?;
+            let matches = |v: &Value| {
+                v == requested || v.as_i64().is_some_and(|n| n.to_string() == requested)
+            };
+            if matches(&result["info"]["seq"]) || !matches(&result["info"]["messageId"]) {
+                return None;
+            }
             json!({"kind":"detail","messageId":result["info"]["messageId"],"seq":result["info"]["seq"]})
         }
         _ => return None,
@@ -85,6 +92,10 @@ pub(super) fn finish(plan: &Value, current: &Value, reply: &Value, keys: &[Strin
             || current["info"]["seq"] != plan["seq"]
         {
             return denied();
+        }
+        // Never re-use the pre-request snapshot on a platform failure.
+        if reply["ok"] != true || !reply["text"].is_string() {
+            return current.clone();
         }
     } else if current["readPlan"] != plan["visible"] {
         return denied();

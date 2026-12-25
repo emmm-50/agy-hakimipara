@@ -1,6 +1,7 @@
 //! Offline owner of the trusted envelope and fair session dispatch. No real
 //! transport, background timer, credential, or CLI process is involved.
 mod access;
+mod commands;
 mod console_api;
 mod input;
 mod models;
@@ -106,6 +107,7 @@ pub struct Host {
     sessions: Sessions,
     models: models::Models,
     access: access::Access,
+    commands: commands::Commands,
     prepared: HashMap<String, u64>,
     settings: crate::console::Settings,
     activity: crate::console::Activity,
@@ -124,6 +126,7 @@ impl Host {
         Self {
             sessions,
             access: Default::default(),
+            commands: Default::default(),
             prepared: Default::default(),
             models: Default::default(),
             settings: Default::default(),
@@ -235,10 +238,24 @@ impl Host {
                 v["model"] = choice["model"].clone();
             }
         }
-        if v["roleState"]["mode"] == "silent" {
+        if op != "console" && v["roleState"]["mode"] == "silent" {
             v["canSendMessage"] = false.into();
         }
         v
+    }
+    // Recheck read-only visibility on asynchronous returns without logging
+    // a second tool call, committing a session or advancing the scheduler.
+    pub fn recheck_media(&self, request: &Value, now: i64) -> Option<Value> {
+        let id = request["turnId"].as_str()?;
+        let key = self.bound_key(id)?;
+        let mut v = self.request(key, "toolCall");
+        v.as_object_mut()?
+            .retain(|k, _| crate::tool_bridge::host_field(k));
+        v["turnId"] = id.into();
+        v["now"] = now.into();
+        v["tool"] = request["tool"].clone();
+        self.sessions
+            .recheck_media(crate::tool_bridge::project(&v).ok()?, key, now)
     }
     pub fn model_permissions(&self, key: &str) -> Value {
         let Some(f) = self.sessions.flight(key) else {
@@ -304,7 +321,7 @@ impl Host {
                 self.models = models::Models::open(&v["config"], self.sessions.persistent_db())?;
                 self.access = access;
                 self.settings = settings;
-                self.limit = limit;
+                self.limit = self.settings.limit().unwrap_or(limit);
                 self.config = v["config"].take();
                 self.due.clear();
                 out.result = json!({"maxConcurrentTurns":self.limit}).to_string();
@@ -316,6 +333,11 @@ impl Host {
                     self.request(&key, if op == "message" { "enqueue" } else { "notice" });
                 req["event"] = v["event"].take();
                 req["normalizeEvent"] = true.into();
+                if op == "message" && self.operator_message(&req, &key, db, &mut out)? {
+                    self.pump(db, &mut out)?;
+                    return Ok(out);
+                }
+                req["_hostEnqueue"] = (op == "message").into();
                 let previous = self.sessions.flight(&key).map(|f| f.id().to_owned());
                 let r = self.call(req, db)?;
                 self.access.record(&key, &r.value["dispatch"]);
@@ -325,10 +347,16 @@ impl Host {
                 if r.value.get("error").is_none() {
                     self.due.remove(&key);
                     if !self.keys.contains(&key) {
-                        self.keys.push_back(key);
+                        self.keys.push_back(key.clone());
                     }
                 }
-                out.result = r.encoded;
+                if r.value["dispatch"]["action"] == "repeat" {
+                    self.immediate(&key, "repeat", &r.value["dispatch"], &mut out)?;
+                } else if r.value["action"] == "template" {
+                    self.immediate(&key, "template", &r.value, &mut out)?;
+                } else {
+                    out.result = r.encoded;
+                }
             }
             "console" => {
                 let read = v["request"]["method"] == "GET";
@@ -351,6 +379,9 @@ impl Host {
         out: &mut Output,
     ) -> Result<()> {
         let id = v["turnId"].as_str().ok_or("invalid_turn")?.to_owned();
+        if op == "confirm" && id.starts_with("local-") {
+            return self.confirm_immediate(&id, &v, db, out);
+        }
         let key = self
             .keys
             .iter()
@@ -465,6 +496,7 @@ impl Host {
         Ok(())
     }
     fn pump(&mut self, db: Option<&Connection>, out: &mut Output) -> Result<()> {
+        self.commands.expire(self.now, out);
         let mut running = 0usize;
         // Release leases first so a later key in the rotation cannot hold a
         // stale slot while a different key is already due.
@@ -520,7 +552,7 @@ impl Host {
         // Move only dispatched keys to the tail. A hot first key cannot take
         // the next freed slot from a ready peer.
         for key in self.keys.clone() {
-            if self.sessions.flight(&key).is_some() {
+            if self.sessions.flight(&key).is_some() || self.commands.busy(&key) {
                 continue;
             }
             if let Some(cached) = self.due.get(&key) {

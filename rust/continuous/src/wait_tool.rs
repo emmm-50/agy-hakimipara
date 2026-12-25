@@ -325,19 +325,22 @@ fn detail(input: &Value) -> Value {
         return fail("invalid_message_id");
     }
     let st = &input["st"];
-    let matches_id = |m: &Value| {
-        ["seq", "messageId"]
-            .iter()
-            .any(|&k| !m[k].is_null() && js_to_string(&m[k]) == id)
+    let matches_id = |m: &Value, k: &str| {
+        m["recalled"] != true
+            && m["isRecalled"] != true
+            && !m[k].is_null()
+            && js_to_string(&m[k]) == id
     };
-    let found = session_tools::visible_recent(st, input["canReadUnread"] == true)
-        .into_iter()
-        .find(|m| m["recalled"] != true && m["isRecalled"] != true && matches_id(m));
+    let visible = session_tools::visible_recent(st, input["canReadUnread"] == true);
+    let found = visible
+        .iter()
+        .find(|m| matches_id(m, "seq"))
+        .or_else(|| visible.iter().find(|m| matches_id(m, "messageId")));
     let info=found.map(|m|{
         let text=["text","plain"].iter().map(|&k|&m[k]).find(|v|js_truthy(v)).map(js_to_string).unwrap_or_default();
         let units:Vec<_>=text.encode_utf16().take(200).collect();
         json!({"sender":m["sender"],"text":String::from_utf16_lossy(&units),"textTruncated":units.len()>=200,
-               "userId":m["userId"],"messageId":m["messageId"],"seq":m["seq"]})
+               "userId":m["userId"],"messageId":m["messageId"],"seq":m["seq"],"forwardIds":if input["canReadForward"]==true{m["forwardIds"].clone()}else{json!([])},"hasForward":input["canReadForward"]==true&&m["forwardIds"].as_array().is_some_and(|a|!a.is_empty())})
     });
     json!({"ok":true,"key":input["key"],"messageId":id,"info":info})
 }

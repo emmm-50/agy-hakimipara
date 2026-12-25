@@ -235,6 +235,7 @@ fn welcome(input: &mut Value, own: Option<&str>, reserved: bool) -> Option<Value
         .get("groupWelcome")
         .unwrap_or(&input["groupWelcome"]);
     if cfg["enabled"] != true
+        || uid == "0"
         || Some(uid.as_str()) == own
         || js_truthy(&input["muted"])
         || input["roleState"]["mode"] == "silent"
@@ -252,6 +253,17 @@ fn welcome(input: &mut Value, own: Option<&str>, reserved: bool) -> Option<Value
         return None;
     }
     let mut name = speaker::sanitize_display_name(input.get("nickname"));
+    if name.is_empty() && input["canReadRecent"] == true {
+        name = crate::session_tools::visible_recent(&input["st"], input["canReadUnread"] == true)
+            .into_iter()
+            .rev()
+            .filter(|m| {
+                m["isSelf"] != true && m["recalled"] != true && js_to_string(&m["userId"]) == uid
+            })
+            .map(|m| speaker::sanitize_display_name(m.get("sender")))
+            .find(|s| !s.is_empty() && s != &uid)
+            .unwrap_or_default();
+    }
     if name.is_empty() {
         name = format!("QQ {uid}");
     }
@@ -262,22 +274,33 @@ fn welcome(input: &mut Value, own: Option<&str>, reserved: bool) -> Option<Value
         .filter(|s| !s.is_empty())
         .unwrap_or("欢迎 {name} 进群玩呀~");
     let preview = (!ai).then(|| template(&clip(text), &name, &uid));
-    input["st"]["lastWelcomeAt"] = num_json(now);
     if let Some(text) = preview {
-        if input["send"]["contentGuard"] == true && crate::content_guard::sensitive(&text) {
-            return None;
-        }
-        if input["canSendMessage"] == false
-            || input["canAtMention"] == false
+        if input["canGroupWelcome"] != true
+            || input["canSendMessage"] != true
+            || input["canAtMention"] != true
+            || input["auditAllowed"] != true
+            || input["send"]["auditAllowed"] == false
             || js_truthy(&input["paused"])
+            || js_truthy(&input["st"]["notInGroup"])
+            || crate::content_guard::sensitive(&text)
+            || text.to_ascii_lowercase().contains("[cq:")
         {
             return None;
         }
-        return Some(json!({"action":"template","userId":uid,"text":text}));
+        let record = format!("@{name} {text}");
+        if crate::content_guard::sensitive(&record) {
+            return None;
+        }
+        input["st"]["lastWelcomeAt"] = num_json(now);
+        return Some(
+            json!({"action":"template","userId":uid,"text":text,"recordText":record,
+            "segments":[{"type":"at","data":{"qq":uid}},{"type":"text","data":{"text":format!(" {text}")}}]}),
+        );
     }
     if !reserved || js_truthy(&input["paused"]) {
         return None;
     }
+    input["st"]["lastWelcomeAt"] = num_json(now);
     let msg = json!({"sender":"系统","userId":uid,"text":format!("[新人入群] {name} ({uid}) 刚刚加入了群聊"),
          "quoteTargetIsSelf":false,"isOwner":false,"ownerLabel":""});
     append(input, msg, Some("group_increase"))

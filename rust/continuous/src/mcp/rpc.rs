@@ -177,6 +177,14 @@ fn tool_reply(name: &str, raw: &str) -> Value {
         }
         return text(&summary, false);
     }
+    if fields.contains_key("readPlan") {
+        let mut fields = fields;
+        fields.remove("readPlan");
+        return text(
+            &model_json(&serde_json::to_string(&fields).unwrap_or_default()),
+            failed,
+        );
+    }
     text(&model_json(raw), failed)
 }
 

@@ -1,10 +1,10 @@
 //! Console edits are a narrow overlay. The owner still supplies the policy,
 //! permission switches, limits, and all other execution configuration.
-use super::{Result, Settings, HINTS};
+use super::{Result, Settings};
 use crate::{content_guard::sensitive, js::num_json};
 use serde_json::{json, Value};
 
-fn normalize(k: &str, v: &Value) -> Result<Value> {
+pub(super) fn normalize(k: &str, v: &Value) -> Result<Value> {
     const INVALID: &str = "invalid_wake_config";
     match k {
         "defaultMode" if v == "diving" || v == "active" => Ok(v.clone()),
@@ -60,87 +60,30 @@ fn normalize(k: &str, v: &Value) -> Result<Value> {
 
 impl Settings {
     pub(crate) fn enabled(&self) -> bool {
-        self.global["enabled"] != false
+        self.global["enabled"] != false && self.base["enabled"] != false
     }
-
     pub(super) fn apply_global(&self, input: &mut Value) {
-        if let Some(overlay) = self.global["wake"].as_object() {
-            for (k, v) in overlay {
-                input["wake"][k] = v.clone();
-            }
-            if !overlay.is_empty() {
-                input["refreshWakeDefaults"] = true.into();
-            }
+        self.apply_sections(input);
+        if self.global["wake"].is_object() {
+            input["refreshWakeDefaults"] = true.into();
         }
         if input["op"] != "console" && !self.enabled() {
             input["enabled"] = false.into();
         }
     }
 
-    pub(super) fn update_global(&mut self, body: &Value) -> Result<Vec<String>> {
-        let Some(fields) = body.as_object() else {
-            return Err("invalid_social_config");
-        };
-        let mut next = self.global.clone();
-        let mut skipped = Vec::new();
-        let mut changed = false;
-        for (k, v) in fields {
-            match k.as_str() {
-                "enabled" if v.is_boolean() => {
-                    next[k] = v.clone();
-                    changed = true;
-                }
-                "wake" if v.is_object() => {
-                    for (field, value) in v.as_object().unwrap() {
-                        match field.as_str() {
-                            "recommendedDefaultInfinite"
-                            | "recommendedSleepMinMs"
-                            | "recommendedSleepMaxMs"
-                            | "sleepMinMs"
-                            | "sleepMaxMs"
-                            | "recommendedHint"
-                            | "maxWakeConfigReminders" => {
-                                skipped.push(format!("wake.{field}"));
-                            }
-                            _ => {
-                                next["wake"][field] = normalize(field, value)?;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                // saveV2Config sends a complete form. Only the supported
-                // wake fields are committed, with all other sections reported.
-                "agentPreset"
-                | "provideRecommendations"
-                | "maxConcurrentTurns"
-                | "autoReplyCheckMs"
-                | "tools"
-                | "send"
-                | "wait"
-                | "proactive"
-                | "sticker"
-                | "context"
-                | "feedback"
-                | "repeatChain"
-                | "longForward"
-                | "groupWelcome" => skipped.push(k.clone()),
-                _ => return Err("invalid_social_config"),
-            }
-        }
-        if !changed {
-            return Err("unsupported_social_config");
-        }
-        self.global = next;
-        Ok(skipped)
+    pub(super) fn update_global(&mut self, body: &Value) -> Result<()> {
+        self.global = super::social::validated(&self.base, &self.global, body)?;
+        self.force_sync = body["forceSyncSessions"] == true;
+        Ok(())
     }
+
     pub(super) fn social_config(
         &mut self,
         input: &Value,
         method: &str,
         body: &Value,
     ) -> Result<Value> {
-        let mut skipped = vec![];
         if method == "POST" {
             if input["key"] != ""
                 || input["policy"]["tools"]["setWakeConfig"] == false
@@ -148,37 +91,18 @@ impl Settings {
             {
                 return Err("console_denied");
             }
-            skipped = self.update_global(body)?;
+            self.update_global(body)?;
         } else if method != "GET" {
             return Err("unsupported_console_route");
         }
-        let mut wake = json!({"sessionHintOverrides":{}});
-        if let Some(base) = input["wake"].as_object() {
-            for (k, v) in base {
-                if let Ok(normal) = normalize(k, v) {
-                    wake[k] = normal;
-                }
-            }
-        }
-        if let Some(patch) = self.global["wake"].as_object() {
-            for (k, v) in patch {
-                wake[k] = v.clone();
-            }
-        }
-        for k in HINTS {
-            if wake[k].is_null() {
-                wake[k] = true.into();
-            }
-        }
+        let mut config = self.merged();
+        config.as_object_mut().unwrap().remove("maxConcurrentTurns");
+        config["wake"]["sessionHintOverrides"] = json!({});
         let key = input["key"].as_str().unwrap_or_default();
         if let Some(entry) = self.hints.get(key) {
-            wake["sessionHintOverrides"][key] = entry.clone();
+            config["wake"]["sessionHintOverrides"][key] = entry.clone();
         }
-        let enabled = self.enabled()
-            && input["policy"]["enabled"] != false
-            && input["policy"]["socialV2"]["enabled"] != false;
-        Ok(
-            json!({"ok":true,"config":{"enabled":enabled,"wake":wake},"partial":true,"unsupportedFields":skipped}),
-        )
+        config["customPreset"] = self.preset.clone();
+        Ok(json!({"ok":true,"config":config,"maxConcurrentTurns":self.limit()}))
     }
 }
