@@ -49,6 +49,7 @@ mod shared;
 mod speaker;
 mod staged;
 mod stream;
+mod tool_bridge;
 mod usage_records;
 mod view;
 

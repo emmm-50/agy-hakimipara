@@ -155,6 +155,12 @@ impl Sessions {
         mut input: Value,
         db: Option<&rusqlite::Connection>,
     ) -> serde_json::Result<String> {
+        if input["op"] == "toolCall" {
+            input = match crate::tool_bridge::project(&input) {
+                Ok(projected) => projected,
+                Err(code) => return reject(&code),
+            };
+        }
         let owner = self.owner.as_ref().map(|(db, _)| db);
         let db = owner.or(db);
         let notice = crate::notice::handles(input["op"].as_str().unwrap_or_default());

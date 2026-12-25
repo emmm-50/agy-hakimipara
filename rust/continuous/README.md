@@ -2,6 +2,15 @@
 
 上层只能提供已获授权的合成输入。默认只读写标准输入输出，可显式启用隔离历史库和会话持久化，不启动服务，不连接真实会话。
 
+## 当前入口与边界
+
+- 无参数时适合逐条回放快照、message、event 和 incoming。每条由调用方提供状态。
+- `--sessions` 由进程按会话保存状态。普通分阶段流程为 enqueue → fire 或 tick → prepare → 可选工具操作与 cliStream → complete → 有待发候选时 confirm。工具发送单独调用 confirmSend。时间、授权、模型结果和实际发送结果都来自可信上层。
+- `--history-db 文件名` 只打开构建副本下的隔离历史库。与 `--sessions` 合用可显式启用事实、共享记忆和用量接口。需要跨进程恢复会话时再加 `--persist-sessions`。活动回合、工具授权和计时器不恢复。
+- 已做本机合成输入验证。未替换 Node 默认后端，未注册 MCP 服务、连接消息平台或模型、实际投递消息、读取生产存储或自动启动调度。工具名映射只接收上层传来的参数。回复候选和发送计划均不构成发送证明。尚需真实宿主接入授权、外部执行与结果回传后才能验证生产链路。
+
+## 构建
+
 从独立副本根目录构建。本机隔离目录已缓存 x86_64 Linux 所需依赖。包有自己的锁文件，复用上层 Rust 核心，不加载 Node 或连接服务。
 
 ```sh
@@ -73,7 +82,7 @@
 
 响应含 `stored`、`st`、`seenMessageIds`、`related`、`turn`。重复或无效输入返回 `stored=false`。暂停、群禁言或首次仅 @全体时仍可入队，`turn` 为 null。普通首次唤醒可返回 `bootstrap`。进入事件计算后，`turn` 为上述 `event` 响应，静默拦截看 `turn.result.blocked`。
 
-后续离线回放可把 `st` 传给同一会话，把 `seenMessageIds` 按处理顺序传给下一条输入。每轮另传新事件、时间、随机值和确认结果。入队会应用 `context.unreadLimit` 和 `context.recentLimit`。确认直出后追加自己的近期记录并再次执行近期淘汰。可选的 `turn.sentMessageIds` 数组按下标逐一对应 `turn.sentMessages` 中的已确认文本。缺少回传 ID 时原位填 null，该条近期记录省略 `messageId`。`**[SILENT]**` 转纯文本后可按连续水位标读，工具已发会阻止重复直出。进程不执行工具，也不补写工具本身引起的外部状态变化。
+后续离线回放可把 `st` 传给同一会话，把 `seenMessageIds` 按处理顺序传给下一条输入。每轮另传新事件、时间、随机值和确认结果。入队会应用 `context.unreadLimit` 和 `context.recentLimit`。确认直出后追加自己的近期记录并再次执行近期淘汰。可选的 `turn.sentMessageIds` 数组按下标逐一对应 `turn.sentMessages` 中的已确认文本。缺少回传 ID 时原位填 null，该条近期记录省略 `messageId`。`**[SILENT]**` 转纯文本后可按连续水位标读，工具已发会阻止重复直出。无状态入口不执行外部工具，也不补写外部状态变化。
 
 这里仅回放内存中的普通分支。延迟和收尾建议不等于调度已执行。外部网关、模型调用、真实发送、持久化、求真、跟风复读与跑团等特殊流程均不在此入口内。
 
@@ -103,7 +112,7 @@
 - `rotatedReason` 非空时忽略旧轮展示记录；具有读取近期历史权限且有快照时才补前情，`carryoverMaxMessages` 默认 14 条，最多 40 条。只读近期历史时按序号和消息 ID 排除重叠未读。补入序号记录在 `packet.carryoverSeqs`，只更新展示历史，不授权已读。
 - `delivered=false` 可预览，但不写入新增记忆行和展示记录。实际回放中，轮转补入序号 24、23，关闭未读权限后水位仍为 24。与原函数比对了话题、想法过期、成员排序、轮转摘要与续聊去重。未提供 `contextRequest` 的 28 个快照和消息输入仍与原 JS 一致。
 
-### 权限与分段
+### 无状态入口的权限与分段
 
 - `contextRequest.sharedEntries` 是调用方提供的已规范化合成账本，配置在 `sharedConfig`。群会话只选公开条目，只有 `private:<ownerQQ>` 才允许主人条目。`isOwner` 不能提升会话权限。只要提供了 `sharedEntries`，即使数组为空、配置关闭或没有可见条目，也不会回退到预格式化的 `sharedMemory`。未提供数组时，调用方须已对预格式化文本完成授权过滤。
 - `groupEntries` 仅在首轮私聊按 `allowedGroupIds` 白名单选取。主人身份由会话键和根部 `ownerQQ` 判断。普通好友须有本人发言，仅引入本人消息与紧接的助手回复等原规则允许内容。关闭 `context.privateReadGroupMemory` 或不提供白名单时不加入跨群摘要。
@@ -214,3 +223,24 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 ## 隔离用量记录
 
 启用历史库后，prepare 可选择 recordUsage=true，用 turnId 在 complete 记录一次，confirm 不重复计算。incoming 和 deliver 的单次调用需另给正整数 usageTurn 去重。usageSummary、usageSeries、usageRecent、usageTurns 查询仅限当前 key，需 canReadUsage=true，回合内另需同 turnId 与准备时授权。仅保留规范化计数、已知模型名和可选审计数字，不计算价格。合成 12 未缓存、3 缓存命中、2 缓存写入和 5 输出合计 22，推理用量不重复累加；追认后仍为 1 轮，异群为 0。
+
+
+## 原工具名映射
+
+`--sessions` 下使用 `op="toolCall"`。可信上层提供 key、turnId、now、对应 can* 权限及需要的审核结果。工具只能提供 `tool.name` 和 `tool.arguments`。等待工具映射到 begin，后续由宿主用 waitForMessages 的 poll 或 cancel 推进。确认发送必须使用宿主的 confirmSend。
+
+| 工具名 | 会话操作 |
+| --- | --- |
+| qq_get_unread_messages | getUnread |
+| qq_get_recent_messages | getRecent |
+| qq_mark_read | markRead |
+| qq_set_wake_config | setWakeConfig |
+| qq_send_message | sendMessage |
+| qq_wait_for_messages | waitForMessages |
+| qq_get_my_recent_messages | getMyRecent |
+| qq_get_message_detail | getMessageDetail |
+| qq_memory_append | appendMemory |
+| qq_memory_query | getMemory |
+| qq_memory_remove | removeMemory |
+
+以上 11 项用合成事件通过同一 JSONL 入口验证，响应均不带内部 st。跨会话 key、工具参数内篡改权限及未知工具名均被拒绝。未映射的操作不会回退为任意会话命令。
