@@ -3,6 +3,7 @@ pub(crate) use activity::Activity;
 // Reserved2 console adapter. Authorization, conversation and clock come
 // from the host. No request field is merged into the session envelope.
 mod control;
+pub(crate) mod memory_admin;
 pub(crate) use control::{guard, guard_config};
 mod settings;
 pub(crate) use settings::Settings;
@@ -56,6 +57,9 @@ pub(crate) fn params(input: &Value) -> Result<(&str, &str, &Value), &'static str
 
 pub(crate) fn project(input: &Value) -> Result<Value, &'static str> {
     let (method, path, args) = params(input)?;
+    if let Some(result) = memory_admin::project(input) {
+        return result;
+    }
     // Literal field names below are the only request data that may cross
     // into a session operation. Unknown paths never fall back to raw ops.
     let (op, permission, fields): (&str, &str, &[&str]) = match (method, path) {

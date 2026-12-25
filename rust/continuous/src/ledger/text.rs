@@ -1,7 +1,7 @@
 //! Match shared-memory.js cleanText before deduplication.
 use crate::js::js_trim;
 
-pub(super) fn clean(raw: &str, untrusted: bool) -> String {
+pub(crate) fn clean(raw: &str, untrusted: bool) -> String {
     let mut text = raw
         .split(|c: char| {
             c.is_ascii_control() || c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())

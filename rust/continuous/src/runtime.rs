@@ -191,6 +191,15 @@ impl<'a> Runtime<'a> {
             cfg["onebot"]["_auth"] = value.trim_end_matches('\n').into();
         }
         init["now"] = now.into();
+        if cfg["model"].is_object() {
+            init["config"]["model"] = cfg["model"]
+                .get("model")
+                .cloned()
+                .unwrap_or(json!("gemini-3.8-flash-medium"));
+            if let Some(level) = cfg["model"].get("effort") {
+                init["config"]["effort"] = level.clone();
+            }
+        }
         let config = init["config"].clone();
         host.dispatch(init, db)?;
         let dir = Workspace::create()?;
@@ -284,7 +293,7 @@ impl<'a> Runtime<'a> {
                 }
                 Some("model") => {
                     if let Some(m) = &mut self.pool {
-                        if m.start(e, &self.config["permissions"]).is_err() {
+                        if m.start(e, &self.host.model_permissions(key)).is_err() {
                             m.cancel(id);
                             self.queue.push_back(Event::Internal(
                                 json!({"op":"fail","kind":"failed","turnId":id}),
@@ -324,7 +333,25 @@ impl<'a> Runtime<'a> {
         };
         let id = req["turnId"].as_str().unwrap_or_default().to_owned();
         let op = req["op"].as_str().unwrap_or_default().to_owned();
+        if op == "configure" {
+            if let Some(pool) = &self.pool {
+                let info = pool.info();
+                req["config"]["model"] = info["model"].clone();
+                req["config"]["effort"] = info["effort"].clone();
+            }
+        }
         let configure = (op == "configure").then(|| req["config"].clone());
+        let policy_change = op == "console"
+            && req["request"]["method"] == "POST"
+            && matches!(
+                req["request"]["path"].as_str(),
+                Some(
+                    "/api/whitelist"
+                        | "/api/permissions"
+                        | "/api/role-mode"
+                        | "/api/socialV2/config"
+                )
+            );
         // A configured transport owns its result channel. Only an unbound
         // adapter can be driven manually by the trusted JSONL harness.
         if external
@@ -393,10 +420,15 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
-        if let Some(cfg) = configure {
+        if configure.is_some() || policy_change {
+            if let Some(pool) = &mut self.pool {
+                pool.refresh(&self.host);
+            }
             if let Some(c) = &self.console {
                 c.revoke();
             }
+        }
+        if let Some(cfg) = configure {
             self.config = cfg;
         }
         if let Some(key) = key {

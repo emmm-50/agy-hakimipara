@@ -188,6 +188,7 @@ pub(super) struct Pool {
     dir: PathBuf,
     workers: HashMap<String, Worker>,
     conversations: HashMap<String, String>,
+    selections: HashMap<String, (String, Option<String>)>,
     homes: HashMap<String, PathBuf>,
     model: String,
     effort: Option<String>,
@@ -245,6 +246,7 @@ impl Pool {
             dir: dir.into(),
             workers: HashMap::new(),
             conversations: HashMap::new(),
+            selections: HashMap::new(),
             homes: HashMap::new(),
             model: model.into(),
             effort,
@@ -335,8 +337,9 @@ impl Pool {
         if self.stream {
             cmd.args(["--input-format", "stream-json"]);
         }
-        cmd.args(["--output-format", "stream-json", "--model", &self.model]);
-        if let Some(effort) = &self.effort {
+        let (model, effort) = &self.selections[key];
+        cmd.args(["--output-format", "stream-json", "--model", model]);
+        if let Some(effort) = effort {
             cmd.args(["--effort", effort]);
         }
         if let Some(conv) = self.conversations.get(key) {
@@ -407,9 +410,29 @@ impl Pool {
     pub fn start(&mut self, e: &HostEffect, permissions: &Value) -> Result<()> {
         let key = e.value["key"].as_str().ok_or("invalid_scope")?;
         let id = e.value["turnId"].as_str().ok_or("invalid_turn")?;
-        if e.reset {
+        let name = e.value["model"].as_str().unwrap_or(&self.model);
+        let level = if matches!(
+            name.rsplit('-').next(),
+            Some("low" | "medium" | "high" | "xhigh" | "max")
+        ) {
+            None
+        } else {
+            e.value["effort"]
+                .as_str()
+                .or(self.effort.as_deref())
+                .filter(|s| *s != "none")
+                .map(str::to_owned)
+        };
+        let selection = (name.to_owned(), level);
+        if e.reset
+            || self
+                .selections
+                .get(key)
+                .is_some_and(|old| old != &selection)
+        {
             self.forget(key);
         }
+        self.selections.insert(key.into(), selection);
         let text = e.prompt(self.stream);
         if self.workers.get_mut(key).is_some_and(|w| {
             w.turn.is_some() || w.closed || !matches!(w.process.try_wait(), Ok(None))
@@ -449,6 +472,18 @@ impl Pool {
         self.workers.remove(key);
         self.conversations.remove(key);
         self.homes.remove(key);
+        self.selections.remove(key);
+    }
+    pub fn refresh(&mut self, host: &super::Host) {
+        for (key, w) in &self.workers {
+            if let (Some(id), Some(bridge)) = (&w.turn, &w.bridge) {
+                if host.bound_key(id) == Some(key.as_str()) {
+                    bridge.bind(id, &host.model_permissions(key));
+                } else {
+                    bridge.clear();
+                }
+            }
+        }
     }
     pub fn cancel(&mut self, id: &str) {
         self.workers.retain(|_, w| w.turn.as_deref() != Some(id));
@@ -505,6 +540,7 @@ impl Pool {
             return None;
         }
         let id = w.turn.clone()?;
+        let model = self.selections.get(&key)?.0.clone();
         let mut done = false;
         let event = match line {
             Line::Record(mut record, conversation) => {
@@ -527,7 +563,7 @@ impl Pool {
                     if usage.is_object() {
                         let current = hakimi_continuous::normalize_cli_usage(
                             usage,
-                            &Value::from(self.model.as_str()),
+                            &Value::from(model.as_str()),
                         );
                         let mut delta = json!({});
                         for (dest, src) in [
@@ -582,7 +618,7 @@ impl Pool {
             }
         }
         Some(
-            json!({"op":if done{"complete"}else{"cliStream"},"turnId":id,"turn":{"model":self.model,"cliEvents":[event]}}),
+            json!({"op":if done{"complete"}else{"cliStream"},"turnId":id,"turn":{"model":model,"cliEvents":[event]}}),
         )
     }
 }

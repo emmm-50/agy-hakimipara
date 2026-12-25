@@ -19,6 +19,15 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS session_facts_recent_v1 ON session_facts_v1(
           scope, archived, importance DESC, updated_at DESC
         );
+        CREATE TABLE IF NOT EXISTS session_group_v1(
+          scope TEXT PRIMARY KEY,summary TEXT NOT NULL,updated_at INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS session_recall_v1(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,speaker TEXT NOT NULL,
+          query TEXT NOT NULL,hits INTEGER NOT NULL,preview TEXT NOT NULL,created INTEGER NOT NULL,
+          profiles INTEGER NOT NULL,recent INTEGER NOT NULL,unread INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS session_recall_scope_v1 ON session_recall_v1(scope,id DESC);
         CREATE TABLE IF NOT EXISTS session_impressions_v1(
           scope TEXT NOT NULL, target TEXT NOT NULL, summary TEXT NOT NULL,
           PRIMARY KEY(scope,target)
@@ -169,8 +178,6 @@ pub(crate) fn inject(db: &Connection, input: &mut Value) -> Result<()> {
     if !facts && !(req["recallProfiles"] == true && input["canRecallProfiles"] == true) {
         return Ok(());
     }
-    let scope = text(&input["key"]);
-    let private = scope.starts_with("private:");
     let filtered = context::authorized_input(input);
     let st = &filtered["st"];
     let seq = safe_seq_i64(input.get("triggerSeq")).unwrap_or(0);
@@ -193,12 +200,37 @@ pub(crate) fn inject(db: &Connection, input: &mut Value) -> Result<()> {
                 .unwrap_or(&m["senderId"]))
         })
         .unwrap_or_default();
+    let (raw, hits) = prompt(db, input, &query, &owner)?;
+    if !raw.is_empty() {
+        crate::console::memory_admin::record(db, input, &query, &owner, &raw, hits)?;
+    }
+    input["contextRequest"]["sqliteMemory"] = raw.into();
+    Ok(())
+}
+
+// Both actual preparation and console preview pass independently authorized
+// inputs. This renderer never records a preview as a real recall.
+pub(crate) fn prompt(
+    db: &Connection,
+    input: &Value,
+    query: &str,
+    owner: &str,
+) -> Result<(String, usize)> {
+    let req = &input["contextRequest"];
+    let facts = req["recallFacts"] == true && input["canRecallFacts"] == true;
+    let scope = text(&input["key"]);
+    let private = scope.starts_with("private:");
     let rows = if facts {
-        rank::recall(db, input, &query, &owner, 4, req)?
+        rank::recall(db, input, query, owner, 4, req)?
     } else {
         vec![]
     };
     let mut lines = Vec::new();
+    if facts && !private {
+        if let Some(summary) = crate::console::memory_admin::group_summary(db, scope)? {
+            lines.push(format!("- [群摘要] {}", sanitize_str(&summary)));
+        }
+    }
     for row in rows {
         let id = text(&row["owner_uid"]);
         let tag = if private {
@@ -212,7 +244,7 @@ pub(crate) fn inject(db: &Connection, input: &mut Value) -> Result<()> {
         };
         lines.push(format!("- {tag}{}", sanitize_str(text(&row["content"]))));
     }
-    if let Some(profile) = crate::profiles::prompt(db, input, &owner)? {
+    if let Some(profile) = crate::profiles::prompt(db, input, owner)? {
         lines.push(profile);
     }
     if facts && !private && !owner.is_empty() {
@@ -248,6 +280,5 @@ pub(crate) fn inject(db: &Connection, input: &mut Value) -> Result<()> {
             raw.push('…');
         }
     }
-    input["contextRequest"]["sqliteMemory"] = raw.into();
-    Ok(())
+    Ok((raw, lines.len()))
 }

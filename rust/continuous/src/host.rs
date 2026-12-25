@@ -2,6 +2,7 @@
 //! transport, background timer, credential, or CLI process is involved.
 mod console_api;
 mod input;
+mod models;
 use crate::sessions::{Reply, Sessions};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -95,6 +96,7 @@ impl Output {
 
 pub struct Host {
     sessions: Sessions,
+    models: models::Models,
     settings: crate::console::Settings,
     activity: crate::console::Activity,
     config: Value,
@@ -111,6 +113,7 @@ impl Host {
     pub fn new(sessions: Sessions) -> Self {
         Self {
             sessions,
+            models: Default::default(),
             settings: Default::default(),
             activity: Default::default(),
             config: Value::Null,
@@ -216,6 +219,19 @@ impl Host {
         self.settings.inject(&mut v);
         v
     }
+    pub fn model_permissions(&self, key: &str) -> Value {
+        let Some(f) = self.sessions.flight(key) else {
+            return json!({});
+        };
+        let mut v = self.request(key, "toolCall");
+        if !crate::session_policy::apply(&mut v, &mut None) {
+            return json!({});
+        }
+        v.as_object_mut()
+            .unwrap()
+            .retain(|flag, grant| flag.starts_with("can") && *grant == true && f.granted(flag));
+        v
+    }
     fn allowed(&self, key: &str) -> bool {
         let mut req = self.request(key, "tick");
         crate::session_policy::apply(&mut req, &mut None) && !crate::incoming::paused(&req)
@@ -259,6 +275,7 @@ impl Host {
                 if v["config"]["send"]["contentGuard"] != false {
                     self.sessions.require_content_guard();
                 }
+                self.models = models::Models::open(&v["config"], self.sessions.persistent_db())?;
                 self.settings = settings;
                 self.limit = limit;
                 self.config = v["config"].take();
@@ -492,7 +509,12 @@ impl Host {
             if let Some(end) = r.value["expiresAt"].as_i64() {
                 out.due(end);
             }
-            out.effect(json!({"type":"model","key":key,"turnId":r.value["turnId"],"expiresAt":r.value["expiresAt"],"reason":r.value["turn"]["reason"],"text":r.value["turn"]["text"]}),&r);
+            let mut effect = json!({"type":"model","key":key,"turnId":r.value["turnId"],"expiresAt":r.value["expiresAt"],"reason":r.value["turn"]["reason"],"text":r.value["turn"]["text"]});
+            if let Some(choice) = self.models.selection(&key) {
+                effect["model"] = choice["model"].clone();
+                effect["effort"] = choice["reasoningEffort"].clone();
+            }
+            out.effect(effect, &r);
             self.keys.retain(|k| k != &key);
             self.keys.push_back(key);
         }

@@ -65,12 +65,14 @@ impl Settings {
             let kind: String = db(row.get(0))?;
             let key: String = db(row.get(1))?;
             let flag = match kind.as_str() {
-                "card" | "role" => "canManageRoles",
+                "card" | "role" | "history" | "mode" => "canManageRoles",
+                "wake" => "canSetWakeConfig",
                 "prompt" => "canManageInitialPrompts",
                 k if HINTS.contains(&k) => "canSetWakeConfig",
                 _ => return Err(FAILED),
             };
-            let global = kind == "card" || (kind == "role" && key.is_empty());
+            let global = matches!(kind.as_str(), "card" | "history")
+                || (matches!(kind.as_str(), "role" | "mode" | "wake") && key.is_empty());
             if !authorized(config, flag) || (!global && !scope_allowed(config, &key, flag)) {
                 continue;
             }
@@ -82,6 +84,23 @@ impl Settings {
                 return Err(FAILED);
             }
             match kind.as_str() {
+                "history" => self.load_history(&key, text.as_deref().ok_or(FAILED)?)?,
+                "mode" => {
+                    self.silent = match text.as_deref() {
+                        Some("silent") => true,
+                        Some("active") => false,
+                        _ => return Err(FAILED),
+                    }
+                }
+                "wake" => {
+                    if config["policy"]["tools"]["setWakeConfig"] != false
+                        && config["policy"]["socialV2"]["tools"]["setWakeConfig"] != false
+                    {
+                        let body = serde_json::from_str(text.as_deref().ok_or(FAILED)?)
+                            .map_err(|_| FAILED)?;
+                        self.update_global(&body)?;
+                    }
+                }
                 "card" => {
                     name(&json!(key))?;
                     if sensitive(&key) {
@@ -194,6 +213,14 @@ impl Settings {
         let card = |role: &str| write("card", role, self.roles.get(role).map(String::as_str), 0, 0);
         let selection = |scope: &str, role: Option<&str>| write("role", scope, role, 0, 0);
         match path {
+            "/api/role-mode" => write(
+                "mode",
+                "",
+                Some(if self.silent { "silent" } else { "active" }),
+                0,
+                0,
+            )?,
+            "/api/socialV2/config" => write("wake", "", Some(&self.global.to_string()), 0, 0)?,
             "/api/socialV2/initial-prompt" => {
                 if let Some((s, c, u)) = self.prompts.get(key) {
                     write("prompt", key, Some(s), *c, *u)?;
@@ -226,7 +253,9 @@ impl Settings {
                 }
                 selection(scope, role)?;
             }
-            "/api/roles/create" | "/api/roles/update" => card(name(&body["name"])?)?,
+            "/api/roles/create" | "/api/roles/update" | "/api/roles/rollback" => {
+                card(name(&body["name"])?)?
+            }
             "/api/roles/rename" | "/api/roles/delete" => {
                 let rename = path == "/api/roles/rename";
                 let from = name(&body[if rename { "from" } else { "name" }])?;
@@ -250,6 +279,19 @@ impl Settings {
             }
             "/api/roles/limit" => {} // Runtime tuning is not persisted.
             _ => return Err(DENIED),
+        }
+        if matches!(
+            path,
+            "/api/roles/rollback" | "/api/roles/delete" | "/api/roles/update"
+        ) {
+            let role = name(&body["name"])?;
+            write(
+                "history",
+                role,
+                Some(&self.history(role, true).to_string()),
+                0,
+                0,
+            )?;
         }
         db(tx.commit())
     }

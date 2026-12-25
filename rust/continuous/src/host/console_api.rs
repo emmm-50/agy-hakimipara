@@ -60,13 +60,58 @@ impl Host {
                 key = k;
             }
         }
+        if key.is_empty()
+            && req["path"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("/api/shared-memory/admin/"))
+        {
+            key = canonical(&format!(
+                "private:{}",
+                crate::js::js_to_string(&self.config["policy"]["ownerQQ"])
+            ))
+            .ok_or("console_denied")?;
+        }
         let mut input = self.console_input(&key, req)?;
+        input["sharedPublicApproved"] = (self.config["sharedPublicApproved"] == true).into();
+        if req["path"] == "/api/memory-v2/preview" {
+            let id = crate::js::js_to_string(&req["query"]["speakerId"]);
+            if let Some(k) = canonical(&format!("private:{id}")) {
+                if self.allowed(&k)
+                    && self.sessions.flight(&k).is_none()
+                    && self.console_input(&k, req)?["canRecallFacts"] == true
+                {
+                    input["previewPrivateKey"] = k.into();
+                }
+            }
+        }
         let (method, path, _) = console::params(&input)?;
         let read = method == "GET";
         let post = method == "POST";
         let path = path.to_owned();
+        if matches!(
+            path.as_str(),
+            "/api/engine/model"
+                | "/api/dsh/model"
+                | "/api/engine/effort"
+                | "/api/dsh/effort"
+                | "/api/session/model"
+        ) {
+            if !(read || post) || path == "/api/session/model" && key.is_empty() {
+                return Err("invalid_model_request");
+            }
+            return Ok(self.model_settings(&input, post)?.to_string());
+        }
         let overview = path == "/api/memory-v2/overview" && key.is_empty() && read;
-        let keys = if overview {
+        let store = self.sessions.persistent_db().or(db);
+        let recalls = path == "/api/memory-v2/recalls" && read && key.is_empty();
+        let mut keys = if recalls {
+            console::project(&input)?;
+            console::memory_admin::recall_scopes(store.ok_or("history_disabled")?)
+                .map_err(|_| "history_failed")?
+                .into_iter()
+                .filter(|k| self.allowed(k))
+                .collect()
+        } else if overview {
             console::project(&input)?;
             self.sessions
                 .memory_groups(db)
@@ -90,6 +135,27 @@ impl Host {
         } else {
             vec![key.clone()]
         };
+        if key.is_empty() && path.starts_with("/api/tokens/") && input["canReadUsage"] == true {
+            if let Some(db) = store {
+                if db
+                    .table_exists(None, "usage_turn_v1")
+                    .map_err(|_| "history_failed")?
+                {
+                    let mut stmt = db
+                        .prepare("SELECT DISTINCT scope FROM usage_turn_v1")
+                        .map_err(|_| "history_failed")?;
+                    for row in stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(|_| "history_failed")?
+                    {
+                        let scope = row.map_err(|_| "history_failed")?;
+                        if !keys.contains(&scope) && self.allowed(&scope) {
+                            keys.push(scope);
+                        }
+                    }
+                }
+            }
+        }
         input["activeKeys"] = json!(keys
             .iter()
             .filter(|k| self.sessions.flight(k).is_some())
@@ -144,7 +210,8 @@ impl Host {
             && key.is_empty()
             && matches!(
                 path.as_str(),
-                "/api/memory-v2/overview"
+                "/api/memory-v2/recalls"
+                    | "/api/memory-v2/overview"
                     | "/api/sessions"
                     | "/api/socialV2/states"
                     | "/api/roles"
@@ -206,9 +273,16 @@ impl Host {
         }
         let mut rows = Vec::new();
         if keys.is_empty() && path == "/api/socialV2/config" {
-            let mut projected = console::project(&input)?;
-            projected["st"] = json!({});
-            rows.push(console::view(&mut projected).0);
+            if let Some(value) = self
+                .settings
+                .dispatch_request(&input, self.sessions.persistent_db())
+            {
+                rows.push(value)
+            } else {
+                let mut projected = console::project(&input)?;
+                projected["st"] = json!({});
+                rows.push(console::view(&mut projected).0);
+            }
         }
         if path == "/api/roles" && keys.is_empty() {
             rows.push(
@@ -231,7 +305,9 @@ impl Host {
             };
             rows.push(row);
         }
-        let mut value = if overview {
+        let mut value = if recalls {
+            console::memory_admin::aggregate_recalls(rows, req)
+        } else if overview {
             merge_overview(rows, &input)
         } else {
             console::aggregate(&path, rows)

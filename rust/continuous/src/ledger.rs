@@ -1,6 +1,7 @@
 //! Shared ledger in the session owner's transaction. Only the trusted caller
 //! supplies policy and per-operation public content approval (after JS audit).
 mod text;
+pub(crate) use text::clean;
 
 use crate::js::{js_to_string, js_trim, js_truthy, num};
 use hakimi_bm25::{rank_by_bm25, Options};
@@ -15,6 +16,7 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
             source TEXT NOT NULL, pinned INTEGER NOT NULL, created INTEGER NOT NULL,
             updated INTEGER NOT NULL, UNIQUE(visibility, folded)
         );
+        CREATE TABLE IF NOT EXISTS shared_config_v1 (id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS shared_rate_v1 (source TEXT NOT NULL, at_ms INTEGER NOT NULL);"
     )
 }
@@ -26,7 +28,7 @@ pub(crate) fn handles(op: &str) -> bool {
     )
 }
 
-fn owner(input: &Value) -> bool {
+pub(crate) fn owner(input: &Value) -> bool {
     let id = &input["policy"]["ownerQQ"];
     if !(id.is_number() || id.is_string()) {
         return false;
@@ -44,7 +46,7 @@ fn enabled(config: &Value, key: &str) -> bool {
     config.get(key).is_none_or(js_truthy)
 }
 
-fn visible(db: &Connection, private: bool) -> Result<Vec<Value>> {
+pub(crate) fn visible(db: &Connection, private: bool) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
         "SELECT id,visibility,category,content,source,pinned,created,updated
          FROM shared_entry_v1 WHERE ?1 OR visibility='public'
@@ -61,8 +63,42 @@ fn visible(db: &Connection, private: bool) -> Result<Vec<Value>> {
     rows.collect()
 }
 
+pub(crate) fn config(db: &Connection, policy: &Value) -> Result<Value> {
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT settings FROM shared_config_v1 WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let saved = stored
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or_default();
+    let mut cfg = json!({});
+    for key in [
+        "enabled",
+        "injectOwnerPrivate",
+        "injectGroupPublic",
+        "allowCatWritePublic",
+    ] {
+        // A persisted console preference cannot override a trusted revocation.
+        cfg[key] = (enabled(policy, key) && enabled(&saved, key)).into();
+    }
+    for (key, default, min, max) in [("maxEntries", 120, 20, 500), ("promptInjectMax", 12, 0, 40)] {
+        let n = num(saved.get(key).or_else(|| policy.get(key)));
+        cfg[key] = if n.is_finite() {
+            (n.round() as i64).clamp(min, max)
+        } else {
+            default
+        }
+        .into();
+    }
+    Ok(cfg)
+}
+
 pub(crate) fn inject(input: &mut Value, db: &Connection) -> Result<()> {
-    let cfg = &input["policy"]["sharedMemory"];
+    let cfg = &config(db, &input["policy"]["sharedMemory"])?;
     if !input["contextRequest"].is_object()
         || input["canReadSharedMemory"] != true
         || !enabled(cfg, "enabled")
@@ -82,7 +118,7 @@ pub(crate) fn inject(input: &mut Value, db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn query(input: &Value, db: &Connection, private: bool) -> Result<Value> {
+pub(crate) fn query(input: &Value, db: &Connection, private: bool) -> Result<Value> {
     let keyword = js_trim(input["keyword"].as_str().unwrap_or(""));
     let kw = keyword.to_lowercase();
     let mut hits = Vec::new();
@@ -137,8 +173,18 @@ fn fail(error: &str) -> Value {
 }
 
 pub(crate) fn run(input: &Value, db: &Connection) -> Result<Value> {
-    let cfg = &input["policy"]["sharedMemory"];
-    if !enabled(cfg, "enabled") {
+    apply(input, db, false)
+}
+
+pub(crate) fn admin_upsert(input: &Value, db: &Connection) -> Result<Value> {
+    let mut request = input.clone();
+    request["op"] = "upsertSharedMemory".into();
+    apply(&request, db, true)
+}
+
+fn apply(input: &Value, db: &Connection, admin: bool) -> Result<Value> {
+    let cfg = &config(db, &input["policy"]["sharedMemory"])?;
+    if !admin && !enabled(cfg, "enabled") {
         return Ok(fail("shared_memory_disabled"));
     }
     let private = owner(input);
@@ -178,7 +224,9 @@ pub(crate) fn run(input: &Value, db: &Connection) -> Result<Value> {
             return Ok(fail("empty_content"));
         }
         let visibility = if public { "public" } else { "owner" };
-        let source = if private {
+        let source = if admin {
+            "console"
+        } else if private {
             "qq-owner"
         } else {
             input["key"].as_str().unwrap_or_default()

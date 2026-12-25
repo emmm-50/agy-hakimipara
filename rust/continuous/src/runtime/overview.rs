@@ -9,8 +9,6 @@ pub(super) fn handles(path: &str) -> bool {
         "/api/status"
             | "/api/onebot/config"
             | "/api/whitelist"
-            | "/api/engine/model"
-            | "/api/dsh/model"
             | "/api/permissions"
             | "/api/pending"
             | "/api/presets"
@@ -19,36 +17,6 @@ pub(super) fn handles(path: &str) -> bool {
 
 fn unavailable(reason: &str) -> Value {
     json!({"ok":false,"error":reason,"status":501})
-}
-
-fn engine(pool: Option<&model::Pool>) -> Value {
-    let Some(pool) = pool else {
-        return unavailable("model_not_configured");
-    };
-    let info = pool.info();
-    // Runtime model arguments can be file-like. Only display bare labels.
-    let Some(name) = info["model"].as_str().filter(|s| {
-        !s.is_empty()
-            && !s.starts_with('.')
-            && !s.contains("..")
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    }) else {
-        return unavailable("model_label_unavailable");
-    };
-    let effort = name
-        .rsplit_once('-')
-        .map(|(_, s)| s)
-        .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh" | "max"))
-        .or_else(|| {
-            info["effort"]
-                .as_str()
-                .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh" | "max"))
-        });
-    json!({"ok":true,"backend":"rust-offline","model":name,"reasoningEffort":effort,
-        "models":[{"id":name,"name":name}],"options":effort.into_iter().collect::<Vec<_>>(),
-        "catalogSource":"configured","catalogProbed":false,"readOnly":true,
-        "mode":info["mode"],"mcp":info["mcp"],"maxWarmProcesses":info["maxWarmProcesses"]})
 }
 
 fn keys(config: &Value, kind: &str) -> Vec<String> {
@@ -168,7 +136,6 @@ pub(super) fn project(
         }
         "/api/whitelist" => *status = whitelist(config),
         "/api/permissions" => *status = permissions(config),
-        "/api/engine/model" | "/api/dsh/model" => *status = engine(pool),
         "/api/presets" => *status = unavailable("presets_unavailable"),
         "/api/pending" => *status = unavailable("pending_approvals_unavailable"),
         _ => return Ok(false),

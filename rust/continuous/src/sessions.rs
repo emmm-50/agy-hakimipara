@@ -247,7 +247,12 @@ impl Sessions {
         let notice = crate::notice::handles(input["op"].as_str().unwrap_or_default());
         let usage = crate::usage_records::handles(input["op"].as_str().unwrap_or_default());
         let ledger = crate::ledger::handles(input["op"].as_str().unwrap_or_default());
-        let fact = crate::profiles::permission(input["op"].as_str().unwrap_or_default()).is_some()
+        let admin = host
+            && input["canUseConsole"] == true
+            && crate::console::memory_admin::permission(input["op"].as_str().unwrap_or_default())
+                .is_some();
+        let fact = admin
+            || crate::profiles::permission(input["op"].as_str().unwrap_or_default()).is_some()
             || matches!(
                 input["op"].as_str(),
                 Some("addFact" | "archiveFact" | "restoreFact" | "recallFacts")
@@ -360,6 +365,9 @@ impl Sessions {
             if let Some(f) = self.active.get(&key) {
                 for flag in [
                     "canReadHistory",
+                    "canRecallProfiles",
+                    "canReadSharedMemory",
+                    "canWriteSharedMemory",
                     "canRecallFacts",
                     "canReadRecent",
                     "canReadUnread",
@@ -428,6 +436,9 @@ impl Sessions {
                     input["st"]["mutedUntil"] = 0.into();
                 }
             }
+        }
+        if host && flight.is_none() && input["refreshWakeDefaults"] == true {
+            crate::wake_config::refresh(&mut input["st"], &wake);
         }
         if console {
             input["sessionExists"] = exists.into();
@@ -699,7 +710,9 @@ impl Sessions {
         };
         let usage = crate::usage_records::handles(input["op"].as_str().unwrap_or_default());
         let profile = crate::profiles::permission(input["op"].as_str().unwrap_or_default());
-        let flag = if let Some(flag) = profile {
+        let admin =
+            crate::console::memory_admin::permission(input["op"].as_str().unwrap_or_default());
+        let flag = if let Some(flag) = admin.or(profile) {
             flag
         } else if usage {
             "canReadUsage"
@@ -726,7 +739,9 @@ impl Sessions {
         let Ok(tx) = db.unchecked_transaction() else {
             return reject("history_failed");
         };
-        let result = if profile.is_some() {
+        let result = if admin.is_some() {
+            crate::console::memory_admin::run(db, input)
+        } else if profile.is_some() {
             crate::profiles::run(db, input)
         } else if usage {
             crate::usage_records::init(db).and_then(|_| crate::usage_records::run(input, db))
@@ -739,6 +754,9 @@ impl Sessions {
         let Ok(result) = result else {
             return reject("history_failed");
         };
+        if admin.is_some() && result["ok"] != true {
+            return Reply::new(result, vec![]);
+        }
         let encoded = serde_json::to_string(&result)?;
         if tx.commit().is_err() {
             return reject("history_failed");

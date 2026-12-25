@@ -1,6 +1,8 @@
 //! Host-local cards and per-session operator notes. Only the explicitly
 //! enabled session owner supplies a connection for saving console edits.
+mod snapshots;
 mod store;
+mod wake;
 use crate::{history_store::valid_scope, js::js_trim};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -8,6 +10,10 @@ use std::collections::BTreeMap;
 #[derive(Clone, Default)]
 pub(crate) struct Settings {
     persist: bool,
+    global: Value,
+    snapshots: BTreeMap<String, Vec<snapshots::Snapshot>>,
+    silent: bool,
+    inject_every: u64,
     roles: BTreeMap<String, String>,
     current: Option<String>,
     overrides: BTreeMap<String, String>,
@@ -65,6 +71,12 @@ fn prompt(v: &Value, max: usize) -> Result<String> {
 impl Settings {
     fn new(config: &Value) -> Result<Self> {
         let mut settings = Self {
+            global: json!({}),
+            silent: config["roleMode"] == "silent" || config["roleState"]["mode"] == "silent",
+            inject_every: config["role"]["injectEveryNWakes"]
+                .as_u64()
+                .filter(|v| *v > 0)
+                .unwrap_or(12),
             max_prompt: config["initialPromptMaxChars"]
                 .as_f64()
                 .filter(|v| *v > 0.)
@@ -145,6 +157,20 @@ impl Settings {
         let Some(key) = input["key"].as_str().map(str::to_owned) else {
             return;
         };
+        self.apply_global(input);
+        let owner = crate::js::js_to_string(&input["policy"]["ownerQQ"]);
+        let exempt = input["op"] != "console"
+            && !owner.is_empty()
+            && key.strip_prefix("private:") == Some(&owner);
+        input["roleState"]["mode"] = if self.silent && !exempt {
+            "silent"
+        } else {
+            "active"
+        }
+        .into();
+        if input["op"] == "console" {
+            input["injectEveryNWakes"] = self.inject_every.into();
+        }
         if input["op"] == "prepare" || input["op"] == "console" {
             // Project only this conversation's tri-state settings.
             input["wake"]["sessionHintOverrides"] = json!({});
@@ -167,7 +193,7 @@ impl Settings {
                 use std::hash::{DefaultHasher, Hash, Hasher};
                 let mut hash = DefaultHasher::new();
                 (text, self.max_card).hash(&mut hash);
-                input["contextRequest"]["roleCard"] = json!({"text":text,"revision":hash.finish().to_string(),"maxChars":self.max_card});
+                input["contextRequest"]["roleCard"] = json!({"text":text,"revision":hash.finish().to_string(),"maxChars":self.max_card,"injectEveryNWakes":self.inject_every});
             }
         }
         if input["op"] == "prepare" {
@@ -181,13 +207,19 @@ impl Settings {
     fn handles(path: &str) -> bool {
         matches!(
             path,
-            "/api/role" | "/api/socialV2/initial-prompt" | "/api/socialV2/session-hints"
+            "/api/socialV2/config"
+                | "/api/role"
+                | "/api/role-mode"
+                | "/api/socialV2/initial-prompt"
+                | "/api/socialV2/session-hints"
         ) || path.starts_with("/api/roles")
     }
     fn dispatch(&mut self, input: &Value) -> Result<Value> {
         let (method, path, args) = super::params(input)?;
         let key = input["key"].as_str().ok_or("invalid_key")?;
         let permission = match path {
+            "/api/socialV2/config" if method == "GET" => "canReadStatus",
+            "/api/socialV2/config" => "canSetWakeConfig",
             "/api/socialV2/initial-prompt" => "canManageInitialPrompts",
             "/api/socialV2/session-hints" => "canSetWakeConfig",
             _ => "canManageRoles",
@@ -206,6 +238,9 @@ impl Settings {
             {
                 return Err("console_denied");
             }
+        }
+        if path == "/api/socialV2/config" {
+            return self.social_config(input, method, args);
         }
         if path == "/api/socialV2/session-hints" {
             if method != "POST" || !valid_scope(key) {
@@ -241,6 +276,16 @@ impl Settings {
                 json!({"ok":true,"key":key,"global":global,"effective":effective,"override":entry,"overrides":overrides}),
             );
         }
+        if path == "/api/socialV2/initial-prompt" && method == "GET" && key.is_empty() {
+            let mut entries:Vec<_>=self.prompts.iter().filter(|(scope,_)|{
+                let mut req=json!({"op":"console","key":scope,"policy":input["policy"]});
+                crate::session_policy::apply(&mut req,&mut None)
+            }).map(|(scope,(text,c,u))|json!({"key":scope,"createdAt":c,"updatedAt":u,"chars":text.encode_utf16().count(),"preview":snapshots::preview(text)})).collect();
+            entries.sort_by_key(|e| std::cmp::Reverse(e["updatedAt"].as_i64()));
+            return Ok(
+                json!({"ok":true,"entries":entries,"maxChars":self.max_prompt,"writable":true}),
+            );
+        }
         if path == "/api/socialV2/initial-prompt" {
             if !valid_scope(key) {
                 return Err("console_denied");
@@ -252,6 +297,9 @@ impl Settings {
                 } else {
                     prompt(&args["text"], self.max_prompt)?
                 };
+                if crate::content_guard::sensitive(&s) {
+                    return Err("unsafe_settings_text");
+                }
                 let chars = s.encode_utf16().count();
                 if s.is_empty() {
                     self.prompts.remove(key);
@@ -271,8 +319,26 @@ impl Settings {
                 json!({"ok":true,"key":key,"text":entry.map_or("",|p|p.0.as_str()),"exists":entry.is_some(),"createdAt":entry.map_or(0,|p|p.1),"updatedAt":entry.map_or(0,|p|p.2),"maxChars":self.max_prompt,"writable":true}),
             );
         }
+        let now = input["now"].as_i64().ok_or("invalid_time")?;
         let limits = json!({"nameMax":40,"contentMaxBytes":65536,"injectMaxChars":self.max_card});
         Ok(match (method, path) {
+            ("GET", "/api/roles/snapshots") => {
+                let role = name(&args["name"])?;
+                json!({"ok":true,"name":role,"snapshots":self.history(role,false)})
+            }
+            ("POST", "/api/roles/rollback") => self.rollback(
+                name(&args["name"])?,
+                args["snapshotId"].as_str().ok_or("invalid_snapshot")?,
+                now,
+            )?,
+            ("POST", "/api/role-mode") => {
+                self.silent = match args["mode"].as_str() {
+                    Some("silent") => true,
+                    Some("active") => false,
+                    _ => return Err("invalid_role_mode"),
+                };
+                json!({"ok":true,"roleMode":args["mode"]})
+            }
             ("GET", "/api/roles") => {
                 let mut overrides = json!({});
                 if let Some(v) = self.overrides.get(key) {
@@ -292,6 +358,12 @@ impl Settings {
                     return Err("role_conflict");
                 }
                 let s = content(&args["content"])?;
+                if crate::content_guard::sensitive(&s) {
+                    return Err("unsafe_settings_text");
+                }
+                if path.ends_with("/update") && self.roles.get(role) != Some(&s) {
+                    self.backup(role, "before_update", now)?;
+                }
                 let chars = s.encode_utf16().count();
                 self.roles.insert(role.into(), s);
                 json!({"ok":true,"role":role,"chars":chars})
@@ -333,6 +405,7 @@ impl Settings {
             }
             ("POST", "/api/roles/delete") => {
                 let role = self.existing(&args["name"])?;
+                self.backup(role, "before_delete", now)?;
                 let cleared = self.current.as_deref() == Some(role);
                 if cleared {
                     self.current = None;
@@ -350,6 +423,68 @@ impl Settings {
                 json!({"ok":true,"maxInjectChars":self.max_card,"limits":{"injectMaxChars":self.max_card}})
             }
             _ => return Err("unsupported_console_route"),
+        })
+    }
+}
+
+impl Settings {
+    pub(crate) fn silent(&self) -> bool {
+        self.silent
+    }
+
+    // Called only after the host has recognized and authorized the owner.
+    // The normal settings dispatcher still enforces every console permission.
+    pub(crate) fn owner_command(
+        &mut self,
+        input: &Value,
+        command: &str,
+        db: Option<&rusqlite::Connection>,
+    ) -> Option<String> {
+        let key = input["key"].as_str()?;
+        let (path, body, success) = match command.trim() {
+            "/status" => {
+                if input["canReadStatus"] != true || input["policy"]["canReadStatus"] == false {
+                    return Some("无权查看状态".into());
+                }
+                let role = self
+                    .overrides
+                    .get(key)
+                    .or(self.current.as_ref())
+                    .map_or("无", String::as_str);
+                return Some(format!(
+                    "会话 {key}；白名单 通过；角色 {role}；模式 {}",
+                    if self.silent { "silent" } else { "active" }
+                ));
+            }
+            "/silent" | "/quiet" => (
+                "/api/role-mode",
+                json!({"mode":"silent"}),
+                "已进入静默模式".to_owned(),
+            ),
+            "/active" | "/speak" => (
+                "/api/role-mode",
+                json!({"mode":"active"}),
+                "已退出静默模式".to_owned(),
+            ),
+            cmd if cmd == "/role" || cmd.starts_with("/role ") => {
+                let r = cmd[5..].trim();
+                if matches!(r, "" | "off" | "clear") {
+                    ("/api/role", json!({"role":null}), "已清除角色".into())
+                } else {
+                    ("/api/role", json!({"role":r}), format!("已切换角色：{r}"))
+                }
+            }
+            _ => return None,
+        };
+        let mut req = input.clone();
+        req["request"] = json!({"method":"POST","path":path,"body":body});
+        let out = self.dispatch_request(&req, db)?;
+        Some(if out["ok"] == true {
+            success
+        } else if out["error"] == "unknown_role" {
+            "角色不存在".into()
+        } else {
+            "设置未生效".into()
         })
     }
 }
