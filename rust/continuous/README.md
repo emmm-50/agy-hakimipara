@@ -188,3 +188,7 @@ prepare 时显式传 send 对象，可指定 burstEnabled、burstMaxMessages、m
 ## 显式上下文轮转
 
 prepare 的 contextGuard 对象开启轮转判断，可设 maxContextTokens、maxTurnsPerConv、idleResetMinutes、idleMinTokens 和 carryoverMessages。需要轮转时返回 rotationReason，已有 contextRequest 走首轮前情逻辑。计数提案只在回合结束时提交，不写模型正文、真实会话标识或令牌日志。实测 70500 超过 65000 后，确认前保留旧计数，确认后新会话计 1 轮、18000 输入用量，结束时间取 complete 的时钟。
+
+## 合成流式事件
+
+准备后可逐批传 cliStream 和 turn.cliEvents，最后用 complete 提交尾批或结束已有流。每批需要同 key、turnId 和 now。中间只回 streaming 与关联标识。错误批次丢弃流缓存，完整处理沿用直出、确认及可选轮转计数。实测两批正文拼为一个候选，最后用量进入本轮统计。仅解析调用方提供的合成事件，不启动 CLI 或外部进程。

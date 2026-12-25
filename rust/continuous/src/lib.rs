@@ -6,6 +6,7 @@ mod backlog;
 mod budget;
 mod carry;
 mod chain;
+mod cli_events;
 mod context;
 mod cross_group;
 mod delay;

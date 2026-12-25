@@ -20,6 +20,7 @@ pub(crate) struct Flight {
     through: i64,
     pending: Option<(Value, Value)>,
     send_plan: Value,
+    cli: Option<crate::cli_events::CliEvents>,
     marked: bool,
     configured: bool,
 }
@@ -37,11 +38,17 @@ impl Flight {
         self.pending.is_some()
     }
 
+    pub(crate) fn discard_cli(&mut self) {
+        self.cli = None;
+    }
     pub(crate) fn expired(&self, now: i64) -> bool {
         now >= self.started.saturating_add(TTL)
     }
 
     pub(crate) fn reserve(&self, cuts: &mut PreviewCuts<'_>) {
+        if let Some(cli) = &self.cli {
+            cli.reserve(cuts);
+        }
         cuts.reserve(&self.basis.to_string());
         if let Some((turn, candidate)) = &self.pending {
             cuts.reserve(&turn.to_string());
@@ -173,6 +180,7 @@ fn prepare(
         through,
         pending: None,
         send_plan: Value::Null,
+        cli: None,
         marked: false,
         configured: false,
     });
@@ -268,6 +276,14 @@ pub(crate) fn run(
     if confirm != f.pending.is_some() {
         return Err("invalid_stage");
     }
+    if input["op"] == "cliStream" {
+        crate::cli_events::append(&mut f.cli, &input["turn"])?;
+        f.expose(&mut input["st"]);
+        return Ok((
+            response(&mut input, &f.id, "streaming", Value::Null),
+            vec![],
+        ));
+    }
     let (mut model, candidate) = if confirm {
         let (mut turn, direct) = f.pending.take().unwrap();
         for name in ["sent", "sentMessages", "sentMessageIds"] {
@@ -277,6 +293,7 @@ pub(crate) fn run(
         }
         (turn, direct)
     } else {
+        crate::cli_events::project(&mut f.cli, &mut input["turn"])?;
         if !input["turn"]["events"].is_array() && !input["turn"]["completed"].is_boolean() {
             return Err("invalid_result");
         }

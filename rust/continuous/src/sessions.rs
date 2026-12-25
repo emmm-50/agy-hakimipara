@@ -160,7 +160,7 @@ impl Sessions {
         let staged = tool
             || matches!(
                 input["op"].as_str(),
-                Some("prepare" | "complete" | "confirm" | "cancel")
+                Some("prepare" | "complete" | "confirm" | "cancel" | "cliStream")
             );
         if !notice
             && !fact
@@ -409,7 +409,14 @@ impl Sessions {
         } else if staged {
             match crate::staged::run(input, now, &mut flight, db) {
                 Ok(v) => v,
-                Err(code) => return reject(code),
+                Err(code) => {
+                    if code == "invalid_cli_events" {
+                        if let Some(f) = self.active.get_mut(&key) {
+                            f.discard_cli();
+                        }
+                    }
+                    return reject(code);
+                }
             }
         } else {
             let Ok(v) = crate::process_value(input, db, true) else {
@@ -447,6 +454,8 @@ impl Sessions {
         let tool_state = tool.then(|| output.as_object_mut().unwrap().remove("st").unwrap());
         let wire = if let Some(error) = output.get("error") {
             Some(json!({"error":error}))
+        } else if output["status"] == "streaming" {
+            Some(json!({"key":key,"turnId":output["turnId"],"status":"streaming"}))
         } else if accounting_only {
             Some(
                 json!({"key":key,"turnId":output["turnId"],"status":output["status"],
