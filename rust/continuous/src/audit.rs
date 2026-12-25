@@ -66,7 +66,7 @@ fn exclusive(model: &str) -> bool {
             .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
 }
 
-pub(crate) fn usage(raw: &Value, model: &Value) -> Value {
+pub fn usage(raw: &Value, model: &Value) -> Value {
     if !raw.is_object() && !raw.is_array() {
         return Value::Null;
     }

@@ -1,7 +1,8 @@
 //! Opt-in OneBot v11 transport for isolated loopback peers. Only host-owned
-//! effects are accepted. No arbitrary action endpoint, proxy or credentials.
+//! effects are accepted. No arbitrary action endpoint, proxy or credential discovery.
 mod cq;
 mod delivery;
+mod health;
 mod socket;
 
 use serde_json::{json, Value};
@@ -28,7 +29,8 @@ struct Shared {
     timeout: Duration,
     http: Option<String>,
     auth: Option<String>,
-    connected: AtomicU64,
+    health: Mutex<health::Health>,
+    silence_ms: u64,
 }
 impl Shared {
     fn stopped(&self) -> bool {
@@ -109,6 +111,7 @@ impl Platform {
                     | "httpUrl"
                     | "reversePath"
                     | "reversePort"
+                    | "silenceWarnMs"
                     | "requestTimeoutMs"
                     | "enabled"
             )
@@ -188,7 +191,12 @@ impl Platform {
             ),
             http,
             auth,
-            connected: AtomicU64::new(0),
+            health: Mutex::new(health::Health::default()),
+            silence_ms: config["silenceWarnMs"]
+                .as_u64()
+                .filter(|v| *v > 0)
+                .unwrap_or(600_000)
+                .max(60_000),
         });
         let owner = shared.clone();
         let supervisor = thread::Builder::new()
@@ -213,7 +221,7 @@ impl Platform {
     }
     pub(crate) fn info(&self) -> Value {
         let mut info = self.info.clone();
-        info["connections"] = self.shared.connected.load(Ordering::Acquire).into();
+        info["connections"] = self.health()["connections"].clone();
         info
     }
     pub(crate) fn cancel(&self, turn_id: &str) {

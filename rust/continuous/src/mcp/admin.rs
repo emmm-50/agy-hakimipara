@@ -68,12 +68,35 @@ fn html() -> Option<String> {
     Some(page)
 }
 
+fn versioned_uri() -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(assets::PAGE.as_bytes());
+    let mut scripts = assets::VIEWS.to_vec();
+    scripts.sort_by_key(|(path, _)| *path);
+    for (_, script) in scripts {
+        hash.update(script.as_bytes());
+    }
+    let digest = format!("{:x}", hash.finalize());
+    format!("ui://hakimipara/console-{}.html", &digest[..8])
+}
 pub(super) fn resources() -> Value {
-    json!({"resources":URIS.map(|uri|json!({"uri":uri,"name":"QQ 控制台","mimeType":MIME,"_meta":meta()}))})
+    let versioned = versioned_uri();
+    let uris = [URIS[0], URIS[1], &versioned];
+    json!({"resources":uris.map(|uri|json!({"uri":uri,"name":"QQ 控制台","mimeType":MIME,"_meta":meta()}))})
+}
+pub(super) fn templates() -> Value {
+    json!({"resourceTemplates":[{"name":"hakimipara-console-ui-wildcard","uriTemplate":"ui://hakimipara/{entry}","mimeType":MIME,"_meta":meta()}]})
 }
 pub(super) fn read(params: &Value) -> Option<Value> {
     let uri = params["uri"].as_str()?;
-    if !URIS.contains(&uri) {
+    let legacy = uri
+        .strip_prefix("ui://hakimipara/console-")
+        .and_then(|s| s.strip_suffix(".html"))
+        .is_some_and(|s| {
+            s == "v1" || !s.is_empty() && s.len() <= 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
+        });
+    if !URIS.contains(&uri) && !legacy {
         return None;
     }
     Some(json!({"contents":[{"uri":uri,"mimeType":MIME,"text":html()?,"_meta":meta()}]}))

@@ -2,6 +2,7 @@
 mod activity;
 mod address;
 mod audit;
+pub use audit::usage as normalize_cli_usage;
 mod backlog;
 mod budget;
 mod carry;

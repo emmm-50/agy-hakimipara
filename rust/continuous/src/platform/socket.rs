@@ -63,6 +63,8 @@ pub(super) fn forward(owner: Arc<Shared>, addr: SocketAddrV4, url: &str) {
         if let Some(ws) = dial(&owner, addr, url) {
             delay = 1;
             serve(&owner, ws, true, true);
+        } else if !owner.stopped() {
+            owner.health.lock().unwrap().failed();
         }
         if !owner.wait(Duration::from_secs(delay), &owner.stop) {
             break;
@@ -158,6 +160,9 @@ fn dispatch(owner: &Shared, events: bool, pending: &mut HashMap<String, Call>, b
         return;
     };
     if let Some(kind) = frame["post_type"].as_str() {
+        if events {
+            owner.health.lock().unwrap().observe(&frame);
+        }
         if events && matches!(kind, "message" | "notice") {
             let op = kind.to_owned();
             cq::normalize(&mut frame, 0);
@@ -187,7 +192,7 @@ fn serve(owner: &Shared, mut ws: Ws, api: bool, events: bool) {
     if api {
         owner.peers.lock().unwrap().insert(id, tx);
     }
-    owner.connected.fetch_add(1, Ordering::AcqRel);
+    owner.health.lock().unwrap().opened();
     let mut pending = HashMap::<String, Call>::new();
     let mut ping = Instant::now();
     let mut last = ping;
@@ -209,7 +214,7 @@ fn serve(owner: &Shared, mut ws: Ws, api: bool, events: bool) {
         if last.elapsed() >= Duration::from_secs(90) {
             break;
         }
-        if ping.elapsed() >= Duration::from_secs(30) {
+        if ping.elapsed() >= Duration::from_secs(25) {
             if ws.send(Message::Ping(Default::default())).is_err() {
                 break;
             }
@@ -237,7 +242,7 @@ fn serve(owner: &Shared, mut ws: Ws, api: bool, events: bool) {
     if api {
         owner.peers.lock().unwrap().remove(&id);
     }
-    owner.connected.fetch_sub(1, Ordering::AcqRel);
+    owner.health.lock().unwrap().closed();
     drop(rx);
     drop(pending);
     let _ = ws.close(None);

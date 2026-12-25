@@ -160,6 +160,7 @@ struct Worker {
     serial: u64,
     turn: Option<String>,
     deadline: Instant,
+    wall: Instant,
     writer: Option<SyncSender<String>>,
     bridge: Option<Bridge>,
     previous: Value,
@@ -193,6 +194,7 @@ pub(super) struct Pool {
     stream: bool,
     mcp: bool,
     timeout: Duration,
+    wall: Duration,
     idle: Duration,
     max_idle: usize,
     counter: u64,
@@ -224,6 +226,19 @@ impl Pool {
                     )
             })
             .map(str::to_owned);
+        let timeout = Duration::from_millis(
+            cfg["timeoutMs"]
+                .as_u64()
+                .or_else(|| cfg["turnTimeoutMs"].as_u64())
+                .filter(|n| *n > 0)
+                .unwrap_or(600000)
+                .clamp(100, 900000),
+        );
+        let wall = if cfg.get("timeoutMs").is_some() {
+            timeout
+        } else {
+            Duration::from_secs(2700)
+        };
         Ok(Self {
             binary: opt.binary.clone().ok_or("missing_model_binary")?,
             script: opt.script.clone(),
@@ -235,18 +250,14 @@ impl Pool {
             effort,
             stream: mode == "stream",
             mcp: cfg["mcp"] != false,
-            timeout: Duration::from_millis(
-                cfg["timeoutMs"]
-                    .as_u64()
-                    .unwrap_or(180000)
-                    .clamp(100, 900000),
-            ),
+            timeout,
+            wall,
             idle: Duration::from_millis(
                 cfg["warmIdleTtlMs"]
                     .as_u64()
                     .filter(|v| *v != 0)
                     .unwrap_or(7200000)
-                    .max(10000),
+                    .clamp(10000, 2_147_483_647),
             ),
             max_idle: cfg["maxWarmProcesses"]
                 .as_f64()
@@ -259,7 +270,7 @@ impl Pool {
         })
     }
     pub fn info(&self) -> Value {
-        json!({"mode":if self.stream{"stream"}else{"print"},"mcp":self.mcp})
+        json!({"mode":if self.stream{"stream"}else{"print"},"mcp":self.mcp,"model":self.model,"maxWarmProcesses":self.max_idle,"effort":self.effort})
     }
     fn spawn(&mut self, key: &str, id: &str, text: &str, permissions: &Value) -> Result<Worker> {
         self.counter += 1;
@@ -345,6 +356,7 @@ impl Pool {
             serial,
             turn: Some(id.into()),
             deadline: Instant::now() + self.timeout,
+            wall: Instant::now() + self.wall,
             writer: None,
             bridge,
             previous: Value::Null,
@@ -398,15 +410,10 @@ impl Pool {
         if e.reset {
             self.forget(key);
         }
-        let text = e.value["text"].as_str().unwrap_or_default();
-        if text.encode_utf16().count() > 24000 {
-            return Err("model_prompt_too_long");
-        }
-        if self
-            .workers
-            .get(key)
-            .is_some_and(|w| w.turn.is_some() || w.closed)
-        {
+        let text = e.prompt(self.stream);
+        if self.workers.get_mut(key).is_some_and(|w| {
+            w.turn.is_some() || w.closed || !matches!(w.process.try_wait(), Ok(None))
+        }) {
             self.workers.remove(key);
         }
         if !self.workers.contains_key(key) {
@@ -421,7 +428,7 @@ impl Pool {
                     self.workers.remove(&old);
                 }
             }
-            let worker = self.spawn(key, id, text, permissions)?;
+            let worker = self.spawn(key, id, &text, permissions)?;
             self.workers.insert(key.into(), worker);
         }
         let w = self.workers.get_mut(key).unwrap();
@@ -430,11 +437,10 @@ impl Pool {
         }
         w.turn = Some(id.into());
         w.deadline = Instant::now() + self.timeout;
+        w.wall = Instant::now() + self.wall;
+        *w.error.lock().unwrap() = "failed";
         if let Some(tx) = &w.writer {
-            let payload = format!(
-                r#"{{"event":"user","message":{{"content":{}}}}}"#,
-                e.text_json.as_deref().unwrap_or("\"\"")
-            );
+            let payload = format!(r#"{{"event":"user","message":{{"content":{}}}}}"#, text);
             tx.try_send(payload).map_err(|_| "model_write_failed")?;
         }
         Ok(())
@@ -502,6 +508,7 @@ impl Pool {
         let mut done = false;
         let event = match line {
             Line::Record(mut record, conversation) => {
+                w.deadline = (Instant::now() + self.timeout).min(w.wall);
                 if let Some(conv) = conversation {
                     self.conversations.insert(key.clone(), conv);
                 }
@@ -518,14 +525,27 @@ impl Pool {
                     done = true;
                     let usage = &mut record["result"]["usage"];
                     if usage.is_object() {
-                        let prev = std::mem::replace(&mut w.previous, usage.clone());
-                        for (k, v) in usage.as_object_mut().unwrap() {
-                            *v = v
-                                .as_u64()
-                                .unwrap_or_default()
-                                .saturating_sub(prev[k].as_u64().unwrap_or_default())
-                                .into();
+                        let current = hakimi_continuous::normalize_cli_usage(
+                            usage,
+                            &Value::from(self.model.as_str()),
+                        );
+                        let mut delta = json!({});
+                        for (dest, src) in [
+                            ("input_tokens", "input_tokens"),
+                            ("uncached_input_tokens", "inputTokens"),
+                            ("output_tokens", "outputTokens"),
+                            ("thinking_tokens", "reasoningTokens"),
+                            ("cache_read_tokens", "cacheReadTokens"),
+                            ("cache_write_tokens", "cacheWriteTokens"),
+                            ("total_tokens", "total_tokens"),
+                        ] {
+                            delta[dest] = (current[src].as_f64().unwrap_or(0.)
+                                - w.previous[src].as_f64().unwrap_or(0.))
+                            .max(0.)
+                            .into();
                         }
+                        w.previous = current;
+                        *usage = delta;
                     }
                 }
                 record

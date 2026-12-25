@@ -16,6 +16,7 @@ pub struct Output {
     pub result: String,
     pub effects: Vec<Effect>,
     pub pending: bool,
+    pub console_status: Option<Value>,
     next: Option<i64>,
     timer: bool,
 }
@@ -23,19 +24,40 @@ pub struct Effect {
     pub value: Value,
     pub reset: bool,
     pub encoded: String,
-    pub text_json: Option<String>,
+    cuts: Vec<(char, u16)>,
     pub result_json: Option<String>,
 }
 
+impl Effect {
+    pub fn prompt(&self, stream: bool) -> String {
+        let text = self.value["text"].as_str().unwrap_or_default();
+        let mut cuts = crate::PreviewCuts::new(&self.value);
+        let mut prompt = if text.encode_utf16().count() > 24_000 {
+            let mut prefix = cuts.slice(text, 24_000);
+            prefix.push_str(
+                "\n\n[提示：上下文过长已截断，未读消息请调用 qq_get_unread_messages 读取]",
+            );
+            prefix
+        } else {
+            text.to_owned()
+        };
+        cuts.escapes.extend(&self.cuts);
+        if stream {
+            return crate::encode(&Value::String(prompt), cuts.escapes).expect("JSON prompt");
+        }
+        // argv is UTF-8, matching Node's replacement of unmatched surrogates.
+        for (marker, _) in cuts.escapes {
+            prompt = prompt.replace(marker, "�");
+        }
+        prompt
+    }
+}
 impl Output {
     fn due(&mut self, at: i64) {
         self.next = Some(self.next.map_or(at, |old| old.min(at)));
     }
     fn effect(&mut self, body: Value, reply: &Reply) {
         let encoded = crate::encode(&body, reply.escapes.clone()).expect("JSON value");
-        let text_json = body
-            .get("text")
-            .map(|v| crate::encode(v, reply.escapes.clone()).expect("JSON text"));
         let reset = reply.value["rotationReason"].is_string();
         let result_json = body
             .get("result")
@@ -45,7 +67,7 @@ impl Output {
             value: body,
             reset,
             encoded,
-            text_json,
+            cuts: reply.escapes.clone(),
         });
     }
     pub fn render(&self, now: i64) -> String {
@@ -115,6 +137,50 @@ impl Host {
         let out = self.handle(value, db)?;
         self.next = out.next;
         Ok(out)
+    }
+    pub fn overview_keys(&self, req: &Value) -> Vec<String> {
+        let policy = &self.config["policy"];
+        let mut keys = std::collections::BTreeSet::new();
+        let filter = [
+            req.get("key"),
+            req["request"]["query"].get("key"),
+            req["request"]["query"].get("scope"),
+            req["request"]["query"].get("sessionKey"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            req["request"]["query"]
+                .get("groupId")
+                .map(|id| format!("group:{}", crate::js::js_to_string(id)))
+        });
+        for (kind, plural) in [("group", "groups"), ("private", "privates")] {
+            for v in policy["allow"]
+                .get(kind)
+                .unwrap_or(&policy["allow"][plural])
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(policy.get("ownerQQ").filter(|_| kind == "private"))
+            {
+                if let Some(key) =
+                    crate::sessions::canonical(&format!("{kind}:{}", crate::js::js_to_string(v)))
+                {
+                    if self.allowed(&key) && filter.as_ref().is_none_or(|f| *f == key) {
+                        keys.insert(key);
+                    }
+                }
+            }
+        }
+        keys.into_iter().collect()
+    }
+    pub fn bound_key(&self, id: &str) -> Option<&str> {
+        self.keys
+            .iter()
+            .find(|k| self.sessions.flight(k).is_some_and(|f| f.id() == id))
+            .map(String::as_str)
     }
     pub fn next_due_at(&self) -> Option<i64> {
         self.next

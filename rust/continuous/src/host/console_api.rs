@@ -127,6 +127,16 @@ impl Host {
             .filter(|k| self.keys.contains(*k) || self.persisted.contains(*k))
             .cloned()
             .collect();
+        // Subscription is authorized by the current policy even before the
+        // first message. The status response still contains no imaginary row.
+        if path == "/api/live/status" && !key.is_empty() && active_keys.is_empty() {
+            input["key"] = "".into();
+            if let Some(query) = input["request"]["query"].as_object_mut() {
+                for field in ["key", "scope", "sessionKey"] {
+                    query.remove(field);
+                }
+            }
+        }
         if let Some(v) = self.activity.read(&input, &active_keys) {
             return Ok(v.to_string());
         }
@@ -161,7 +171,12 @@ impl Host {
                 }
                 let mut projected = console::project(&input)?;
                 projected["st"] = json!({});
-                return Ok(console::view(&mut projected).0.to_string());
+                let value = console::view(&mut projected).0;
+                let encoded = value.to_string();
+                if path == "/api/status" {
+                    out.console_status = Some(value);
+                }
+                return Ok(encoded);
             }
             let mut projected = console::project(&input)?;
             projected["consoleRead"] = read.into();
@@ -181,6 +196,9 @@ impl Host {
                 }
             }
             console::finish(req, &mut reply.value);
+            if path == "/api/status" {
+                out.console_status = Some(reply.value.clone());
+            }
             return crate::encode(&reply.value, reply.escapes).map_err(|_| "processing_failed");
         }
         if path != "/api/roles" {

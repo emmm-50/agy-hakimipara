@@ -26,6 +26,7 @@ pub(crate) fn random_hex<const N: usize>() -> Result<String, &'static str> {
 
 pub(crate) struct Console {
     info: Value,
+    streams: Arc<live::Streams>,
     stop: Arc<AtomicBool>,
     listener: Option<thread::JoinHandle<()>>,
 }
@@ -34,7 +35,7 @@ struct Endpoint {
     secret: String,
     stop: Arc<AtomicBool>,
     handle: Handle,
-    streams: live::Streams,
+    streams: Arc<live::Streams>,
 }
 impl Console {
     pub(crate) fn start(config: &Value, handle: Handle) -> Result<Self, &'static str> {
@@ -51,12 +52,13 @@ impl Console {
         let secret = random_hex::<32>()?;
         let info = json!({"url":format!("http://{addr}/?token={secret}"),"port":addr.port()});
         let stop = Arc::new(AtomicBool::new(false));
+        let streams = Arc::new(live::Streams::default());
         let endpoint = Arc::new(Endpoint {
             authority: addr.to_string(),
             secret,
             stop: stop.clone(),
             handle,
-            streams: Default::default(),
+            streams: streams.clone(),
         });
         let server = Server::from_listener(socket, None).map_err(|_| "console_bind_failed")?;
         let listener = thread::Builder::new()
@@ -90,9 +92,13 @@ impl Console {
             .map_err(|_| "console_thread_failed")?;
         Ok(Self {
             info,
+            streams,
             stop,
             listener: Some(listener),
         })
+    }
+    pub(crate) fn port(&self) -> u16 {
+        self.info["port"].as_u64().unwrap() as u16
     }
     pub(crate) fn info(&self) -> Value {
         self.info.clone()
@@ -101,6 +107,7 @@ impl Console {
 impl Drop for Console {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.revoke();
         if let Some(listener) = self.listener.take() {
             let _ = listener.join();
         }
@@ -124,7 +131,7 @@ impl Endpoint {
     fn serve(&self, mut req: Request) {
         let (result, mime) = self.route(&mut req);
         if mime == live::MIME {
-            let _ = self.live(req, &result.1);
+            let _ = self.live(req);
         } else {
             respond(req, result, mime);
         }
@@ -234,11 +241,7 @@ impl Endpoint {
             if query["v"] != "2" {
                 return fail(401, "legacy_stream_retired");
             }
-            let (code, data) = api::dispatch(&self.handle, "GET", "/api/live/status", query, body);
-            if code == 200 {
-                return ((code, data), live::MIME);
-            }
-            return ((code, data), JSON);
+            return ((200, String::new()), live::MIME);
         }
         (
             api::dispatch(&self.handle, &method, path, query, body),

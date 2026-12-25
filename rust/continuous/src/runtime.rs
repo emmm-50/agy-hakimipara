@@ -1,5 +1,6 @@
 //! Explicit local transports, one serialized owner of all application state.
 mod model;
+mod overview;
 use crate::{
     http_console::{random_hex, Console},
     mcp::Admin,
@@ -88,6 +89,7 @@ impl Drop for Workspace {
 }
 enum Event {
     Input(Value),
+    Internal(Value),
     Eof,
     Invalid,
     Platform(Value),
@@ -122,7 +124,7 @@ struct Runtime<'a> {
     pending: HashMap<String, Response>,
     pool: Option<model::Pool>,
     platform: Option<Platform>,
-    _console: Option<Console>,
+    console: Option<Console>,
     _admin: Option<Admin>,
     _dir: Workspace,
     queue: VecDeque<Event>,
@@ -149,6 +151,29 @@ impl<'a> Runtime<'a> {
             )
         }) {
             return Err("invalid_runtime_options");
+        }
+        for (field, allowed) in [
+            (
+                "model",
+                &[
+                    "mode",
+                    "model",
+                    "effort",
+                    "timeoutMs",
+                    "turnTimeoutMs",
+                    "warmIdleTtlMs",
+                    "maxWarmProcesses",
+                    "mcp",
+                ][..],
+            ),
+            ("console", &["host", "port"][..]),
+        ] {
+            if cfg.get(field).is_some_and(|v| {
+                v.as_object()
+                    .is_none_or(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
+            }) {
+                return Err("invalid_runtime_options");
+            }
         }
         if cfg["onebot"].get("_auth").is_some() {
             return Err("invalid_platform_auth");
@@ -206,7 +231,7 @@ impl<'a> Runtime<'a> {
             pending: HashMap::new(),
             pool,
             platform,
-            _console: console,
+            console,
             _admin: admin,
             _dir: dir,
             queue: VecDeque::new(),
@@ -226,9 +251,31 @@ impl<'a> Runtime<'a> {
             m.cancel(id);
         }
     }
-    fn effects(&mut self, out: &HostOutput) {
+    fn publish(&self, key: &str, kind: &str, now: i64, delta: Option<&str>) {
+        if let Some(c) = &self.console {
+            c.publish(key, kind, now, delta);
+        }
+    }
+    fn effects(&mut self, out: &HostOutput, now: i64) {
         for e in &out.effects {
             let id = e.value["turnId"].as_str().unwrap_or_default();
+            let key = e.value["key"].as_str().unwrap_or_default();
+            match e.value["type"].as_str() {
+                Some("model") => self.publish(key, "turn_start", now, None),
+                Some("cancelled") => self.publish(key, "turn_aborted", now, None),
+                Some("toolResult") => self.publish(key, "tool_result", now, None),
+                Some("send" | "toolSend") => {
+                    for text in e.value["plan"]["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        self.publish(key, "text_delta", now, Some(text));
+                    }
+                }
+                _ => (),
+            }
             match e.value["type"].as_str() {
                 Some("cancelled") => self.stop(id),
                 Some("toolResult") => {
@@ -239,7 +286,7 @@ impl<'a> Runtime<'a> {
                     if let Some(m) = &mut self.pool {
                         if m.start(e, &self.config["permissions"]).is_err() {
                             m.cancel(id);
-                            self.queue.push_back(Event::Input(
+                            self.queue.push_back(Event::Internal(
                                 json!({"op":"fail","kind":"failed","turnId":id}),
                             ));
                         }
@@ -265,7 +312,7 @@ impl<'a> Runtime<'a> {
         let (mut req, rpc, external) = match event {
             Event::Input(v) => (v, None, true),
             Event::Rpc(v, tx) => (v, Some(tx), false),
-            Event::Platform(v) => (v, None, false),
+            Event::Platform(v) | Event::Internal(v) => (v, None, false),
             Event::Model(serial, line) => {
                 let Some(v) = self.pool.as_mut().and_then(|p| p.event(serial, line)) else {
                     return Ok(());
@@ -278,6 +325,15 @@ impl<'a> Runtime<'a> {
         let id = req["turnId"].as_str().unwrap_or_default().to_owned();
         let op = req["op"].as_str().unwrap_or_default().to_owned();
         let configure = (op == "configure").then(|| req["config"].clone());
+        // A configured transport owns its result channel. Only an unbound
+        // adapter can be driven manually by the trusted JSONL harness.
+        if external
+            && ((self.platform.is_some() && matches!(op.as_str(), "confirm" | "confirmSend"))
+                || (self.pool.is_some()
+                    && matches!(op.as_str(), "cliStream" | "complete" | "toolCall" | "fail")))
+        {
+            return output(r#"{"ok":false,"error":"transport_owned"}"#);
+        }
         if req.get("now").is_some()
             || !req.is_object()
             || external && req.get("deliveryUnknown").is_some()
@@ -288,8 +344,19 @@ impl<'a> Runtime<'a> {
             let _ = rpc.unwrap().try_send(Err("tool_pending"));
             return Ok(());
         }
+        let key = self.host.bound_key(&id).map(str::to_owned);
         req["now"] = now.into();
-        let out = match self.host.dispatch(req, self.db) {
+        let view = (op == "console"
+            && req["request"]["method"] == "GET"
+            && req["request"]["path"]
+                .as_str()
+                .is_some_and(overview::handles))
+        .then(|| {
+            let original = req.clone();
+            req["request"]["path"] = "/api/status".into();
+            original
+        });
+        let mut out = match self.host.dispatch(req, self.db) {
             Ok(out) => out,
             Err(error) => {
                 if let Some(tx) = rpc {
@@ -298,13 +365,57 @@ impl<'a> Runtime<'a> {
                 }
                 if !external && matches!(op.as_str(), "complete" | "cliStream") {
                     self.queue
-                        .push_back(Event::Input(json!({"op":"cancel","turnId":id})));
+                        .push_back(Event::Internal(json!({"op":"cancel","turnId":id})));
                 }
                 return output(&json!({"ok":false,"error":error}).to_string());
             }
         };
+        if let (Some(request), Some(mut status)) = (view, out.console_status.take()) {
+            let config = json!({"permissions":self.config["permissions"],"policy":self.config["policy"],"__overviewKeys":self.host.overview_keys(&request)});
+            if status["ok"] == true {
+                match overview::project(
+                    &request,
+                    &config,
+                    self.platform.as_ref(),
+                    self.pool.as_ref(),
+                    &mut status,
+                ) {
+                    Ok(true) => {
+                        if request["request"]["path"] == "/api/onebot/config"
+                            && status["ok"] == true
+                        {
+                            status["consolePort"] = self.console.as_ref().map(Console::port).into();
+                        }
+                        out.result = status.to_string()
+                    }
+                    Ok(false) => {}
+                    Err(code) => out.result = json!({"ok":false,"error":code}).to_string(),
+                }
+            }
+        }
         if let Some(cfg) = configure {
+            if let Some(c) = &self.console {
+                c.revoke();
+            }
             self.config = cfg;
+        }
+        if let Some(key) = key {
+            match op.as_str() {
+                "toolCall" => {
+                    self.publish(&key, "tool_call", now, None);
+                    if !out.pending && !out.effects.iter().any(|e| e.value["type"] == "toolSend") {
+                        self.publish(&key, "tool_result", now, None);
+                    }
+                }
+                "confirmSend" => self.publish(&key, "tool_result", now, None),
+                "cliStream" => self.publish(&key, "turn_progress", now, None),
+                "fail" => self.publish(&key, "turn_error", now, None),
+                "cancel" => self.publish(&key, "turn_aborted", now, None),
+                "complete" | "confirm" if self.host.bound_key(&id).is_none() => {
+                    self.publish(&key, "turn_end", now, None)
+                }
+                _ => (),
+            }
         }
         if let Some(tx) = rpc {
             if op == "toolCall"
@@ -323,7 +434,7 @@ impl<'a> Runtime<'a> {
         if matches!(op.as_str(), "cancel" | "fail") {
             self.stop(&id);
         }
-        self.effects(&out);
+        self.effects(&out, now);
         Ok(())
     }
 }
@@ -373,14 +484,15 @@ fn drive(
         loop {
             let time = now();
             if let Some(pool) = &mut rt.pool {
-                rt.queue.extend(pool.expire().into_iter().map(Event::Input));
+                rt.queue
+                    .extend(pool.expire().into_iter().map(Event::Internal));
             }
             if rt.host.next_due_at().is_some_and(|at| at <= time) {
                 let out = rt.host.dispatch(json!({"op":"tick","now":time}), db)?;
                 if !out.effects.is_empty() {
                     output(&out.render(time))?;
                 }
-                rt.effects(&out);
+                rt.effects(&out, time);
             }
             let event = if let Some(e) = rt.queue.pop_front() {
                 e

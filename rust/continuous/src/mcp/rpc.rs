@@ -57,7 +57,7 @@ impl State {
             "ping" => json!({}),
             _ if !matches!(self, Self::Ready) => return Some(error(id, -32002, "Not initialized")),
             "resources/list" if admin => admin::resources(),
-            "resources/templates/list" if admin => json!({"resourceTemplates":[]}),
+            "resources/templates/list" if admin => admin::templates(),
             "resources/read" if admin => match admin::read(params) {
                 Some(r) => r,
                 None => return Some(error(id, -32002, "Resource unavailable")),
