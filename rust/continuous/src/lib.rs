@@ -4,8 +4,11 @@ mod chain;
 mod delay;
 mod event;
 mod finish;
+mod incoming;
+mod ingest;
 mod js;
 mod message;
+mod plain;
 mod route;
 mod speaker;
 mod stream;
@@ -16,17 +19,33 @@ use std::collections::HashSet;
 
 /// Return encoded JSON because a JS preview may end in an isolated high surrogate.
 pub fn process(input: &Value) -> serde_json::Result<String> {
+    process_owned(input.clone())
+}
+
+pub fn process_owned(mut input: Value) -> serde_json::Result<String> {
+    let incoming = input["op"] == "incoming";
+    let stored = incoming && incoming::append(&mut input);
     let mut cuts = PreviewCuts {
-        input,
+        input: &input,
         escapes: Vec::new(),
     };
-    let output = match input.get("op").and_then(Value::as_str) {
-        Some("message") => message::process(input, &mut cuts),
-        Some("event") => crate::event::process(input, &mut cuts),
-        _ => chain::snapshot(input, &mut cuts),
+    let mut output = match input.get("op").and_then(Value::as_str) {
+        Some("message") => message::process(&input, &mut cuts),
+        Some("event") => event::process(&input, &mut cuts),
+        Some("incoming") => incoming::turn(&input, stored, &mut cuts),
+        _ => chain::snapshot(&input, &mut cuts),
     };
+    let sent = if incoming {
+        incoming::sent_records(&input, &output, &mut cuts)
+    } else {
+        vec![]
+    };
+    let escapes = cuts.escapes;
+    if incoming {
+        output = incoming::finish(input, stored, output, sent);
+    }
     let mut encoded = serde_json::to_string(&output)?;
-    for (marker, unit) in cuts.escapes {
+    for (marker, unit) in escapes {
         encoded = encoded.replace(marker, &format!("\\u{unit:04x}"));
     }
     Ok(encoded)

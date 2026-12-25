@@ -16,7 +16,7 @@ fn main() -> io::Result<()> {
             let Ok(value) = serde_json::from_slice(&line) else {
                 return r#"{"error":"invalid_json"}"#.to_owned();
             };
-            hakimi_continuous::process(&value)
+            hakimi_continuous::process_owned(value)
                 .unwrap_or_else(|_| r#"{"error":"processing_failed"}"#.to_owned())
         })
         .unwrap_or_else(|_| r#"{"error":"processing_failed"}"#.to_owned());

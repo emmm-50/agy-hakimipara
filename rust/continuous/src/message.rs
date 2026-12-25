@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use hakimi_bm25::direct::{self, DirectReplyKind};
+use hakimi_bm25::direct;
 use hakimi_bm25::outcome::{self, DirectReplyInput};
 use hakimi_bm25::receipt::{self, ModelMessagesInput};
 use hakimi_bm25::silence::{self, SilenceInput};
@@ -191,17 +191,31 @@ pub(crate) fn process_with_turn(
     let initial_shown_context = raw_seq_array(st, "shownContextSeqs");
     let initial_model_seen = raw_seq_array(st, "modelSeenSeqs");
 
-    let noted = receipt::note_model_messages(ModelMessagesInput {
-        recent_seqs: &recent_seqs,
-        shown_context_seqs: &initial_shown_context,
-        message_seqs: &message_seqs,
-        quoted_recent_seqs: &quoted_recent_seqs,
-        unread_seqs: &unread_raw_seqs,
-        model_seen_seqs: &initial_model_seen,
-        last_unread_seq,
-        last_read_through_seq: last_read_through_seq as f64,
-    });
-    let watermark = noted.read_through_seq;
+    // An absent snapshot must not prune receipts on a failed or skipped send.
+    let mut shown = initial_shown_context;
+    let mut seen = initial_model_seen;
+    if !snapshot["packet"].is_null() {
+        let noted = receipt::note_model_messages(ModelMessagesInput {
+            recent_seqs: &recent_seqs,
+            shown_context_seqs: &shown,
+            message_seqs: &message_seqs,
+            quoted_recent_seqs: &quoted_recent_seqs,
+            unread_seqs: &unread_raw_seqs,
+            model_seen_seqs: &seen,
+            last_unread_seq,
+            last_read_through_seq: last_read_through_seq as f64,
+        });
+        shown = noted
+            .shown_context_seqs
+            .into_iter()
+            .map(|n| n as f64)
+            .collect();
+        seen = noted
+            .model_seen_seqs
+            .into_iter()
+            .map(|n| n as f64)
+            .collect();
+    }
 
     let completed = js_truthy(&turn["completed"]);
     let send_tool_succeeded = js_truthy(&turn["sendToolSucceeded"]);
@@ -209,7 +223,6 @@ pub(crate) fn process_with_turn(
     let had_explicit_wake_config = js_truthy(&turn["hadExplicitWakeConfig"]);
     let is_silent_turn = js_truthy(&turn["isSilentTurn"]);
     let final_text_raw = js_to_string(&turn["finalText"]);
-    let sent = turn.get("sent").and_then(Value::as_bool) == Some(true);
 
     let consider_direct = outcome::should_consider_direct_reply(&DirectReplyInput {
         current_mode: "reserved2",
@@ -228,10 +241,14 @@ pub(crate) fn process_with_turn(
             None | Some(Value::Null) => DEFAULT_MAX_BUBBLES,
             Some(v) => js_to_number(v),
         };
-        Some(direct::classify_direct_reply_v2(
-            &final_text_raw,
-            max_bubbles,
-        ))
+        let text = if matches!(input["op"].as_str(), Some("event" | "incoming"))
+            && input["turn"]["events"].is_array()
+        {
+            crate::plain::md_to_plain(&final_text_raw)
+        } else {
+            final_text_raw
+        };
+        Some(direct::classify_direct_reply_v2(&text, max_bubbles))
     } else {
         None
     };
@@ -245,20 +262,21 @@ pub(crate) fn process_with_turn(
         None => Value::Null,
     };
 
-    let should_ack = matches!(
-        &direct_classification,
-        Some(res)
-            if res.kind == DirectReplyKind::Silent
-                || (res.kind == DirectReplyKind::Reply && sent)
-    );
-
-    let (
-        marked_count,
-        final_unread_seqs,
-        final_last_read_through,
-        final_model_seen,
-        final_shown_context,
-    ) = if should_ack {
+    let sent = confirmed_messages(turn, &direct_json);
+    let should_ack = direct_json["kind"] == "silent" || !sent.is_empty();
+    let (marked_count, state) = if should_ack {
+        let watermark = receipt::read_through_seq(
+            &seen,
+            &[],
+            &unread_raw_seqs,
+            last_unread_seq,
+            last_read_through_seq as f64,
+        );
+        // Self messages have no seq. Drop evicted recent references before acknowledgement.
+        if !sent.is_empty() {
+            let evicted = recent_evictions(input, recent_seqs.len() + sent.len());
+            recent_seqs.drain(..evicted.min(recent_seqs.len()));
+        }
         let ack = receipt::acknowledge_messages(
             &unread_raw_seqs,
             Some(watermark as f64),
@@ -275,41 +293,41 @@ pub(crate) fn process_with_turn(
             .iter()
             .map(|&idx| unread_seq_values[idx as usize].clone())
             .collect();
-        let shown_f64: Vec<f64> = noted.shown_context_seqs.iter().map(|&s| s as f64).collect();
-        let seen_f64: Vec<f64> = noted.model_seen_seqs.iter().map(|&s| s as f64).collect();
         let refreshed = receipt::note_model_messages(ModelMessagesInput {
             recent_seqs: &recent_seqs,
-            shown_context_seqs: &shown_f64,
+            shown_context_seqs: &shown,
             message_seqs: &[],
             quoted_recent_seqs: &[],
             unread_seqs: &kept_unread_raw,
-            model_seen_seqs: &seen_f64,
+            model_seen_seqs: &seen,
             last_unread_seq,
             last_read_through_seq: ack.last_read_through_seq as f64,
         });
         (
             ack.removed_count,
-            kept_unread_values,
-            ack.last_read_through_seq,
-            refreshed.model_seen_seqs,
-            refreshed.shown_context_seqs,
+            json!({
+                "unreadSeqs": kept_unread_values,
+                "lastReadThroughSeq": ack.last_read_through_seq,
+                "modelSeenSeqs": refreshed.model_seen_seqs,
+                "shownContextSeqs": refreshed.shown_context_seqs,
+            }),
+        )
+    } else if snapshot["packet"].is_null() {
+        (
+            0,
+            original_state(unread_seq_values, last_read_through_seq, st),
         )
     } else {
         (
             0,
-            unread_seq_values,
-            last_read_through_seq,
-            noted.model_seen_seqs,
-            noted.shown_context_seqs,
+            json!({
+                "unreadSeqs": unread_seq_values,
+                "lastReadThroughSeq": last_read_through_seq,
+                "modelSeenSeqs": seen.iter().map(|&n|n as i64).collect::<Vec<_>>(),
+                "shownContextSeqs": shown.iter().map(|&n|n as i64).collect::<Vec<_>>(),
+            }),
         )
     };
-
-    let state = json!({
-        "unreadSeqs": final_unread_seqs,
-        "lastReadThroughSeq": final_last_read_through,
-        "modelSeenSeqs": final_model_seen,
-        "shownContextSeqs": final_shown_context,
-    });
     Value::Object(Map::from_iter([
         ("blocked".to_owned(), Value::Bool(false)),
         ("snapshot".to_owned(), snapshot),
@@ -317,4 +335,30 @@ pub(crate) fn process_with_turn(
         ("markedCount".to_owned(), Value::from(marked_count)),
         ("state".to_owned(), state),
     ]))
+}
+
+pub(crate) fn confirmed_messages<'a>(turn: &'a Value, direct: &'a Value) -> &'a [Value] {
+    if direct["kind"] != "reply" {
+        return &[];
+    }
+    if let Some(sent) = turn["sentMessages"].as_array() {
+        return sent;
+    }
+    if turn["sent"] == true {
+        return direct["messages"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+    }
+    &[]
+}
+
+pub(crate) fn recent_evictions(input: &Value, length: usize) -> usize {
+    let raw = crate::js::num(input["context"].get("recentLimit"));
+    let limit = if raw.is_nan() || raw == 0.0 {
+        100.0
+    } else {
+        raw
+    };
+    ((length as f64 - limit) as usize).min(length)
 }

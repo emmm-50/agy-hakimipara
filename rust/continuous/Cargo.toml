@@ -6,5 +6,5 @@ publish = false
 
 [dependencies]
 hakimi-bm25 = { path = ".." }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

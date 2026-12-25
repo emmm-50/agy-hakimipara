@@ -29,9 +29,19 @@ fn build_turn(input: &Value, reason: &str, is_direct: bool) -> Value {
 
 /// Processes a single queued event turn by composing route, stream, message, delay, and finish.
 pub(crate) fn process(input: &Value, cuts: &mut crate::PreviewCuts<'_>) -> Value {
-    let (reason, is_direct, post_mute_wait_explicit_at, speaker_wake_batch) =
-        crate::route::decide(input);
+    process_routed(input, cuts, crate::route::decide(input))
+}
 
+pub(crate) fn process_routed(
+    input: &Value,
+    cuts: &mut crate::PreviewCuts<'_>,
+    (reason, is_direct, post_mute_wait_explicit_at, speaker_wake_batch): (
+        Option<String>,
+        bool,
+        bool,
+        Value,
+    ),
+) -> Value {
     let (reason_val, plan, result, outcome) = match reason {
         None => (Value::Null, Value::Null, Value::Null, Value::Null),
         Some(reason) => {

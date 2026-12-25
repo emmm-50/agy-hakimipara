@@ -31,18 +31,20 @@ fn current_batch(st: Option<&Value>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-pub fn decide(input: &Value) -> (Option<String>, bool, bool, Value) {
-    let st = input.get("st");
-    let tr = st
-        .and_then(|s| s.get("wakeConfig"))
-        .and_then(|w| w.get("triggers"));
-    let event = input.get("event");
-    let turn = input.get("turn");
+pub(crate) fn author(event: Option<&Value>) -> String {
+    event
+        .and_then(|e| {
+            e.get("user_id").filter(|v| !v.is_null()).or_else(|| {
+                e.get("sender")
+                    .and_then(|s| s.get("user_id"))
+                    .filter(|v| !v.is_null())
+            })
+        })
+        .map_or_else(String::new, js_to_string)
+}
 
-    let is_private = input
-        .get("key")
-        .and_then(Value::as_str)
-        .is_some_and(|k| k.starts_with("private:"));
+pub(crate) fn mentions(input: &Value) -> (String, String, Vec<AtSegment>) {
+    let event = input.get("event");
     let fallback_self_id = input
         .get("selfUserId")
         .map_or_else(String::new, js_to_string);
@@ -78,6 +80,23 @@ pub fn decide(input: &Value) -> (Option<String>, bool, bool, Value) {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+
+    (fallback_self_id, effective_self_id, at_segments)
+}
+
+pub fn decide(input: &Value) -> (Option<String>, bool, bool, Value) {
+    let st = input.get("st");
+    let tr = st
+        .and_then(|s| s.get("wakeConfig"))
+        .and_then(|w| w.get("triggers"));
+    let event = input.get("event");
+    let turn = input.get("turn");
+
+    let is_private = input
+        .get("key")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.starts_with("private:"));
+    let (fallback_self_id, effective_self_id, at_segments) = mentions(input);
 
     let mut post_mute_wait_explicit_at = st
         .and_then(|s| s.get("postMuteWaitExplicitAt"))
@@ -137,15 +156,7 @@ pub fn decide(input: &Value) -> (Option<String>, bool, bool, Value) {
         );
     }
 
-    let speaker_id = event
-        .and_then(|e| {
-            e.get("user_id").filter(|v| !v.is_null()).or_else(|| {
-                e.get("sender")
-                    .and_then(|s| s.get("user_id"))
-                    .filter(|v| !v.is_null())
-            })
-        })
-        .map_or_else(String::new, js_to_string);
+    let speaker_id = author(event);
     let related = input.get("related").filter(|v| js_truthy(v));
     let has_related = related.is_some();
     let related_directed = related

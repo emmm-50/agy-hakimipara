@@ -72,7 +72,10 @@ pub(crate) fn sanitize_display_name(raw: Option<&Value>) -> String {
     out
 }
 
-fn configured_speaker_probability(wake: Option<&Value>, speaker_id: &str) -> Option<f64> {
+pub(crate) fn configured_speaker_probability(
+    wake: Option<&Value>,
+    speaker_id: &str,
+) -> Option<f64> {
     if speaker_id.is_empty() {
         return None;
     }
