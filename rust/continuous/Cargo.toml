@@ -8,3 +8,4 @@ publish = false
 hakimi-bm25 = { path = ".." }
 serde_json = { version = "1", features = ["preserve_order"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rusqlite = { version = "0.44.0", default-features = false }
