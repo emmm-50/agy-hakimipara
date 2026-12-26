@@ -47,29 +47,16 @@ pub(crate) fn root() -> PathBuf {
 pub struct Options {
     pub managed: bool,
     pub binary: Option<PathBuf>,
-    pub script: Option<PathBuf>,
     pub auth: Option<PathBuf>,
 }
 impl Options {
     pub fn empty(&self) -> bool {
-        !self.managed && self.binary.is_none() && self.script.is_none() && self.auth.is_none()
+        !self.managed && self.binary.is_none() && self.auth.is_none()
     }
     fn validate(&self) -> Result<()> {
         if let Some(bin) = &self.binary {
             if !bin.is_absolute() || !bin.is_file() {
                 return Err("invalid_model_binary");
-            }
-        }
-        #[cfg(feature = "node-fixtures")]
-        if let Some(script) = &self.script {
-            if self.binary.as_deref() != Some(Path::new(env!("HAKIMI_FIXTURE_NODE")))
-                || !local_file(script)
-                || !matches!(
-                    script.extension().and_then(|s| s.to_str()),
-                    Some("mjs" | "js" | "cjs")
-                )
-            {
-                return Err("invalid_model_script");
             }
         }
         Ok(())

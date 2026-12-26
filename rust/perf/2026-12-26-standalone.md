@@ -13,7 +13,7 @@
 - 使用旧版 SQLite 引擎生成的合成快照。导入 13 条历史、6 个成员、1 条事实、1 条关系、2 条审计、1 个会话、1 个未读项、1 条共享记忆、1 条用量、1 条反馈和 1 条暂停的提醒。跳过 1 个会话令牌。另带入角色卡、会话覆盖、初始提示、词条、群风格、1 个 WAV 和 1 张形象图。源目录 14 个文件的 SHA-256 均未变化。
 - 桌面 MCP 实际查询了会话、成员、用量、语音库和预设。越权会话查询、禁用审核下的测试发送和在线更新被拒绝。用配置样例单独导入时，缺失模式回落到 reserved2，缺失自号会给出提示。相同批次重导返回 alreadyImported，给纯配置批次补入数据后重导被拒绝。临时移走导入库后诊断报 imported_database_missing，放回后恢复。
 - 合成视频从入站到当前回合的 qq_get_message_video 返回 JPEG 九宫格预览。qq_slang_submit 返回待审核候选。未绑定的猫猫工作区守卫拒绝读文件，普通会话只读请求获准，命令请求交客户端询问。
-- 用[既有模拟消息端](../../scripts/test-onebot-client.mjs)验证反向连接和登录探测。另以显式启用 node-fixtures 的开发构建运行[旧 CLI 夹具](../../scripts/test-agy-client.mjs)。同一条思考片段在字符上限设为 1 时触发取消，正常上限下回合完成。通过私有 MCP 串行发送 100 条合成文本，全部返回 `ok sent=1`，整批 2.63 秒，未计入模型推理。用于此项的开发程序不在发行包中。
+- 用[既有模拟消息端](https://github.com/emmm-50/agy-hakimipara/blob/cd506f4b502b6b91cf469b5573d95269c5896c96/scripts/test-onebot-client.mjs)验证反向连接和登录探测。另以显式启用 node-fixtures 的开发构建运行[旧 CLI 夹具](https://github.com/emmm-50/agy-hakimipara/blob/cd506f4b502b6b91cf469b5573d95269c5896c96/scripts/test-agy-client.mjs)。同一条思考片段在字符上限设为 1 时触发取消，正常上限下回合完成。通过私有 MCP 串行发送 100 条合成文本，全部返回 `ok sent=1`，整批 2.63 秒，未计入模型推理。用于此项的开发程序不在发行包中。
 
 ## 同机固定输入
 

@@ -49,11 +49,6 @@ fn main() -> io::Result<()> {
             };
         } else if arg == "--model-bin" && opts.binary.is_none() {
             opts.binary = Some(args.next().ok_or_else(invalid)?.into());
-        } else if arg == "--model-script"
-            && cfg!(feature = "node-fixtures")
-            && opts.script.is_none()
-        {
-            opts.script = Some(args.next().ok_or_else(invalid)?.into());
         } else if arg == "--onebot-auth-file" && opts.auth.is_none() {
             opts.auth = Some(args.next().ok_or_else(invalid)?.into());
         } else if (arg == "--runtime" || arg == "--host" || arg == "--sessions")

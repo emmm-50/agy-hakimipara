@@ -34,30 +34,21 @@ Required Notice:
 
 ## 二、第三方组件与架构合规说明
 
-### 2.1 运行时 npm 依赖
+### 2.1 Rust 与控制台组件
 
-本软件仅依赖以下公开开源 npm 包（各自依其包内开源许可授权）：
-
-| 组件 | 许可 | 用途 |
-| --- | --- | --- |
-| `@modelcontextprotocol/sdk` | MIT | 本地安全 MCP Server 协议通信 |
-| `@modelcontextprotocol/ext-apps` | MIT | 客户端左侧栏全局全屏与侧边栏 MCP App 原生界面通信 |
-| `js-yaml` | MIT | 角色与提示词元数据解析 |
-| `zod` | MIT | MCP 工具输入参数 Schema 强校验 |
+Rust 依赖版本见源码中的 `rust/continuous/Cargo.lock`。控制台内嵌 MIT 许可的 `@modelcontextprotocol/ext-apps`，发行目录附带 `ext-apps.LICENSE` 与 `ext-apps.NOTICE`。旧版组件说明见 [Node 分支](https://github.com/emmm-50/agy-hakimipara/blob/node/NOTICE.md)。
 
 ### 2.1.1 内置开源组件与贴图资源致谢
 
 | 组件 / 资源包 | 许可 | 著作权与来源 |
 | --- | --- | --- |
 | `assets/stickers/gemini-neko/`（Gemini猫娘 v2.2，48 张） | MIT | Copyright (c) 2026 jiangnanquan (<https://github.com/jiangnanquan/agy-meme>)，完整许可文本随附于 `assets/stickers/gemini-neko/LICENSE` |
-| `src/vendor/qrcode.js`（零依赖 QR 矩阵编码器） | MIT | Copyright (c) 2009 Kazuhiko Arase，完整许可文本随附于 `src/vendor/qrcode.LICENSE` |
-| Bilibili 扫码连接与 WBI 接口协议参考 | MIT | 参考致谢 `dsh-bili-whale` (<https://github.com/Alterssss/dsh-bili-whale>) 社区公开接口实践 |
 
 ### 2.2 已彻底移除的组件声明
 
 为确保开源合规与协议通用性，本软件已**完全剥离并移除**上游曾使用的 `@snowluma/sdk`、`@snowluma/mcp`、`@deepseek-ai/*` 及任何 `postinstall` 补丁脚本：
 - 仓库中不包含任何第三方 QQ 客户端专有二进制、注入模块或非公开协议代码。
-- 机器人通信层由 [`src/onebot-client.js`](src/onebot-client.js) 基于 Node.js 原生 `node:http` / `node:crypto` 按照公开的 [OneBot v11 标准规范](https://github.com/botuniverse/onebot-11) 独立实现，支持用户自行选择并接入 NapCatQQ、Lagrange.OneBot、LLOneBot 等任意兼容 OneBot v11 的机器人端。
+- Rust 机器人通信层按公开的 [OneBot v11 标准规范](https://github.com/botuniverse/onebot-11) 实现。
 
 ### 2.3 独立关系声明
 
@@ -71,11 +62,10 @@ Required Notice:
 
 | 目的地 | 传输的数据 | 默认状态 | 控制方式 |
 | --- | --- | --- | --- |
-| 本机 Google Antigravity 客户端内置引擎 / `agy` CLI | 白名单会话内的聊天上下文、图片与工具返回结果 | 启用 | 在控制台暂停会话或停止插件 |
-| 用户配置的 OneBot v11 端点（默认本机 `127.0.0.1`） | 收发的 QQ 消息段、表情与只读群/好友查询动作 | 启用 | 在控制台「机器人接入」页修改或断开 |
-| Bilibili Web 接口（`passport.bilibili.com` / `api.bilibili.com` / `api.vc.bilibili.com`） | 用户主动开启 B 站扫码登录、视频阅读或私信/评论互动时的接口请求（凭据仅存本机 `state/`，绝不外传） | 默认关闭 | 在控制台「B站接入」页扫码连接、控制开关或退出登录 |
-| `web_search`（自定义搜索 API 或 Bing 回退） | 搜索关键词（含群黑话自动研究词条） | 启用 | 关闭黑话自动研究或不配置搜索 API |
-| `web_fetch` / 媒体下载 | 模型查阅的公网网页 URL 或聊天图片 CDN 地址 | 启用 | 由 `src/safe-fetch.js` 强制拦截一切内网、回环及保留 IP |
+| 用户授权的模型 CLI | 允许访问的会话上下文、图片与工具结果 | 关闭 | 模型与会话配置 |
+| 用户配置的 OneBot v11 端点 | 消息段、媒体、群与好友查询 | 关闭 | 连接与发送权限 |
+| 搜索、网页抓取与媒体服务 | 查询词、目标 URL 或媒体内容 | 关闭 | 对应服务及工具权限 |
+| 用户指定的语音或生图服务 | 合成文本、提示词或参考素材 | 关闭 | 对应服务及外部程序配置 |
 
 ---
 

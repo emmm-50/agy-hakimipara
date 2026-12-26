@@ -12,17 +12,10 @@ node scripts/privacy-scan.mjs --history      # 追加扫描全部 Git 历史（�
 node scripts/privacy-scan.mjs --json         # 机读输出
 ```
 
-也可以使用：
-
-```bash
-npm run privacy-scan
-npm run privacy-scan:history
-```
+扫描脚本只使用 Node.js 内置模块和 Git。
 
 - `--history` 需要完整克隆；浅克隆可先运行 `git fetch --unshallow`。
 - 历史扫描按历史 blob 检查，同一内容不会因出现在多个提交中而重复报告。
-- 当前已知历史问题为 **15 处旧提交中的本机路径**；具体文件和提交以扫描输出为准，
-  不再只是早期某一篇文档。
 - 当前工作树扫描通过不代表历史干净，普通修复提交也不会消除历史命中。
 
 退出码：`0` = 未发现命中，`1` = 有命中，`2` = 规则或扫描目录等执行错误。
@@ -82,11 +75,10 @@ npm run privacy-scan:history
 
 ```yaml
 - name: Privacy scan
-  run: node scripts/privacy-scan.mjs --tracked-only
+  run: node scripts/privacy-scan.mjs --tracked-only --history
 ```
 
-CI 只扫描当前 checkout 的已跟踪文件。历史扫描需要完整克隆且耗时更长，作为发布前人工检查，
-不替代工作树扫描，也不要求通过改写历史来“刷绿”。
+CI 使用完整克隆，同时扫描跟踪文件和 Git 历史。
 
 ## 六、历史扫描存档
 

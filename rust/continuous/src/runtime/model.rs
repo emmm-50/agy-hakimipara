@@ -227,7 +227,6 @@ impl Drop for Worker {
 
 pub(super) struct Pool {
     binary: PathBuf,
-    script: Option<PathBuf>,
     persistent_home: bool,
     dir: PathBuf,
     workers: HashMap<String, Worker>,
@@ -288,7 +287,6 @@ impl Pool {
         };
         Ok(Self {
             binary: opt.binary.clone().ok_or("missing_model_binary")?,
-            script: opt.script.clone(),
             persistent_home: opt.managed && cfg["persistentHome"] == true,
             dir: dir.into(),
             workers: HashMap::new(),
@@ -421,9 +419,6 @@ impl Pool {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(script) = &self.script {
-            cmd.arg(script);
-        }
         if self.persistent_home {
             super::local_proxy(&mut cmd);
             cmd.arg("--no-server");

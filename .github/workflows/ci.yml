@@ -1,4 +1,4 @@
-name: CI & Privacy Audit
+name: Rust build & privacy audit
 
 on:
   push:
@@ -8,33 +8,17 @@ on:
 permissions:
   contents: read
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 jobs:
   test-and-audit:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22.x'
-          cache: 'npm'
+      - name: Audit tracked files and Git history
+        run: node scripts/privacy-scan.mjs --tracked-only --history
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run full test suite (OneBot v11 + Dual Engine + Sandbox Guard)
-        run: npm test
-
-      - name: Run repository & git history privacy scan
-        run: npm run privacy-scan:history
+      - name: Build Linux release
+        run: cargo build --manifest-path rust/continuous/Cargo.toml --release --locked

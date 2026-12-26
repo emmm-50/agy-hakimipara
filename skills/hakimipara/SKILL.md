@@ -5,35 +5,8 @@ description: 打开和管理 QQ 控制台插件（支持 NapCat / SnowLuma / Ope
 
 # QQ 控制台指南
 
-本插件通过内置常驻 Sidecar (`agy-hakimipara/cat_studio`) 在后台运行 OneBot v11 ↔ Antigravity 桥接服务，并在客户端直接渲染完整的可视化管理界面。
+打开控制台时使用桌面插件提供的 `open_qq_cat_console`。仅查看 OneBot 连接和账户状态时调用只读的 `onebot_status`。
 
-## 1. 在客户端内一键打开面板（三种永不失联入口）
+若工具不可用，请检查客户端是否加载了 Rust 程序通过 `--export-plugin` 导出的插件目录。需要手动打开时，由操作者在对应发行目录本机运行 `./hakimi-continuous --console`。不要将带令牌的地址粘贴到聊天或日志。
 
-1. **客户端左侧主导航栏全屏入口（最推荐）**：启用插件后，客户端最左侧主栏直接常驻 **「QQ 控制台」** 图标，点击即可全屏打开完整控制台（不依赖任何聊天窗口状态）。
-2. **在对话中直接唤起面板**：调用 `agy-hakimipara_console` MCP 服务的 `open_qq_cat_console` 工具，或在回复中向用户提供胶囊链接：
-   ```markdown
-   [QQ 控制台](sidecar://agy-hakimipara/cat_studio/)
-   ```
-3. **系统浏览器免密全屏打开**：点击面板右上角的 `🌐` 按钮，或运行仓库根目录的 `打开猫猫控制台.bat`（`npm run console`）。
-
-## 2. 运行时数据与配置位置
-
-- **插件用户数据目录**：`~/.gemini/agy-hakimipara/`（支持 `npm run set-datadir` 跨盘重定向）
-  - `config.json`：OneBot 连接模式（`ws-reverse` / `ws` / `hybrid`）、端口、白名单与仿真参数（注意：不要在公开对话或提交中回显 `accessToken` 或 `consoleToken` 明文）。
-  - `roles/`：自定义哈基米人格卡 Markdown。
-  - `cat-workspace/`：带 `PreToolUse` 安全守卫的隔离聊天工作区。
-  - `state/`：会话映射、黑话库、表情收藏与用量账本。
-- **默认反向 WebSocket 接入地址**：`ws://127.0.0.1:3120/onebot/v11/ws`（具体端口以 `config.json` 的 `consolePort` 为准）。
-
-## 3. 常见接入指引
-
-1. 点击 `[QQ 控制台](sidecar://agy-hakimipara/cat_studio/)` 打开面板，展开 **「设置 → QQ 机器人」**。
-2. 选择对应的 OneBot v11 框架预设卡片（推荐 **NapCat · 反向 WebSocket**、**OpenQQ**、**SnowLuma** 或 **LLOneBot / Lagrange**）。
-3. 复制面板显示的反向 WebSocket 地址填入机器人框架的网络配置中，保存后在面板内一键勾选允许发言的群聊与管理员即可开始养哈基米！
-
-## 4. 桌面客户端 ↔ QQ / B站 跨端共享记忆工具
-
-当用户在桌面客户端希望与 QQ / B站 里的哈基米共享记忆，或询问猫猫在群里发生了什么趣事时，可直接调用 `agy-hakimipara_onebot` 服务中的桌面专属工具：
-- `desktop_hakimi_memory_list`：查看全部跨端共享记忆（含 `owner` 主人私密层、`public` 公开日常层与 `group_fun` 猫猫群聊见闻）。
-- `desktop_hakimi_memory_add`：将主人的近况、偏好或约定同步写入共享记忆本（默认 `visibility: "owner"` 仅对主人 QQ 私聊与主人 B站私信互通，对公开群聊物理隐藏；设为 `"public"` 则群聊也可自然提及）。
-- `desktop_hakimi_memory_delete`：删除过时的共享记忆条目。
+配置和会话保存在同目录的 `hakimi-data/`。导入旧数据前先确认目标副本，参见仓库的 `rust/continuous/README.md`。

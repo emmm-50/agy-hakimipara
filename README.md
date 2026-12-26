@@ -34,9 +34,9 @@ cd dist/hakimi
 
 - [运行、权限和旧版快照迁移](rust/continuous/README.md) 介绍如何导入停止写入后的数据副本，选择配置并准备独立的模型环境。
 - [日常功能对照](rust/perf/2026-12-26-parity.md) 和 [固定输入性能记录](rust/perf/2026-12-26-standalone.md) 说明测试方法和适用范围。
-- [Node.js 版本](https://github.com/emmm-50/agy-hakimipara/tree/node) 保留旧界面和安装入口。主分支中的 JS 代码、N-API 适配器与离线样例仍可用于迁移对照。
+- [Node.js 版本](https://github.com/emmm-50/agy-hakimipara/tree/node) 保留旧界面和安装入口。主分支保留内嵌控制台的浏览器脚本和离线回放样例。
 
-**数据只保存在本机。** 请勿提交 `hakimi-data/`、旧版 `config.json`、聊天数据库、私人角色卡、运行日志、登录材料或导出后的插件目录。发布源码前可用仓库现有的 `npm run privacy-scan:history` 离线检查跟踪文件和 Git 历史。
+**数据只保存在本机。** 请勿提交 `hakimi-data/`、旧版 `config.json`、聊天数据库、私人角色卡、运行日志、登录材料或导出后的插件目录。发布源码前可用 `node scripts/privacy-scan.mjs --tracked-only --history` 离线检查跟踪文件和 Git 历史。仅[隐私扫描](docs/guides/PRIVACY.md)使用 Node.js，无需安装 npm 包。
 
 ## 许可
 
