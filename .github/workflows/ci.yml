@@ -13,12 +13,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --quiet
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            fetch --quiet --tags origin '+refs/heads/*:refs/remotes/origin/*' "$GITHUB_SHA"
+          git checkout --quiet --detach "$GITHUB_SHA"
 
       - name: Audit tracked files and Git history
-        run: node scripts/privacy-scan.mjs --tracked-only --history
+        run: cargo run --locked --release --manifest-path rust/privacy-scan/Cargo.toml -- --tracked-only --history
 
       - name: Build Linux release
         run: cargo build --manifest-path rust/continuous/Cargo.toml --release --locked

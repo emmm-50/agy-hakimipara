@@ -5,14 +5,15 @@
 
 ## 一、运行扫描
 
-```bash
-node scripts/privacy-scan.mjs                # 扫描已跟踪文件和未忽略的新文件（推荐）
-node scripts/privacy-scan.mjs --tracked-only # 只扫描 Git 已跟踪文件
-node scripts/privacy-scan.mjs --history      # 追加扫描全部 Git 历史（发布前运行）
-node scripts/privacy-scan.mjs --json         # 机读输出
-```
+从仓库根目录构建独立的 [Rust 扫描器](../../rust/privacy-scan)。默认使用 Git 列出已跟踪文件和未忽略的新文件。构建依赖已缓存时可以给 Cargo 加 `--offline`，扫描过程只读本地文件和 Git 对象。
 
-扫描脚本只使用 Node.js 内置模块和 Git。
+```sh
+cargo build --locked --release --manifest-path rust/privacy-scan/Cargo.toml --target-dir dist/target
+dist/target/release/privacy-scan
+dist/target/release/privacy-scan --tracked-only
+dist/target/release/privacy-scan --history
+dist/target/release/privacy-scan --tracked-only --history --json
+```
 
 - `--history` 需要完整克隆；浅克隆可先运行 `git fetch --unshallow`。
 - 历史扫描按历史 blob 检查，同一内容不会因出现在多个提交中而重复报告。
@@ -20,8 +21,9 @@ node scripts/privacy-scan.mjs --json         # 机读输出
 
 退出码：`0` = 未发现命中，`1` = 有命中，`2` = 规则或扫描目录等执行错误。
 
-扫描器通常读取 `git ls-files` 和未被忽略的未跟踪文件；Git 不可用时退化为目录遍历，
-并跳过 junction / symlink，避免递归进入仓库外目录。
+普通模式在源码包没有 Git 元数据时按忽略规则遍历目录，跳过符号链接。`--tracked-only` 必须能读取 Git 索引。`--history` 遇到浅克隆、对象缺失或批量读取失败会返回 2。
+
+工作树检查文件名、角色卡、账号和内容。历史扫描对本地全部引用可达的文本对象检查 Windows 路径、私钥头、带凭据 URL 和已知密钥前缀。两者的规则范围不同。
 
 ## 二、内置规则
 
@@ -46,7 +48,7 @@ node scripts/privacy-scan.mjs --json         # 机读输出
 
 模板为 [`privacy-rules.example.json`](../../scripts/privacy-rules.example.json)。复制为
 `scripts/privacy-rules.json` 后填写本机真实标识；该文件必须保持被 `.gitignore` 排除。
-本地规则会与内置默认规则一起使用。
+本地规则与内置默认规则合并。`deny` 使用 Rust 的 `fancy-regex` 语法，支持前后查找和 `i`、`m`、`s` 标志。全局匹配和 Unicode 默认开启，兼容 `g`、`u`。无法解析的规则或不支持的标志会使扫描失败。
 
 ```jsonc
 {
@@ -54,11 +56,11 @@ node scripts/privacy-scan.mjs --json         # 机读输出
     { "name": "我的真实群号", "pattern": "1001[0-9]{6}", "flags": "" }
   ],
   "denyFiles": ["notes/", "*.private.md"],
-  "allowPaths": ["docs/guides/VOICE.md", "scripts/console-ui-"]
+  "allowPaths": ["examples/public-templates/"]
 }
 ```
 
-`allowPaths` 支持前缀或 `*` 通配。它是已核实内容的误报豁免，不表示该文件以后无需检查。
+`denyFiles` 中以斜杠结尾的目录规则覆盖子文件。`allowPaths` 支持前缀或 `*` 通配。它是已核实内容的误报豁免，不表示该文件以后无需检查。
 
 ## 四、敏感信息已经提交或公开
 
@@ -75,7 +77,7 @@ node scripts/privacy-scan.mjs --json         # 机读输出
 
 ```yaml
 - name: Privacy scan
-  run: node scripts/privacy-scan.mjs --tracked-only --history
+  run: cargo run --locked --release --manifest-path rust/privacy-scan/Cargo.toml -- --tracked-only --history
 ```
 
 CI 使用完整克隆，同时扫描跟踪文件和 Git 历史。

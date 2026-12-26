@@ -7732,7 +7732,6 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
       <div id="voiceList" class="meta" style="margin-top:8px">点「刷新语音库」加载…</div>
       <div class="meta" style="margin-top:6px">
         上限：时长 <code>maxSeconds</code>、体积 <code>maxBytes</code>、频率 <code>maxPerMinute</code>/<code>maxPerHour</code>（见下方配置区）。
-        命令行等价工具：<code>node scripts/send-voice.mjs list-voice</code>（经桥接）或 <code>node voice-cli.mjs</code>（独立工具，在上级 <code>voice-tool/</code> 里直连 OneBot 网关）。
       </div>
       </div></details>
 
@@ -9486,7 +9485,7 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
             </div>
           </div>
           <div id="doctorReportBox" class="wake-monitor-list">
-            <div class="meta">点击右侧「立即全面体检」或控制台加载后自动完成 6 项诊断（命令行等价：<code>npm run doctor</code>）。</div>
+            <div class="meta">点击「开始体检」运行诊断。也可以在发行目录执行 <code>./hakimi-continuous --doctor</code>。</div>
           </div>
         </section>
 <section id="section-test-send" data-page="operations" class="card">
@@ -9535,7 +9534,7 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
       <details class="settings-group" style="margin-top:8px">
         <summary>展开查看与管理本地扩展目录</summary>
         <div class="settings-content">
-      <div class="meta" style="margin:6px 0">将 <code>.mjs</code> / <code>.js</code> 放入数据目录 <code>extensions/</code> 即可自动热加载（自定义斜杠命令 / <code>onMessage</code> / <code>onBeforeWake</code> / <code>onAfterReply</code>），单扩展报错自动隔离，不影响主链路。</div>
+      <div class="meta" style="margin:6px 0">此版本不加载本地脚本扩展。</div>
       <div id="extList" class="tool-log-table">加载中…</div>
         </div>
       </details>

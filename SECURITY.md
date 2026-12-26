@@ -39,4 +39,4 @@
 
 1. **必须配置白名单**：保持 `allowAllWhenEmpty: false`（默认值），仅在控制台勾选受信任的测试群或好友。
 2. **仅监听本机回环**：不要把桥接端口或 OneBot 无鉴权端口直接暴露到公网网卡。
-3. **发布或分享前运行隐私扫描**：执行 `node scripts/privacy-scan.mjs --tracked-only --history` 确认零个人账号、路径或密钥残留。
+3. **发布或分享前运行隐私扫描**：运行 [Rust 隐私扫描器](docs/guides/PRIVACY.md)，人工复核个人账号、路径和凭据。

@@ -915,7 +915,7 @@ function renderExtensionsTable(data) {
   if (!listEl) return;
   const list = Array.isArray(data?.extensions) ? data.extensions : [];
   if (!list.length) {
-    listEl.innerHTML = '<div class="meta">当前未加载活动扩展；可在数据目录 <code>extensions/</code> 中把 <code>_example-ping.example.mjs</code> 改名为 <code>ping.mjs</code> 测试热加载。</div>';
+    listEl.innerHTML = '<div class="meta">当前未加载活动扩展。</div>';
     return;
   }
   let html = '<table><tr><th>扩展名 / ID</th><th>版本</th><th>能力</th><th>状态</th><th>统计 / 错误</th><th>操作</th></tr>';
