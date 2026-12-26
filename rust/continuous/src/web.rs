@@ -222,3 +222,11 @@ pub(crate) fn handle(name: &str, cfg: &Value, args: &Value, online: bool) -> Res
     }
     Ok(result)
 }
+
+pub(crate) fn qq_media(url: &str, limit: usize) -> Result<Vec<u8>> {
+    let (_, r) = fetch::get(url, limit, true)?;
+    if r.status != 200 {
+        return Err("media_download_failed".into());
+    }
+    Ok(r.body)
+}

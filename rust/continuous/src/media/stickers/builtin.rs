@@ -1,13 +1,8 @@
-//! The manifests are the complete address space. Never append user-provided
-//! strings to a directory. Opening each component relative to its parent
-//! descriptor rejects symlinks even when names change during a request.
+//! Built-in stickers are embedded from the shipped manifests at build time.
 use base64::{engine::general_purpose::STANDARD, Engine};
-use nix::{
-    fcntl::{open, openat, OFlag},
-    sys::stat::Mode,
-};
 use serde_json::{json, Value};
-use std::{fs::File, io::Read, os::unix::fs::MetadataExt, path::Path, sync::OnceLock};
+use std::sync::OnceLock;
+include!(concat!(env!("OUT_DIR"), "/stickers.rs"));
 
 const PACKS: [(&str, &str); 3] = [
     (
@@ -36,7 +31,7 @@ pub(super) fn entries() -> &'static [Value] {
             let Ok(meta)=serde_json::from_str::<Value>(raw)else{continue;};
             let Some(items)=meta["items"].as_object()else{continue;};
             for (file,item) in items{
-                if file.contains(['/','\\']) || file.contains("..") || !(file.ends_with(".png")|| file.ends_with(".jpg")){continue;}
+                if bundled(&format!("local:{pack}/{file}")).is_none() || file.contains(['/','\\']) || file.contains("..") || !(file.ends_with(".png")|| file.ends_with(".jpg")){continue;}
                 let id=format!("local:{pack}/{file}");
                 result.push(json!({"id":id,"resId":id,"desc":item["desc"],"tags":item["tags"],"usage":item["usage"],
                     "builtin":true,"localNote":"","md5":"","source":"builtin","useCount":0,"lastUsedAt":0}));
@@ -62,28 +57,7 @@ fn resolve(raw: &str) -> Option<&'static Value> {
 }
 
 fn read(entry: &Value) -> Option<(String, &'static str)> {
-    let (pack, file) = entry["id"]
-        .as_str()?
-        .strip_prefix("local:")?
-        .split_once('/')?;
-    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
-    let dirs = flags | OFlag::O_DIRECTORY;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2)?;
-    let mut dir = open(root, dirs, Mode::empty()).ok()?;
-    for component in ["assets", "stickers", pack] {
-        dir = openat(&dir, component, dirs, Mode::empty()).ok()?;
-    }
-    let file = File::from(openat(&dir, file, flags, Mode::empty()).ok()?);
-    let meta = file.metadata().ok()?;
-    const LIMIT: u64 = 1536 * 1024;
-    if !meta.is_file() || meta.nlink() != 1 || meta.len() > LIMIT {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 != meta.len() {
-        return None;
-    }
+    let bytes = bundled(entry["id"].as_str()?)?;
     let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
     } else if bytes.starts_with(b"\xff\xd8\xff") {

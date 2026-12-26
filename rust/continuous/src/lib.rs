@@ -70,8 +70,8 @@ mod staged;
 mod stream;
 mod tool_bridge;
 mod usage_records;
-pub mod voice_text;
 mod view;
+pub mod voice_text;
 pub use view::sanitize_str;
 
 use serde_json::Value;
@@ -231,4 +231,18 @@ impl<'a> PreviewCuts<'a> {
         self.escapes.push((marker, high));
         marker
     }
+}
+
+/// A deployed executable owns its adjacent data folder. Cargo builds keep the
+/// existing isolated workspace. Neither path depends on cwd, HOME or source files.
+pub fn data_root() -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("executable path");
+    let dir = exe.parent().expect("executable directory");
+    if let Some(parent) = dir
+        .parent()
+        .filter(|p| p.ends_with(".local-rust/continuous-target"))
+    {
+        return parent.parent().unwrap().to_owned();
+    }
+    dir.join("hakimi-data")
 }

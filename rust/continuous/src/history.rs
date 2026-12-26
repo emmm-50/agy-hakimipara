@@ -11,11 +11,7 @@ const APP_ID: i64 = 0x48434c30; // HCL0
 const VERSION: i64 = 1;
 
 pub fn open(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap();
-    let local = root.join(".local-rust");
+    let local = crate::data_root();
     let directory = local.join("history");
     let filename = path.file_name().ok_or("missing database filename")?;
     let target = directory.join(filename);

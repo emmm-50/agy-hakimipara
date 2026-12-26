@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) struct Job(pub PathBuf);
+pub(crate) struct Job(pub PathBuf);
 impl Job {
     pub fn new(root: &Path) -> Result<Self, String> {
         let id =

@@ -1,10 +1,21 @@
 //! Scope-bound read operations. Never return raw API packets, file references
 //! or upstream diagnostic strings to the host.
+#[path = "clip.rs"]
+mod clip;
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use delivery::{request, Receipt};
 use hakimi_continuous::{sanitize_str, sensitive_text};
+use std::path::Path;
 
 impl Platform {
+    pub(crate) fn cancel_query(&self, id: u64) {
+        if let Ok(jobs) = self.jobs.lock() {
+            if let Some(job) = jobs.active.iter().find(|j| j.query_id == Some(id)) {
+                job.cancel.store(true, Ordering::Release);
+            }
+        }
+    }
     pub(crate) fn query(&self, id: u64, plan: &Value) -> Result<()> {
         if !matches!(
             plan["kind"].as_str(),
@@ -25,6 +36,7 @@ impl Platform {
         let thread = thread::Builder::new()
             .name("onebot-read".into())
             .spawn(move || {
+                crate::service_http::set_cancel(signal.clone());
                 let result = read(&owner, &signal, &plan)
                     .unwrap_or_else(|code| json!({"ok":false,"error":code}));
                 if !owner.stopped() && !signal.load(Ordering::Acquire) {
@@ -33,6 +45,7 @@ impl Platform {
             })
             .map_err(|_| "platform_thread_failed")?;
         jobs.active.push(Job {
+            query_id: Some(id),
             thread,
             turn,
             cancel,
@@ -167,32 +180,173 @@ fn description(node: &Value) -> (String, bool) {
     (clean(&body, 600), body.chars().count() > 600)
 }
 
-fn images(node: &Value, allowed: Option<&[Value]>, max: usize, out: &mut Vec<Value>) {
-    if max == 0 {
-        return;
+fn message(owner: &Shared, cancel: &Cancel, plan: &Value) -> Result<Value> {
+    let key = plan["key"].as_str().ok_or("invalid_read_scope")?;
+    let id = number(&plan["messageId"]).ok_or("invalid_message_id")?;
+    let data = fetch(owner, cancel, "get_msg", json!({"message_id":id}))?;
+    if number(&data["message_id"]) != Some(id)
+        || !same_scope(&data, key)
+        || data["recalled"] == true
+        || data["isRecalled"] == true
+    {
+        return Err("platform_scope_mismatch");
     }
-    let mut index = 0;
-    for part in parts(node) {
-        if out.len() >= max {
+    Ok(data)
+}
+
+fn selected(owner: &Shared, cancel: &Cancel, plan: &Value, online: bool) -> Result<Vec<Value>> {
+    let rows = plan["visible"]
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 8)
+        .ok_or("invalid_media_plan")?;
+    if rows.iter().any(|r| {
+        r["key"] != plan["key"]
+            || r["messageId"] != plan["messageId"]
+            || r["seq"] != rows[0]["seq"]
+            || !matches!(r["index"].as_u64(), Some(1..=8))
+    }) {
+        return Err("invalid_media_plan");
+    }
+    let mut entries = inline::entries(owner, plan).unwrap_or_default();
+    if !online {
+        entries.retain(|x| encoded(&x["data"]).is_some())
+    }
+    if entries.len() == rows.len() {
+        return Ok(entries);
+    }
+    let msg = match message(owner, cancel, plan) {
+        Ok(d) => d,
+        Err("platform_scope_mismatch") => return Err("platform_scope_mismatch"),
+        Err(_) if !entries.is_empty() => return Ok(entries),
+        Err(e) => return Err(e),
+    };
+    for (i, part) in parts(&msg)
+        .iter()
+        .filter(|x| inline::kind(x).is_some())
+        .take(8)
+        .enumerate()
+    {
+        if inline::kind(part) != plan["kind"].as_str()
+            || !rows.iter().any(|r| r["index"] == i + 1)
+            || entries.iter().any(|r| r["index"] == i + 1)
+        {
+            continue;
+        }
+        entries.push(json!({"index":i+1,"type":part["type"],"data":part["data"]}));
+    }
+    entries.sort_by_key(|v| v["index"].as_u64());
+    Ok(entries)
+}
+
+fn encoded(data: &Value) -> Option<&str> {
+    let s = ["base64", "data", "file", "url"]
+        .into_iter()
+        .find_map(|k| {
+            data[k].as_str().filter(|s| {
+                !s.is_empty()
+                    && (matches!(k, "base64" | "data")
+                        || s.starts_with("base64://")
+                        || s.starts_with("data:"))
+            })
+        })?;
+    let s = s.strip_prefix("base64://").unwrap_or(s);
+    if s.starts_with("data:") {
+        Some(s.split_once(";base64,")?.1)
+    } else {
+        Some(s)
+    }
+}
+fn url(data: &Value) -> Option<&str> {
+    ["url", "file"]
+        .into_iter()
+        .find_map(|k| data[k].as_str().filter(|s| s.starts_with("https://")))
+}
+
+// Gateway lookup accepts only a bare, bounded file token obtained from a
+// scope-checked message. Never interpret the response as a filesystem path.
+fn lookup(owner: &Shared, cancel: &Cancel, data: &Value, action: &str) -> Option<Value> {
+    let safe = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 512
+            && !v.contains("..")
+            && v.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.+=@-".contains(&c))
+    };
+    let id = ["file_id", "fileId"]
+        .into_iter()
+        .find_map(|k| data[k].as_str().filter(|s| safe(s)));
+    let file = data["file"].as_str().filter(|s| safe(s)).or(id)?;
+    let mut params = json!({"file":file});
+    if action == "get_record" {
+        params["out_format"] = "mp3".into()
+    }
+    if let Some(id) = id.filter(|_| action == "get_file") {
+        params["file_id"] = id.into()
+    }
+    fetch(owner, cancel, action, params).ok()
+}
+fn picture(
+    data: &Value,
+    index: usize,
+    sticker: bool,
+    online: bool,
+    reference: bool,
+) -> Option<Value> {
+    if let Some(pic) = super::picture::extract(data, index, sticker) {
+        return Some(pic);
+    }
+    // Some gateways use data or a data URI in url. Preserve any declared
+    // MIME type for picture::extract to compare with the actual bytes.
+    if let Some(raw) = data["data"].as_str().or_else(|| {
+        data["url"]
+            .as_str()
+            .filter(|s| s.starts_with("base64://") || s.starts_with("data:image/"))
+    }) {
+        if let Some(pic) = super::picture::extract(&json!({"base64":raw}), index, sticker) {
+            return Some(pic);
+        }
+    }
+    if !online {
+        return None;
+    }
+    let mut pic = crate::web::reference(url(data)?).ok()?;
+    // Match the MCP block limit. A generated-image reference bypasses MCP.
+    if !reference && pic["data"].as_str()?.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    pic["index"] = index.into();
+    pic["kind"] = if sticker { "sticker" } else { "image" }.into();
+    Some(pic)
+}
+fn images(owner: &Shared, cancel: &Cancel, plan: &Value) -> Result<Value> {
+    let reference = plan["reference"] == true;
+    let online = plan["online"] == true || reference;
+    let mut pics = Vec::new();
+    for entry in selected(owner, cancel, plan, online)? {
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled");
+        }
+        let d = &entry["data"];
+        let index = entry["index"].as_u64().ok_or("invalid_media_index")? as usize;
+        let sticker = entry["type"] == "mface";
+        let read = |v: &Value| picture(v, index, sticker, online, reference);
+        let pic = read(d).or_else(|| {
+            if entry["type"] == "face" {
+                return None;
+            }
+            read(&lookup(owner, cancel, d, "get_image")?)
+        });
+        if let Some(pic) = pic {
+            pics.push(pic)
+        }
+        if pics.len() == if reference { 2 } else { 5 } {
             break;
         }
-        if !matches!(
-            part["type"].as_str(),
-            Some("image" | "face" | "mface" | "video" | "record" | "file")
-        ) {
-            continue;
-        }
-        index += 1;
-        if !matches!(part["type"].as_str(), Some("image" | "mface"))
-            || allowed.is_some_and(|items| !items.iter().any(|i| i["index"] == index))
-        {
-            continue;
-        }
-        if let Some(image) = super::picture::extract(&part["data"], index, part["type"] == "mface")
-        {
-            out.push(image);
-        }
     }
+    if pics.is_empty() {
+        return Err("image_unavailable");
+    }
+    Ok(json!({"ok":true,"images":pics}))
 }
 
 fn forward(data: &Value, max: usize) -> Result<Value> {
@@ -223,7 +377,21 @@ fn forward(data: &Value, max: usize) -> Result<Value> {
         if text.is_empty() {
             continue;
         }
-        images(node, None, max, &mut pics);
+        for (i, p) in parts(node)
+            .iter()
+            .filter(|p| inline::kind(p).is_some())
+            .enumerate()
+        {
+            if pics.len() >= max {
+                break;
+            }
+            if matches!(p["type"].as_str(), Some("image" | "mface")) {
+                if let Some(pic) = super::picture::extract(&p["data"], i + 1, p["type"] == "mface")
+                {
+                    pics.push(pic)
+                }
+            }
+        }
         messages.push(json!({"sender":clean(name,40),"time":node["time"].as_i64(),"text":text,"textTruncated":truncated}));
     }
     if messages.is_empty() && !rows.is_empty() {
@@ -247,60 +415,14 @@ pub(super) fn read(owner: &Shared, cancel: &Cancel, plan: &Value) -> Result<Valu
                 read["maxImages"].as_u64().unwrap_or_default().min(5) as usize,
             )
         }
-        Some("images" | "detail") => {
-            if plan["kind"] == "images" {
-                if let Some(data) = super::inline::images(owner, plan) {
-                    return Ok(data);
-                }
+        Some("images") => images(owner, cancel, plan),
+        Some("detail") => {
+            let data = message(owner, cancel, plan)?;
+            let (text, truncated) = description(&data);
+            if text.is_empty() {
+                return Err("invalid_message_response");
             }
-            let id = number(&plan["messageId"]).ok_or("invalid_message_id")?;
-            let data = fetch(owner, cancel, "get_msg", json!({"message_id":id}))?;
-            if number(&data["message_id"]) != Some(id)
-                || !same_scope(&data, key)
-                || data["recalled"] == true
-                || data["isRecalled"] == true
-            {
-                return Err("platform_scope_mismatch");
-            }
-            if plan["kind"] == "detail" {
-                let (text, truncated) = description(&data);
-                if text.is_empty() {
-                    return Err("invalid_message_response");
-                }
-                Ok(json!({"ok":true,"text":text,"textTruncated":truncated}))
-            } else {
-                let mut pics = vec![];
-                let allowed = plan["visible"].as_array().ok_or("invalid_media_plan")?;
-                images(&data, Some(allowed), 5, &mut pics);
-                if pics.is_empty() && plan["reference"] == true {
-                    let media = parts(&data).iter().filter(|p| {
-                        matches!(
-                            p["type"].as_str(),
-                            Some("image" | "face" | "mface" | "video" | "record" | "file")
-                        )
-                    });
-                    for (i, p) in media.enumerate() {
-                        if !matches!(p["type"].as_str(), Some("image" | "mface"))
-                            || !allowed.iter().any(|v| v["index"] == i + 1)
-                        {
-                            continue;
-                        }
-                        if let Some(url) = p["data"]["url"].as_str() {
-                            pics.push(
-                                crate::web::reference(url)
-                                    .map_err(|_| "reference_download_failed")?,
-                            );
-                            if pics.len() == 2 {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if pics.is_empty() {
-                    return Err("no_supported_inline_image");
-                }
-                Ok(json!({"ok":true,"images":pics}))
-            }
+            Ok(json!({"ok":true,"text":text,"textTruncated":truncated}))
         }
         _ => Err("unsupported_platform_read"),
     }
@@ -329,78 +451,96 @@ impl MediaReader {
         images.truncate(3);
         Ok(images)
     }
-    pub(crate) fn audio(
+    fn clips(
         &self,
-        root: &std::path::Path,
+        root: &Path,
+        plan: &Value,
+        cancel: &Cancel,
+        online: bool,
+        video: bool,
+    ) -> Result<Vec<Value>> {
+        let mut result = Vec::new();
+        let limit: usize = if video { 50 << 20 } else { 8 << 20 };
+        let mut error = if video {
+            "video_unavailable"
+        } else {
+            "audio_unavailable"
+        };
+        for entry in selected(&self.0, cancel, plan, online)?.into_iter().take(2) {
+            let source = &entry["data"];
+            let actions: &[&str] = if video {
+                &["get_file"]
+            } else {
+                &["get_record", "get_file"]
+            };
+            let fallback = actions
+                .iter()
+                .filter_map(|action| lookup(&self.0, cancel, source, action));
+            for data in std::iter::once(source.clone()).chain(fallback) {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("cancelled");
+                }
+                let body = encoded(&data)
+                    .filter(|raw| raw.len() <= limit.div_ceil(3) * 4)
+                    .and_then(|raw| STANDARD.decode(raw).ok())
+                    .or_else(|| {
+                        online
+                            .then(|| crate::web::qq_media(url(&data)?, limit).ok())
+                            .flatten()
+                    });
+                let Some(body) = body.filter(|v| !v.is_empty() && v.len() <= limit) else {
+                    continue;
+                };
+                let parsed = if video {
+                    clip::grid(root, &body, cancel)
+                } else {
+                    crate::voice::incoming(root, &body, &|| cancel.load(Ordering::Acquire))
+                        .map_err(|_| "audio_decode_failed")
+                };
+                match parsed {
+                    Ok(mut v) => {
+                        v["index"] = entry["index"].clone();
+                        result.push(v);
+                        break;
+                    }
+                    Err(e) => error = e,
+                }
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled");
+        }
+        if video && result.is_empty() {
+            return Err(error);
+        }
+        Ok(result)
+    }
+    pub(crate) fn video(
+        &self,
+        root: &Path,
         plan: &Value,
         cancel: &Cancel,
         online: bool,
     ) -> Result<Value> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        let key = plan["key"].as_str().ok_or("invalid_read_scope")?;
+        if plan["kind"] != "video" {
+            return Err("invalid_media_plan");
+        }
         let id = number(&plan["messageId"]).ok_or("invalid_message_id")?;
-        let mut files = vec![];
-        if let Some(data) = inline::images(&self.0, plan) {
-            for entry in data["images"].as_array().into_iter().flatten() {
-                if let Some(raw) = entry["data"].as_str() {
-                    files.push(raw.to_owned())
-                }
-            }
-        } else {
-            let data = fetch(&self.0, cancel, "get_msg", json!({"message_id":id}))?;
-            if number(&data["message_id"]) != Some(id)
-                || !same_scope(&data, key)
-                || data["recalled"] == true
-                || data["isRecalled"] == true
-            {
-                return Err("platform_scope_mismatch");
-            }
-            let mut i = 0;
-            for part in parts(&data) {
-                if !matches!(
-                    part["type"].as_str(),
-                    Some("image" | "face" | "mface" | "video" | "record" | "file")
-                ) {
-                    continue;
-                }
-                i += 1;
-                if !matches!(part["type"].as_str(), Some("record" | "file"))
-                    || !plan["visible"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v["index"] == i))
-                {
-                    continue;
-                }
-                let d = &part["data"];
-                if let Some(s) = d["base64"]
-                    .as_str()
-                    .or_else(|| d["file"].as_str().filter(|s| s.starts_with("base64://")))
-                    .or_else(|| d["url"].as_str())
-                {
-                    files.push(s.into())
-                }
-            }
+        let images = self.clips(root, plan, cancel, online, true)?;
+        Ok(json!({"ok":true,"messageId":id,"mode":"grid","images":images}))
+    }
+    pub(crate) fn audio(
+        &self,
+        root: &Path,
+        plan: &Value,
+        cancel: &Cancel,
+        online: bool,
+    ) -> Result<Value> {
+        if plan["kind"] != "audio" {
+            return Err("invalid_media_plan");
         }
-        let mut clips = vec![];
-        for raw in files.iter().take(2) {
-            let bytes = if raw.starts_with("https://") && online {
-                crate::service_http::public_request(raw, "GET", &[], &[], 8 << 20, 12)
-                    .ok()
-                    .filter(|r| r.status == 200)
-                    .map(|r| r.body)
-            } else {
-                STANDARD
-                    .decode(raw.strip_prefix("base64://").unwrap_or(raw))
-                    .ok()
-            };
-            if let Some(bytes) = bytes {
-                if let Ok(clip) =
-                    crate::voice::incoming(root, &bytes, &|| cancel.load(Ordering::Acquire))
-                {
-                    clips.push(clip)
-                }
-            }
-        }
+        let id = number(&plan["messageId"]).ok_or("invalid_message_id")?;
+        let clips = self.clips(root, plan, cancel, online, false)?;
         let transcript = fetch(
             &self.0,
             cancel,
@@ -408,7 +548,12 @@ impl MediaReader {
             json!({"message_id":id.to_string()}),
         )
         .ok()
-        .and_then(|r| r["text"].as_str().map(|t| clean(t, 800)))
+        .and_then(|r| {
+            r["text"]
+                .as_str()
+                .or_else(|| r["data"]["text"].as_str())
+                .map(|t| clean(t, 800))
+        })
         .unwrap_or_default();
         if transcript.is_empty() && clips.is_empty() {
             return Err("audio_unavailable");

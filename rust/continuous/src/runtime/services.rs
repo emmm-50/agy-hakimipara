@@ -92,7 +92,7 @@ impl Call {
         Ok(())
     }
     fn references(&self, host: &Host, now: i64) -> Result<Vec<Value>> {
-        let audio = self.route == "audio";
+        let audio = matches!(self.route.as_str(), "audio" | "video");
         let ids = if audio {
             vec![self.args["messageId"].clone()]
         } else if self.route == "generate" {
@@ -104,7 +104,7 @@ impl Call {
             return Ok(vec![]);
         };
         let name = if audio {
-            "qq_get_message_audio"
+            self.name.as_str()
         } else {
             "qq_get_message_images"
         };
@@ -325,6 +325,11 @@ fn run(
                 r => r,
             }
         }
+        "video" => {
+            Ok(reader
+                .ok_or("platform_unavailable")?
+                .video(root, &c.plans[0], &stop, online)?)
+        }
         "audio" => Ok(reader.ok_or("platform_unavailable")?.audio(
             root,
             &c.plans[0],
@@ -440,6 +445,9 @@ impl Services {
     pub(super) fn busy(&self, id: &str) -> bool {
         !id.is_empty()
             && (self.receipts.contains_key(id) || self.jobs.values().any(|j| j.call.turn == id))
+    }
+    pub(super) fn media_online(&self) -> bool {
+        self.cfg["enabled"] == true && self.cfg["online"] == true
     }
     pub(super) fn working(&self) -> bool {
         !self.jobs.is_empty() || !self.receipts.is_empty()

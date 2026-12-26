@@ -48,6 +48,15 @@ pub(crate) struct Bridge {
 }
 pub(crate) struct Admin(Listener);
 
+// Linux Unix socket names are capped at 107 bytes. Address the same inode
+// via an open directory so a relocated release can have a long path.
+pub(crate) fn socket_at<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    use std::os::fd::AsRawFd;
+    let dir = fs::File::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let alias = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        .join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    f(&alias)
+}
 fn valid_dir(dir: &Path) -> bool {
     dir.starts_with(root())
         && dir.canonicalize().ok().as_deref() == Some(dir)
@@ -97,7 +106,8 @@ impl Listener {
         } else {
             dir.join(format!("a{}", random_hex::<8>()?))
         };
-        let listener = UnixListener::bind(&path).map_err(|_| "mcp_bind_failed")?;
+        let listener =
+            socket_at(&path, |p| UnixListener::bind(p)).map_err(|_| "mcp_bind_failed")?;
         let ep = Arc::new(Endpoint {
             handle,
             model,
@@ -150,7 +160,7 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         self.ep.closed.store(true, Ordering::Release);
-        if UnixStream::connect(&self.path).is_ok() {
+        if socket_at(&self.path, |p| UnixStream::connect(p)).is_ok() {
             if let Some(w) = self.worker.take() {
                 let _ = w.join();
             }
@@ -246,7 +256,7 @@ fn connect(path: &Path, admin: bool) -> io::Result<UnixStream> {
     {
         return Err(io::Error::other("invalid_mcp_socket"));
     }
-    UnixStream::connect(path)
+    socket_at(path, |p| UnixStream::connect(p))
 }
 fn transport(path: &Path, admin: bool) -> io::Result<()> {
     let mut channel = connect(path, admin)?;

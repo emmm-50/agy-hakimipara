@@ -19,6 +19,7 @@ pub(super) fn tool(
         "canReadMessageDetail",
         "canReadImages",
         "canReadAudio",
+        "canReadVideo",
         "canReadForward",
         "canSendSticker",
         "canReadStickerImage",

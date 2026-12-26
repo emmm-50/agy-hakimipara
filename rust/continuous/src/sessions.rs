@@ -215,7 +215,7 @@ impl Sessions {
             || input["turnId"] != f.id()
             || !matches!(
                 input["op"].as_str(),
-                Some("getAudio" | "getImages" | "getForwardMsg" | "getMessageDetail")
+                Some("getVideo" | "getAudio" | "getImages" | "getForwardMsg" | "getMessageDetail")
             )
             || !crate::session_policy::apply(&mut input, &mut None)
             || crate::incoming::paused(&input)

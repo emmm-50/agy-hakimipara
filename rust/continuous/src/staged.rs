@@ -282,6 +282,7 @@ fn prepare(
         "canSearchWeb",
         "canFetchWeb",
         "canReadAudio",
+        "canReadVideo",
         "canReportFeedback",
         "canUseReminders",
         "canReadForward",

@@ -12,6 +12,7 @@ macro_rules! registry {($(($name:literal,$flag:literal,$route:literal,$fields:li
 pub const ALL:&[Spec]=&[$(Spec{name:$name,flag:$flag,route:$route,fields:$fields,description:$desc}),*];
 }}
 registry! {
+ ("qq_get_message_video","canReadVideo","video","messageId:i! mode","读取本会话可见短视频的九宫格抽帧预览，mode 为 grid。"),
  ("qq_get_message_audio","canReadAudio","audio","messageId:i!","读取本会话可见的语音与转写。"),
  ("qq_speak","canSendVoice","speak","text! throughSeq:n","朗读短句。只有 verified 为真才表示已回读到语音段。"),
  ("qq_list_voices","canSendVoice","list","probe:b","查询语音库、时长和限制。"),
@@ -65,6 +66,9 @@ impl Spec {
     }
     pub fn validate(&self, args: &Value, key: &str) -> Result<(), &'static str> {
         let invalid = "invalid_tool_arguments";
+        if self.route == "video" && args.get("mode").is_some_and(|m| m != "grid") {
+            return Err("video_grid_only");
+        }
         if args.get("key").is_some_and(|v| v != key) {
             return Err("scope_mismatch");
         }

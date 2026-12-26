@@ -23,11 +23,7 @@ use std::{
 type Result<T> = std::result::Result<T, &'static str>;
 type Response = SyncSender<Result<String>>;
 pub(crate) fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .join(".local-rust/r")
+    hakimi_continuous::data_root().join("r")
 }
 #[derive(Default)]
 pub struct Options {
@@ -516,7 +512,9 @@ impl<'a> Runtime<'a> {
             let keys = self.host.overview_keys(&request);
             if let Some((plan, reply)) = resolved {
                 out.result = resolve::finish(&plan, &current, &reply, &keys).to_string();
-            } else if let Some(plan) = resolve::plan(&request, &current, &keys) {
+            } else if let Some(mut plan) = resolve::plan(&request, &current, &keys) {
+                let online = plan["kind"] == "images" && self.services.media_online();
+                plan["online"] = online.into();
                 self.query_id = self.query_id.wrapping_add(1);
                 let id = self.query_id;
                 if self.queries.len() >= 32
@@ -530,7 +528,8 @@ impl<'a> Runtime<'a> {
                     self.queries.insert(
                         id,
                         Query {
-                            until: Instant::now() + Duration::from_secs(6),
+                            until: Instant::now()
+                                + Duration::from_secs(if online { 150 } else { 6 }),
                             request,
                             plan,
                             tx: rpc.take().unwrap(),
@@ -657,8 +656,11 @@ fn drive(
                 break;
             }
             let time = now();
-            rt.queries.retain(|_, q| {
+            rt.queries.retain(|id, q| {
                 if q.until <= Instant::now() {
+                    if let Some(p) = &rt.platform {
+                        p.cancel_query(*id)
+                    }
                     let _ = q.tx.try_send(Err("platform_timeout"));
                     false
                 } else {

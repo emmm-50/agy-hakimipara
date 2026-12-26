@@ -15,3 +15,6 @@ ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] 
 nix = { version = "0.30", default-features = false, features = ["signal","process","fs"] }
 sha2 = "0.10"
 base64 = "0.23"
+
+[build-dependencies]
+serde_json = "1"

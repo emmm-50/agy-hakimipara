@@ -15,6 +15,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("markRead", "canMarkRead"),
     ("getImages", "canReadImages"),
     ("getAudio", "canReadAudio"),
+    ("getVideo", "canReadVideo"),
     ("getSelfImage", "canGetSelfImage"),
     ("sendSelfImage", "canSendSelfImage"),
     ("sendVoice", "canSendVoice"),

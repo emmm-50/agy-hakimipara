@@ -133,7 +133,8 @@ fn tool_reply(name: &str, raw: &str) -> Value {
         fields.contains_key("error") || fields.get("ok").is_some_and(|v| v.get() == "false");
     if matches!(
         name,
-        "qq_get_message_images"
+        "qq_get_message_video"
+            | "qq_get_message_images"
             | "qq_get_forward_msg"
             | "qq_get_sticker_image"
             | "qq_get_self_image"

@@ -15,14 +15,7 @@ fn meta() -> Value {
 // Reuse the upstream adapter and actual ext-apps bundle. No Node server,
 // bridge discovery, installed runtime, or external script is involved.
 fn html() -> Option<String> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)?;
-    let bundle = root.join("node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js");
-    if bundle.canonicalize().ok()? != bundle {
-        return None;
-    }
-    let source = std::fs::read_to_string(bundle).ok()?;
+    let source = include_str!("../../vendor/ext-apps/app-with-deps.js");
     let (body, exports) = source
         .rsplit_once("export{")
         .or_else(|| source.rsplit_once("export {"))?;
@@ -46,12 +39,7 @@ fn html() -> Option<String> {
         "(function(){{{}\nglobalThis.__MCP_EXT_APPS__={{{map}}};}})();",
         body.replace("</script", "<\\/script")
     );
-    let original = include_str!("../../../../src/mcp-console-app.js");
-    let adapter = original
-        .split_once("const adapterScript = `")?
-        .1
-        .split_once("`;")?
-        .0
+    let adapter = include_str!("adapter.html")
         .replace("${getBridgePort()}", "0")
         .replace("${extAppsIife}", &iife);
     let mut page = assets::PAGE.replacen("<head>", &format!("<head>\n{adapter}"), 1);

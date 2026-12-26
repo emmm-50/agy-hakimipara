@@ -74,7 +74,7 @@ fn argument(op: &str, key: &str, v: &Value) -> bool {
         ("getPrompt", "section") => {
             matches!(v.as_str(), Some("role" | "config" | "memory" | "all"))
         }
-        ("getImages" | "getAudio", "messageId") => id(v),
+        ("getImages" | "getAudio" | "getVideo", "messageId") => id(v),
         ("getForwardMsg", "id") => {
             safe_seq_i64(Some(v)).is_some() || v.as_str().is_some_and(|s| !js_trim(s).is_empty())
         }
@@ -240,7 +240,9 @@ pub(crate) fn project(request: &Value) -> Result<Value, String> {
         "setWakeConfig" if args["config"].is_null() => return Err(INVALID.into()),
         "sendMessage" if args["messages"].is_null() => return Err(INVALID.into()),
         "getForwardMsg" if args["id"].is_null() => return Err(INVALID.into()),
-        "getMessageDetail" | "getImages" | "getAudio" if args["messageId"].is_null() => {
+        "getMessageDetail" | "getImages" | "getAudio" | "getVideo"
+            if args["messageId"].is_null() =>
+        {
             return Err(INVALID.into())
         }
         "upsertSharedMemory" | "appendMemory" if args["content"].is_null() => {
@@ -352,6 +354,7 @@ pub(crate) fn host_field(name: &str) -> bool {
             | "canReadPrompt"
             | "canReadImages"
             | "canReadAudio"
+            | "canReadVideo"
             | "canReadForward"
             | "canReadStickerImage"
             | "canSendSticker"
@@ -382,6 +385,7 @@ pub(crate) fn operation(name: &str) -> Option<&'static str> {
         "qq_reminder_remove" => "reminderRemove",
         "qq_get_prompt" => "getPrompt",
         "qq_get_message_audio" => "getAudio",
+        "qq_get_message_video" => "getVideo",
         "qq_get_message_images" => "getImages",
         "qq_get_forward_msg" => "getForwardMsg",
         "qq_get_sticker_image" => "getStickerImage",

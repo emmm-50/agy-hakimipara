@@ -1,4 +1,4 @@
-//! Volatile bytes for approved local media reads. The session owner receives
+//! Volatile bytes and URLs for approved media reads. The session owner receives
 //! only an opaque placeholder. A failed or duplicate enqueue cannot seed it.
 use super::*;
 use std::collections::VecDeque;
@@ -26,7 +26,33 @@ fn id(v: &Value) -> Option<String> {
 }
 fn encoded(s: &Value) -> bool {
     s.as_str()
-        .is_some_and(|s| s.starts_with("base64://") || s.starts_with("data:image/"))
+        .is_some_and(|s| s.starts_with("base64://") || s.starts_with("data:"))
+}
+
+// Match segments::media so an unrelated document cannot shift the indices
+// used by the host's visible read plan.
+pub(super) fn kind(part: &Value) -> Option<&'static str> {
+    Some(match part["type"].as_str()? {
+        "face" | "mface" | "image" => "images",
+        "record" => "audio",
+        "video" => "video",
+        "file" => {
+            let d = &part["data"];
+            let name = d["name"].as_str().or_else(|| d["file"].as_str())?;
+            match name
+                .trim()
+                .rsplit_once('.')?
+                .1
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "mp4" | "mov" | "avi" | "mkv" | "webm" => "video",
+                "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "amr" => "audio",
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
 }
 
 impl Platform {
@@ -40,52 +66,51 @@ impl Platform {
         let mut index = 0;
         let mut seen = false;
         for part in event["message"].as_array_mut().into_iter().flatten() {
-            let kind = part["type"].as_str().unwrap_or_default();
-            if !matches!(
-                kind,
-                "image" | "mface" | "face" | "file" | "video" | "record"
-            ) {
+            let category = kind(part);
+            if category.is_some() {
+                index += 1
+            } else if part["type"] != "file" {
                 continue;
             }
-            index += 1;
-            let picture = matches!(kind, "image" | "mface");
-            let sticker = kind == "mface";
-            let audio = matches!(kind, "record" | "file");
-            let data = &mut part["data"];
-            if !data.is_object() {
+            let is_file = part["type"] == "file";
+            let d = &part["data"];
+            if !d.is_object() {
                 continue;
             }
-            let inline =
-                data.get("base64").is_some() || encoded(&data["file"]) || encoded(&data["url"]);
-            if !inline {
+            let inline = d.get("base64").is_some() || encoded(&d["file"]) || encoded(&d["url"]);
+            let remote = ["url", "file"]
+                .into_iter()
+                .any(|k| d[k].as_str().is_some_and(|s| s.starts_with("https://")));
+            if !inline && !remote {
                 continue;
             }
             seen = true;
-            let obj = data.as_object_mut()?;
-            let supplied = obj
-                .remove("base64")
-                .or_else(|| obj.remove("file").filter(encoded))
-                .or_else(|| obj.remove("url").filter(encoded));
+            // Preserve only the segment fields consumed by the reader. In
+            // particular no user-supplied path can later become a local file.
+            let mut raw = json!({});
+            for k in ["base64", "file", "url"] {
+                if let Some(v) = d[k].as_str().filter(|v| {
+                    v.len() <= 6 * 1024 * 1024
+                        && (k == "base64" || encoded(&d[k]) || v.starts_with("https://"))
+                }) {
+                    raw[k] = v.into();
+                }
+            }
+            if index <= 8 && category.is_some() && !raw.as_object().unwrap().is_empty() {
+                entries.push(json!({"index":index,"kind":category,"type":part["type"],"data":raw}));
+            }
+            let obj = part["data"].as_object_mut()?;
+            obj.remove("base64");
             obj.remove("file");
             obj.remove("url");
             obj.remove("summary");
-            if audio && index <= 8 {
-                if let Some(raw) = supplied
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .filter(|s| s.len() <= 6 * 1024 * 1024)
-                {
-                    obj.insert("file".into(), "inline".into());
-                    entries.push(json!({"index":index,"audio":true,"data":raw}));
-                }
-            }
-            if picture && index <= 8 && entries.len() < 5 {
-                if let Some(raw) = supplied {
-                    if let Some(pic) = picture::extract(&json!({"base64":raw}), index, sticker) {
-                        obj.insert("file".into(), "inline".into());
-                        entries.push(pic);
-                    }
-                }
+            if let Some(k) = category {
+                let placeholder = match (is_file, k) {
+                    (true, "audio") => "inline.mp3",
+                    (true, "video") => "inline.mp4",
+                    _ => "inline",
+                };
+                obj.insert("file".into(), placeholder.into());
             }
         }
         if seen {
@@ -124,7 +149,11 @@ impl Platform {
             let bytes = data
                 .entries
                 .iter()
-                .filter_map(|v| v["data"].as_str())
+                .flat_map(|v| {
+                    ["file", "url", "base64"]
+                        .into_iter()
+                        .filter_map(move |k| v["data"][k].as_str())
+                })
                 .map(str::len)
                 .sum();
             store.queue.push_back(Entry {
@@ -146,7 +175,7 @@ impl Platform {
     }
 }
 
-pub(super) fn images(owner: &Shared, plan: &Value) -> Option<Value> {
+pub(super) fn entries(owner: &Shared, plan: &Value) -> Option<Vec<Value>> {
     let key = plan["key"].as_str()?;
     let mid = id(&plan["messageId"])?;
     let rows = plan["visible"].as_array()?;
@@ -158,14 +187,12 @@ pub(super) fn images(owner: &Shared, plan: &Value) -> Option<Value> {
             && e.data.message_id == mid
             && e.created.elapsed() < Duration::from_secs(180)
     })?;
-    let pics: Vec<_> = entry
+    let matches: Vec<_> = entry
         .data
         .entries
         .iter()
-        .filter(|pic| {
-            (pic["audio"] == true) == (plan["kind"] == "audio")
-                && rows.iter().any(|r| r["index"] == pic["index"])
-        })
+        .filter(|v| v["kind"] == plan["kind"] && rows.iter().any(|r| r["index"] == v["index"]))
+        .cloned()
         .collect();
-    (!pics.is_empty()).then(|| json!({"ok":true,"images":pics}))
+    (!matches.is_empty()).then_some(matches)
 }

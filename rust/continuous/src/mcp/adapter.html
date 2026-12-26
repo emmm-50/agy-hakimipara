@@ -1,0 +1,122 @@
+<script>${extAppsIife}</script>
+<script>
+(function () {
+  window.__CAT_MCP_APP__ = true;
+  window.__CAT_SIDECAR__ = { embedded: true, mcpApp: true, consoleToken: 'mcp-app-managed', bridgePort: ${getBridgePort()} };
+
+  var ext = window.__MCP_EXT_APPS__ || {};
+  var AppClass = ext.App;
+  var applyDocumentTheme = ext.applyDocumentTheme;
+  var applyHostStyleVariables = ext.applyHostStyleVariables;
+  if (!AppClass) return;
+
+  var app = new AppClass({ name: 'QQ 控制台', version: '2.8.0' }, {}, { autoResize: false });
+  window.__catMcpAppInstance = app;
+
+  function syncTheme(_ctx) {
+    // 保留控制台主题设置；新用户默认浅色。
+    if (!window.__catUserPickedTheme && !document.documentElement.dataset.theme) {
+      document.documentElement.dataset.theme = 'light';
+      document.documentElement.style.colorScheme = 'light';
+    }
+  }
+
+  function openPage(page) {
+    if (!page) return;
+    if (document.readyState === 'loading') window.__consoleInitialPage = page;
+    else window.setConsolePage(page, { updateHash: false });
+  }
+  app.ontoolinput = function (params) {
+    var page = params && params.arguments && params.arguments.page;
+    openPage(page);
+  };
+  app.ontoolresult = function (res) {
+    var sc = res && res.structuredContent;
+    openPage(sc && sc.page);
+  };
+  app.onhostcontextchanged = function (ctx) { syncTheme(ctx); };
+
+  var readyPromise = app.connect().then(function () {
+    syncTheme(app.getHostContext());
+    return app;
+  }).catch(function (err) {
+    console.error('[qq-cat-mcp-app] connect failed:', err);
+    throw err;
+  });
+
+  // 严格遵守 Antigravity MCP App 单视图最多 4 个在途 serverTool 调用的限制（限流并发数为 3）
+  var MAX_CONCURRENT = 3;
+  var inFlight = 0;
+  var queue = [];
+
+  function pumpQueue() {
+    while (inFlight < MAX_CONCURRENT && queue.length > 0) {
+      var task = queue.shift();
+      inFlight += 1;
+      runTask(task);
+    }
+  }
+
+  function runTask(task) {
+    readyPromise.then(function () {
+      return app.callServerTool({
+        name: task.toolName,
+        arguments: task.args,
+      });
+    }).then(function (res) {
+      var sc = res && res.structuredContent;
+      if (!sc && res && Array.isArray(res.content) && res.content[0] && res.content[0].text) {
+        try { sc = JSON.parse(res.content[0].text); } catch (_) {}
+      }
+      task.resolve(sc || { ok: false, status: 500, error: 'Empty MCP tool response' });
+    }).catch(function (err) {
+      task.reject(err);
+    }).finally(function () {
+      inFlight -= 1;
+      pumpQueue();
+    });
+  }
+
+  window.__catMcpApiCall = function (reqPath, method, bodyObj) {
+    return new Promise(function (resolve, reject) {
+      queue.push({
+        toolName: 'qq_cat_api_proxy',
+        args: {
+          path: String(reqPath || ''),
+          method: String(method || 'GET').toUpperCase(),
+          body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined,
+        },
+        resolve: resolve,
+        reject: reject,
+      });
+      pumpQueue();
+    });
+  };
+
+  window.__catMcpOpenBrowser = function () {
+    return new Promise(function (resolve, reject) {
+      // 优先由本地服务端委托正在运行的桥接进程以其内存中的权威 consoleToken 直接拉起系统浏览器，
+      // 避免宿主因安全策略拦截 http://127.0.0.1 并静默 resolve { isError: true } 导致免密打开无响应
+      queue.push({
+        toolName: 'qq_cat_open_browser',
+        args: { clientHandlesOpen: false },
+        resolve: function (res) {
+          if (res && res.url && !res.openedByServer && app && typeof app.openLink === 'function') {
+            Promise.resolve(app.openLink({ url: res.url })).then(function (linkRes) {
+              if (linkRes && linkRes.isError) {
+                reject(new Error('宿主拦截了外部浏览器打开请求'));
+                return;
+              }
+              resolve(res);
+            }).catch(reject);
+            return;
+          }
+          resolve(res);
+        },
+        reject: reject,
+      });
+      pumpQueue();
+    });
+  };
+})();
+</script>

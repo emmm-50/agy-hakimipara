@@ -58,7 +58,7 @@ fn redirect(current: &str, location: &str) -> Option<String> {
     normalize(&target)
 }
 
-fn get(raw: &str, limit: usize, qq_only: bool) -> Result<(String, Response)> {
+pub(super) fn get(raw: &str, limit: usize, qq_only: bool) -> Result<(String, Response)> {
     let mut url = normalize(raw).ok_or("invalid_web_url")?;
     for _ in 0..=5 {
         if cancelled() {

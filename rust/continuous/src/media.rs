@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 pub(crate) fn permission(op: &str) -> Option<&'static str> {
     Some(match op {
+        "getVideo" => "canReadVideo",
         "getAudio" => "canReadAudio",
         "getImages" => "canReadImages",
         "getForwardMsg" => "canReadForward",
@@ -77,7 +78,9 @@ fn images(input: &Value) -> Value {
             .enumerate()
             .take(8)
         {
-            if !(if input["op"] == "getAudio" {
+            if !(if input["op"] == "getVideo" {
+                item["kind"] == "video"
+            } else if input["op"] == "getAudio" {
                 item["kind"] == "audio"
             } else {
                 matches!(item["kind"].as_str(), Some("face" | "image" | "sticker"))
@@ -143,7 +146,7 @@ pub(crate) fn run(input: &Value, basis: &mut Value) -> Value {
         return json!({"ok":false,"error":"tool_denied"});
     }
     match op {
-        "getAudio" | "getImages" => images(input),
+        "getVideo" | "getAudio" | "getImages" => images(input),
         "getForwardMsg" => forward(input),
         _ if basis["stickerConfig"]["enabled"] == false => {
             json!({"ok":false,"error":"stickers_disabled"})

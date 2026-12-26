@@ -261,6 +261,7 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         ("canSearchWeb", "webSearch"),
         ("canFetchWeb", "webFetch"),
         ("canReadAudio", "getAudio"),
+        ("canReadVideo", "getVideo"),
         ("canReadGroupStyle", "memory"),
         ("canReadSlang", "memory"),
         ("canWaitMessages", "waitMessages"),

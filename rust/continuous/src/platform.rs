@@ -86,6 +86,7 @@ fn endpoint(raw: &str, scheme: &str) -> Result<(SocketAddrV4, String)> {
 }
 
 struct Job {
+    query_id: Option<u64>,
     turn: String,
     cancel: Cancel,
     thread: JoinHandle<()>,
@@ -271,6 +272,7 @@ impl Platform {
             .spawn(move || batch.send(owner, signal))
             .map_err(|_| "platform_thread_failed")?;
         jobs.active.push(Job {
+            query_id: None,
             turn,
             cancel,
             thread,
