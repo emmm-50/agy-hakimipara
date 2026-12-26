@@ -241,12 +241,34 @@ fn import(batch: &str) -> Result<Value> {
     use sha2::{Digest, Sha256};
     let media = legacy_config::media_digest(&src).map_err(fail)?;
     init["sourceMediaId"] = media.clone().into();
-    init["sourceSettingsId"] = format!("{:x}", Sha256::digest(init.to_string())).into();
+    let fingerprint = |v: &Value| format!("{:x}", Sha256::digest(v.to_string()));
+    let mut normalized = init.clone();
+    normalized.sort_all_objects();
+    let digest = fingerprint(&normalized);
     let existing = path.try_exists()?;
     let old = if existing { read(&path)? } else { Value::Null };
     if existing {
-        if old["sourceSettingsId"] != init["sourceSettingsId"] {
-            return Err(fail("profile_exists_use_new_batch"));
+        if old["sourceSettingsId"] != digest {
+            // Earlier builds hashed insertion order. Replay the original
+            // config key order using only values from the new source.
+            let mut legacy = init.clone();
+            let mut source = legacy["config"].take();
+            let mut ordered = json!({});
+            for key in old["config"].as_object().into_iter().flat_map(|o| o.keys()) {
+                if let Some(value) = source.as_object_mut().unwrap().shift_remove(key) {
+                    ordered[key] = value;
+                }
+            }
+            ordered
+                .as_object_mut()
+                .unwrap()
+                .extend(source.as_object().unwrap().clone());
+            legacy["config"] = ordered;
+            if old["sourceSettingsId"] != fingerprint(&legacy)
+                && old["sourceSettingsId"] != fingerprint(&init)
+            {
+                return Err(fail("profile_exists_use_new_batch"));
+            }
         }
         check_snapshot(id, &old)?;
         if legacy_db::snapshot_id(&src).map_err(fail)?.as_deref() != old["snapshotId"].as_str() {
@@ -254,6 +276,7 @@ fn import(batch: &str) -> Result<Value> {
         }
     }
     let db = open_history(Path::new(&database(id))).map_err(|_| fail("history_open_failed"))?;
+    init["sourceSettingsId"] = digest.into();
     // Never re-enter a writing importer for an existing config-only profile.
     let imported = if existing && old["snapshotId"].is_null() {
         json!({"configOnly":true,"alreadyImported":true})
