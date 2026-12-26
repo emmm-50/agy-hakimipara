@@ -5,11 +5,27 @@ let currentLiveEffort = '';
 let currentActiveTurns = 0;
 let lastKnownStatus = null;
 
+function resolveCleanModelName(modelId) {
+  const m = String(modelId || '').trim();
+  if (!m) return '';
+  const sp = typeof splitModelAndEffort === 'function' ? splitModelAndEffort(m, m) : null;
+  if (sp) {
+    const matched = Array.isArray(msFamilies) ? msFamilies.find((f) => f.baseId === sp.baseId) : null;
+    if (matched?.cleanName) return matched.cleanName;
+    if (sp.cleanName) return sp.cleanName;
+  }
+  return m;
+}
+
 function formatModelBadge(model, effort) {
   const m = String(model || '').trim();
-  const e = String(effort || '').trim();
   if (!m) return '模型未指定';
-  return e && e !== 'none' ? `${m} · ${e}` : m;
+  const sp = typeof splitModelAndEffort === 'function' ? splitModelAndEffort(m, m) : null;
+  const baseName = resolveCleanModelName(m);
+  const eff = String(effort || sp?.suffixEffort || '').trim().toLowerCase();
+  if (!eff || eff === 'none') return baseName;
+  const shortEff = (typeof MS_EFFORT_SHORT_LABELS !== 'undefined' && MS_EFFORT_SHORT_LABELS[eff]) || eff;
+  return `${baseName} · ${shortEff}`;
 }
 
 function updateLiveModelChip(model, effort) {
@@ -44,17 +60,18 @@ function applyBackendBranding(status) {
 }
 
 const MS_EFFORT_DEFS = [
-  { id: 'low',    icon: '⚡', title: '低 · Low',    desc: '直觉秒回 · 高频水群闲聊' },
-  { id: 'medium', icon: '⚖️', title: '中 · Medium', desc: '均衡推荐 · 兼顾网感与速度' },
-  { id: 'high',   icon: '🧠', title: '高 · High（🐢 重型慢速）',   desc: '深度思考 · 群聊较慢（适合复杂查证）' },
-  { id: 'xhigh',  icon: '🌌', title: '极高 · XHigh（🐢 重型慢速）', desc: '超深推演 · 群聊很慢（旗舰高难预算）' },
-  { id: 'max',    icon: '🔥', title: '最大 · Max',   desc: '满血极限思考预算' },
+  { id: 'low',    icon: '⚡', title: '低',   desc: '直觉秒回 · 适合高频闲聊' },
+  { id: 'medium', icon: '⚖️', title: '中',   desc: '均衡推荐 · 兼顾网感与速度' },
+  { id: 'high',   icon: '🧠', title: '高',   desc: '深度思考 · 较慢，适合复杂查证' },
+  { id: 'xhigh',  icon: '🌌', title: '极高', desc: '超深推演 · 较慢，旗舰高难预算' },
+  { id: 'max',    icon: '🔥', title: '最大', desc: '极限思考预算' },
 ];
 
 const MS_FAMILY_DESCRIPTIONS = {
   'gemini-4-neon': '旗舰高频群聊主力 · 反应敏锐懂梗',
   'gemini-4-carbon': '全能深度均衡 · 长上下文最稳',
   'gemini-4-argon': '严谨逻辑推理 · 深度事实核查',
+  'gemini-4-helium': '轻快响应主力 · 兼顾速度与对话质感',
   'gemini-4-hydrogen': '高性价比全能主力 · 日常挂机推荐',
   'gemini-3.8-flash': '轻量极速秒回 · 日常挂机最省',
   'claude-opus-5-5': '殿堂级细腻文笔 · 极高活人角色感',
@@ -128,7 +145,9 @@ function buildModelFamilies(models, currentFullModel) {
         vendorIcon: sp.vendorIcon,
         vendorText: sp.vendorText,
         vendorLabel: sp.vendorLabel,
-        desc: MS_FAMILY_DESCRIPTIONS[sp.baseId.toLowerCase()] || String(item.group || '通用对话与推理模型'),
+        desc: MS_FAMILY_DESCRIPTIONS[sp.baseId.toLowerCase()]
+          || (sp.baseId.toLowerCase().includes('helium') ? '轻快响应主力 · 兼顾速度与对话质感' : '')
+          || String(item.group || '通用对话与推理模型'),
         variants: {},
         standaloneId: '',
       };
@@ -244,14 +263,13 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
     });
   }
 
-  // 1. 按厂商分组分行（第一排 Gemini、第二排 Claude、若有其他则第三排）；点选模型时原地复用 DOM 保留动效
+  // 1. 全部视图使用统一紧凑网格消除半行留白，分厂商视图按所选厂商过滤；点选模型时原地复用 DOM 保留动效
   const vendorOrder = msVendorFilter === 'all' ? ['gemini', 'claude', 'other'] : [msVendorFilter];
-  const groupedRows = [];
+  const orderedFams = [];
   for (const v of vendorOrder) {
-    const items = msFamilies.filter((f) => f.vendor === v);
-    if (items.length > 0) groupedRows.push({ vendor: v, items });
+    orderedFams.push(...msFamilies.filter((f) => f.vendor === v));
   }
-  const orderedFams = groupedRows.flatMap((g) => g.items);
+  const groupedRows = orderedFams.length > 0 ? [{ vendor: msVendorFilter, items: orderedFams }] : [];
   const existingCards = Array.from(grid.querySelectorAll('button.ms-model-card'));
   const sameModelLayout =
     orderedFams.length > 0 &&
@@ -352,7 +370,7 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
 
   if (hint) {
     const nextHint = curFam
-      ? `「${curFam.cleanName}」支持独立切换 ${activeSupportedKeys.map((k) => k.toUpperCase()).join(' / ')} 思考档位`
+      ? `${curFam.cleanName} 可选 ${activeSupportedKeys.length} 档`
       : '';
     if (hint.textContent !== nextHint) {
       hint.textContent = nextHint;
@@ -689,7 +707,7 @@ function populateDshModelSelect(models, currentModel, { stagger = false } = {}) 
     msSelectedEffort = sp.suffixEffort;
   }
   renderModelStudioUI();
-  if ((stagger || !window.__msInitialStaggered) && currentConsolePage === 'models' && typeof window.staggerRevealCards === 'function') {
+  if ((stagger || !window.__msInitialStaggered) && currentConsolePage === 'overview' && typeof window.staggerRevealCards === 'function') {
     window.__msInitialStaggered = true;
     window.staggerRevealCards(
       document.querySelectorAll('#msModelGrid .ms-model-card, #msEffortTrack'),
@@ -697,6 +715,20 @@ function populateDshModelSelect(models, currentModel, { stagger = false } = {}) 
     );
   }
 }
+
+const MS_EFFORT_SHORT_LABELS = { low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大' };
+function formatEffortChipLabel(effortId, effortDef) {
+  const shortLabel = MS_EFFORT_SHORT_LABELS[effortId];
+  if (shortLabel) return `思考：${shortLabel}`;
+  const rawTitle = effortDef ? String(effortDef.title || '').split(' · ')[0].trim() : '';
+  return `思考：${rawTitle || effortId || '—'}`;
+}
+
+document.getElementById('msEngineFold')?.addEventListener('toggle', function () {
+  if (this.open) {
+    requestAnimationFrame(() => syncLiquidEffortThumb({ immediate: true }));
+  }
+});
 
 async function refreshDshModel(force = false, opts = {}) {
   const msgEl = document.getElementById('dshEffortMsg');
@@ -713,7 +745,7 @@ async function refreshDshModel(force = false, opts = {}) {
     document.getElementById('dshModelText').textContent = spActive.cleanName || r.model || '-';
     const activeEffChip = document.getElementById('msActiveEffortChip');
     if (activeEffChip) {
-      activeEffChip.textContent = `思考：${effortDef ? effortDef.title : activeEffort}`;
+      activeEffChip.textContent = formatEffortChipLabel(activeEffort, effortDef);
     }
     document.getElementById('dshProviderText').textContent = r.provider || (isAgy ? 'antigravity' : '-');
 
@@ -726,14 +758,11 @@ async function refreshDshModel(force = false, opts = {}) {
     const matchedFam = msFamilies.find((f) => f.baseId === spActive.baseId);
     document.getElementById('dshModelText').textContent = matchedFam?.cleanName || spActive.cleanName || r.model || '-';
     if (activeEffChip) {
-      activeEffChip.textContent = `思考：${normDef ? normDef.title : normalizedEff}`;
+      activeEffChip.textContent = formatEffortChipLabel(normalizedEff, normDef);
     }
     updateLiveModelChip(r.model || '', normalizedEff);
 
-    const parts = [];
-    parts.push(`已聚合为 ${msFamilies.length} 款独立基座大模型（底层共 ${models.length} 个档位路由）`);
-    parts.push('切换后自动写入配置并热更新全部 QQ 会话，互不干扰客户端日常工作区');
-    document.getElementById('dshEffortNote').textContent = parts.join('；') + '。';
+    document.getElementById('dshEffortNote').textContent = `共 ${msFamilies.length} 款基座模型（${models.length} 个档位路由），点选后点击「应用模型与思考程度」热更新全部 QQ 会话。`;
     document.getElementById('dshEffortSideEffect').textContent = '';
 
     if (!opts.keepMsg && msgEl) {

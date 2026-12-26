@@ -192,6 +192,7 @@ function renderOnebotHealth(sl) {
   const ago = sl.lastPacketAgoMs;
   const receiving = Number.isFinite(ago);
   const implName = sl.implementation?.app_name ? `${sl.implementation.app_name}${sl.implementation.app_version ? ' ' + sl.implementation.app_version : ''}` : (sl.mode === 'ws-reverse' ? '反向 WS' : 'OneBot v11');
+  const implShort = sl.implementation?.app_name ? String(sl.implementation.app_name) : (sl.mode === 'ws-reverse' ? '反向 WS' : 'OneBot');
   const selfName = sl.self?.nickname ? `${sl.self.nickname} (${sl.self.user_id || ''})` : (sl.self?.user_id ? `QQ ${sl.self.user_id}` : '');
   if (navBadge) {
     navBadge.textContent = connected ? '已连' : '待配';
@@ -200,14 +201,17 @@ function renderOnebotHealth(sl) {
     strong.textContent = '状态告警';
     strong.className = 'err';
     hint.textContent = sl.hint || '已连接但状态异常，点击排查 ↗';
+    hint.title = '';
   } else if (!connected) {
     strong.textContent = '等待接入';
     strong.className = 'err';
     hint.textContent = sl.mode === 'ws-reverse' ? '等待机器人连入反向 WS · 点击配置 ↗' : '尚未连上 OneBot · 点击配置 ↗';
+    hint.title = '';
   } else {
     strong.textContent = !privacyEnabled() && selfName ? `在线 · ${sl.self.nickname || sl.self.user_id}` : '已连接';
     strong.className = 'ok';
-    hint.textContent = [implName, receiving ? fmtAgoMs(ago) + '前活跃' : '连接正常'].filter(Boolean).join(' · ');
+    hint.textContent = [implShort, receiving ? fmtAgoMs(ago) + '前活跃' : '连接正常'].filter(Boolean).join(' · ');
+    hint.title = implName;
   }
   if (!degraded) { el.style.display = 'none'; return; }
   document.getElementById('onebotWarnHint').textContent = sl.hint || 'OneBot 连接存在告警。';

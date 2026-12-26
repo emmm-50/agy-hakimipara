@@ -452,7 +452,7 @@ async function refreshRoles({ force = false } = {}) {
     }
     if (!force && nextSig === lastRolesRenderSig && box && box.children.length > 0) {
       const hint = document.getElementById('roleListHint');
-      if (hint) hint.textContent = roleCache.length ? `共 ${roleCache.length} 个 · 当前启用：${r.current || '无'}` : '';
+      if (hint) hint.textContent = roleCache.length ? `共 ${roleCache.length} 个` : '';
       return;
     }
     lastRolesRenderSig = nextSig;
@@ -521,7 +521,7 @@ async function refreshRoles({ force = false } = {}) {
       window.staggerRevealCards(box.querySelectorAll('.persona-item'), { baseDelay: 40, stepMs: 42 });
     }
     const hint = document.getElementById('roleListHint');
-    if (hint) hint.textContent = roleCache.length ? `共 ${roleCache.length} 个 · 当前启用：${r.current || '无'}` : '';
+    if (hint) hint.textContent = roleCache.length ? `共 ${roleCache.length} 个` : '';
     renderRoleEditor();
     // 首次进入页面时默认预载当前启用角色的内容到编辑器，点开就能直接改
     if (roleEditorState.mode === 'new' && !document.getElementById('newRoleName').value && r.current && names.includes(r.current)) {

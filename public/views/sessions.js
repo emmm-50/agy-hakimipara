@@ -1481,7 +1481,9 @@ document.getElementById('roleInjectMaxSave').addEventListener('click', async () 
 });
 
 // ── 模型与思考强度保存 / 刷新 ───────────────────────────────────────────────
-document.getElementById('dshModelRefresh').addEventListener('click', async function () {
+document.getElementById('dshModelRefresh').addEventListener('click', async function (ev) {
+  ev.preventDefault();
+  ev.stopPropagation();
   const msg = document.getElementById('dshEffortMsg');
   this.disabled = true;
   msg.textContent = '正在刷新模型列表…';

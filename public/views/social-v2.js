@@ -34,7 +34,10 @@ function renderV2CustomPresetCard(customPreset) {
   const waitText = cpW.preSleepWaitEnabled === true ? '5分蹲守开' : '蹲守关';
   const slangText = cpSlang.autoExtract === true || cpSlang.autoResearch === true ? '黑话学习开' : '黑话关';
   const savedTime = formatCustomPresetSavedAt(v2CustomPresetCache.savedAt);
-  if (badgeEl) badgeEl.textContent = savedTime ? `已存 · ${savedTime}` : '已存快照';
+  if (badgeEl) {
+    badgeEl.textContent = '已保存';
+    badgeEl.title = savedTime ? `保存于 ${savedTime}` : '已存快照';
+  }
   if (descEl) descEl.textContent = `${probPct}% 随机接话、${paText}、${waitText}、${slangText}；支持覆盖回所有配置与开关。`;
   if (capEl) capEl.textContent = `每小时最多 ${hourCap} 次`;
 }

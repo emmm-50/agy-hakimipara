@@ -544,7 +544,7 @@ document.getElementById('consoleTokenRandom').addEventListener('click', () => ch
 // Presentation layer: keep every existing control mounted so drafts and API contracts survive navigation.
 const consolePages = {
   settings: ['设置', '', '管理连接、模型、权限和可选频道。'],
-  models: ['模型与引擎', '', '选择模型、思考强度和推理后端。'],
+  models: ['推理引擎', '', '选择客户端内置引擎或独立 agy CLI 后端。'],
   stickers: ['表情包管理', '', '管理表情包、标签与去重。'],
   onboarding: ['机器人接入', '三步接入 OneBot，配置 QQ 机器人。', '支持 NapCatQQ、LLOneBot、Lagrange 等任意标准 OneBot v11 协议端，可视化配置连接与推理引擎。'],
   bilibili: ['B站接入', '扫码连上哔哩哔哩，陪你一起看片聊天。', '零依赖扫码接入 B 站账号，支持群聊直接读懂 BV 视频字幕与热评，以及私信与评论安全互动。'],

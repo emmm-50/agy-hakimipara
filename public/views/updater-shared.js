@@ -27,9 +27,14 @@ function setLgSliderPct(el) {
   const val = Number(el.value) || 0;
   const pct = max > min ? Math.min(100, Math.max(0, ((val - min) / (max - min)) * 100)) : 0;
   const pctStr = pct.toFixed(2) + '%';
+  const ratioStr = (pct / 100).toFixed(4);
   el.style.setProperty('--pct', pctStr);
+  el.style.setProperty('--ratio', ratioStr);
   const wrap = el.closest?.('.lg-lens-slider');
-  if (wrap) wrap.style.setProperty('--pct', pctStr);
+  if (wrap) {
+    wrap.style.setProperty('--pct', pctStr);
+    wrap.style.setProperty('--ratio', ratioStr);
+  }
 }
 
 // ── Apple Liquid Glass 果冻折射透镜滑块 60fps Hooke 物理引擎（含方向性惯性倾斜）──

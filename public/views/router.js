@@ -263,8 +263,8 @@ function setConsolePage(page, { updateHash = true, focus = false, target = '' } 
   }
   closeConsoleSearch();
   if (newGroup) triggerPageCardCascade(group);
-  if (page === 'models') requestAnimationFrame(() => syncLiquidEffortThumb({ immediate: true }));
   if (page === 'overview') {
+    requestAnimationFrame(() => syncLiquidEffortThumb({ immediate: true }));
     void refreshOverviewCostMetric();
   }
   if (page === 'slang') requestAnimationFrame(syncSlangTabIndicator);
@@ -448,13 +448,26 @@ function getLiveBridgeUptimeSec() {
   return bridgeUptimeBaseSec + Math.max(0, Math.floor((Date.now() - bridgeUptimeSyncedAtMs) / 1000));
 }
 
+function formatCompactUptime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${r}s`;
+  return `${r}s`;
+}
 function tickBridgeUptimeDisplay() {
   if (document.hidden) return;
   const sec = getLiveBridgeUptimeSec();
   if (sec === null) return;
   const formatted = formatObsUptime(sec);
+  const compact = formatCompactUptime(sec);
   const smVal = document.getElementById('smValBridge');
-  if (smVal && smVal.textContent !== formatted) smVal.textContent = formatted;
+  if (smVal) {
+    if (smVal.textContent !== compact) smVal.textContent = compact;
+    smVal.title = `运行时长 ${formatted}`;
+  }
   const obsUp = document.getElementById('obsUptimeText');
   if (obsUp) {
     const nextObs = `运行时长 ${formatted}`;
@@ -530,8 +543,10 @@ function renderSidebarServiceMonitor(status) {
   const uptimeSec = status.observability?.uptimeSec;
   syncBridgeUptimeClock(uptimeSec);
   const liveSec = getLiveBridgeUptimeSec();
-  const bridgeVal = liveSec != null ? formatObsUptime(liveSec) : '运行中';
+  const bridgeVal = liveSec != null ? formatCompactUptime(liveSec) : '运行中';
   setSidebarMonitorRow('smRowBridge', 'smDotBridge', 'smNameBridge', 'smValBridge', 'Bridge', 'ok', bridgeVal);
+  const smBridgeEl = document.getElementById('smValBridge');
+  if (smBridgeEl && liveSec != null) smBridgeEl.title = `运行时长 ${formatObsUptime(liveSec)}`;
 
   // 顶部总览结论
   const states = [obState, engState, 'ok'];
@@ -605,13 +620,13 @@ function updateOverview(status, modeLabel) {
       connection.className = 'status-badge online';
       metricDsh.textContent = `思考中 (${activeTurns})`;
       metricDsh.className = 'ok';
-      metricDshHint.textContent = `${agy.defaultModel || currentLiveModel || 'Antigravity'} · ${activeTurns} 个活跃回合`;
+      metricDshHint.textContent = `${useClientLs ? '客户端内置' : '独立 CLI'} · ${activeTurns} 个活跃回合`;
     } else {
       connection.textContent = useClientLs ? '客户端引擎就绪' : 'AGY CLI 就绪';
       connection.className = 'status-badge online';
       metricDsh.textContent = useClientLs ? '内置引擎就绪' : 'AGY CLI 就绪';
       metricDsh.className = 'ok';
-      metricDshHint.textContent = `${agy.defaultModel || currentLiveModel || 'Antigravity'} · ${useClientLs ? '免 CLI 直连' : '随时响应'}`;
+      metricDshHint.textContent = useClientLs ? '客户端内置 · 免 CLI 直连' : '独立 CLI 后端 · 随时响应';
     }
     if (currentConsoleGroup === 'sessions' && !document.hidden && typeof ensureLiveStream === 'function') ensureLiveStream();
   } else {
@@ -792,7 +807,7 @@ document.querySelectorAll('section[data-page]').forEach(section => {
   const label = section.querySelector('h2,strong')?.textContent;
   if (label) featureIndex.push({ page, label, target: section });
   section.querySelectorAll('details>summary,input,textarea,select').forEach(el => {
-    if (el.matches('input[type=hidden],.console-fold > summary') || el.closest('[hidden]:not([data-pane]):not(.slang-panel)')) return;
+    if (el.matches('input[type=hidden],.console-fold > summary,.ms-engine-summary') || el.closest('[hidden]:not([data-pane]):not(.slang-panel)')) return;
     const fieldLabel = el.labels?.[0]?.textContent || el.closest('.field,.row,.setting-row')?.querySelector('label,.setting-row-title')?.textContent;
     const text = el.tagName === 'SUMMARY' ? el.textContent : fieldLabel || el.getAttribute('aria-label') || el.placeholder;
     if (text?.trim()) featureIndex.push({ page, label: text.trim(), target: el });
@@ -842,12 +857,15 @@ searchInput.addEventListener('input', () => {
   searchResults.replaceChildren();
   if (!query) return closeConsoleSearch();
   const seen = new Set();
+  const seenLabels = new Set();
   const matches = featureIndex.filter(entry => entry.keywords.includes(query))
     .sort((a,b) => Number(searchText(b.label) === query) - Number(searchText(a.label) === query))
     .filter(entry => {
       const key = entry.field || entry.feature || entry.target;
-      if (seen.has(key)) return false;
+      const labelKey = `${entry.page}::${searchText(entry.label)}`;
+      if (seen.has(key) || seenLabels.has(labelKey)) return false;
       seen.add(key);
+      seenLabels.add(labelKey);
       return true;
     }).slice(0,12);
   if (!matches.length) {

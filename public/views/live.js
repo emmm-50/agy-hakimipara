@@ -631,7 +631,13 @@ function handleLiveEvent(ev) {
     const ef = ev.effort || currentLiveEffort;
     updateLiveModelChip(m, ef);
     const modelText = document.getElementById('dshModelText');
-    if (modelText && m) modelText.textContent = m;
+    if (modelText && m) {
+      modelText.textContent = typeof resolveCleanModelName === 'function' ? resolveCleanModelName(m) : m;
+    }
+    const activeEffChip = document.getElementById('msActiveEffortChip');
+    if (activeEffChip && ef && typeof formatEffortChipLabel === 'function') {
+      activeEffChip.textContent = formatEffortChipLabel(ef);
+    }
     appendLiveSystemNotice(`模型已切换：${formatModelBadge(m, ef)}`, ev.ts);
     return;
   }
