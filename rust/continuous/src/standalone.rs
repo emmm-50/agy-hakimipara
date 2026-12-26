@@ -79,6 +79,34 @@ pub(crate) fn active() -> Result<String> {
     let v = read(&data_root().join("active.json"))?;
     Ok(name(v["profile"].as_str().unwrap_or_default())?.to_owned())
 }
+pub(crate) fn console_secret() -> std::result::Result<String, &'static str> {
+    let path = data_root().join("console-token");
+    if !path.exists() {
+        return random_hex::<32>();
+    }
+    let file = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "invalid_console_token")?;
+    let m = file.metadata().map_err(|_| "invalid_console_token")?;
+    if !m.is_file() || m.nlink() != 1 || m.mode() & 0o077 != 0 || m.len() > 130 {
+        return Err("invalid_console_token");
+    }
+    let mut value = String::new();
+    file.take(131)
+        .read_to_string(&mut value)
+        .map_err(|_| "invalid_console_token")?;
+    let value = value.trim();
+    if !(16..=128).contains(&value.len())
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    {
+        return Err("invalid_console_token");
+    }
+    Ok(value.into())
+}
 pub(crate) fn permissive_desktop() -> bool {
     active()
         .and_then(|id| read(&settings(&id)))
@@ -474,6 +502,7 @@ pub fn command() -> Option<Result<()>> {
                     .unwrap()
                     .join(".hakimi-portable")
                     .is_file()
+                    && !data_root().join("service-owned").is_file()
                 {
                     supervisor::start()?;
                 }

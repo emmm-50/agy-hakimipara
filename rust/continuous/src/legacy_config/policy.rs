@@ -68,7 +68,7 @@ pub(super) fn build(raw: &mut Value, v2: &mut Value, mode: &str, report: &mut Re
     // The right to wake a model is an independent, stricter grant.
     let supported = matches!(mode, "reserved2" | "closed-agent" | "chat" | "reserved");
     let mut p = json!({"selfUserId":self_id.as_deref().unwrap_or(""),"ownerQQ":owner,"mode":mode,
- "enabled":supported,
+ "enabled":supported,"separateToolFlags":true,
  "allowAllWhenEmpty":false,"privacy":{"exposeUserId":v2["privacy"]["exposeUserId"]==true}});
     take(&mut v2["privacy"], "exposeUserId");
     if raw["allowAllWhenEmpty"] == false {

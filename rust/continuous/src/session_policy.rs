@@ -178,7 +178,9 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         && p["canSendMessage"] != false
         && input["canSendMessage"] != false
         && tool("sendMessage")
-        && tool(if private { "sendPrivate" } else { "sendGroup" })
+        // The original v2 flags govern only the legacy text aliases. The
+        // unified tool and the direct reply path have independent grants.
+        && (p["separateToolFlags"]==true || tool(if private { "sendPrivate" } else { "sendGroup" }))
         && action(matrix, group, "sendText");
     let at = send && action(matrix, group, "atMention");
     let allow_forward = action(matrix, group, "sendForward");
@@ -271,7 +273,12 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         ("canReadMessageDetail", "getMessageDetail"),
         ("allowLegacyMarkAll", "markRead"),
     ] {
-        input[field] = (enabled && input[field] == true && p[field] != false && tool(name)).into();
+        let contextual = p["separateToolFlags"] == true
+            && input["op"] == "prepare"
+            && matches!(field, "canRecallFacts" | "canRecallProfiles");
+        input[field] =
+            (enabled && input[field] == true && p[field] != false && (contextual || tool(name)))
+                .into();
     }
     for (flag, act) in [
         ("canSendVoice", "sendVoice"),
@@ -315,6 +322,7 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         && input["affectionConfig"]["llmEvalEnabled"] != false)
         .into();
     input["canUseTextAliases"] = (send
+        && tool(if private { "sendPrivate" } else { "sendGroup" })
         && mode == "reserved2"
         && p["canUseTextAliases"] != false
         && input["canUseTextAliases"] == true)

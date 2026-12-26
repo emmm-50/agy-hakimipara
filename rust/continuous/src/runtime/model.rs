@@ -425,6 +425,7 @@ impl Pool {
             cmd.arg(script);
         }
         if self.persistent_home {
+            super::local_proxy(&mut cmd);
             cmd.arg("--no-server");
         }
         if self.stream {

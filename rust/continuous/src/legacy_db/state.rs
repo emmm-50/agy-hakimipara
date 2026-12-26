@@ -46,6 +46,19 @@ pub(super) fn copy(
                 for m in session[field].as_array_mut().into_iter().flatten() {
                     check_scope(key, m)?;
                     let row = m.as_object_mut().ok_or("legacy_invalid_message")?;
+                    for k in [
+                        "text",
+                        "plain",
+                        "sender",
+                        "replyText",
+                        "quotedText",
+                        "preview",
+                        "replySender",
+                    ] {
+                        if let Some(value) = row.get_mut(k) {
+                            redact_text(value, stats)
+                        }
+                    }
                     // Restore context, not authority or a receipt for a new delivery.
                     for k in ["isOwner", "ownerLabel", "verifiedReceipt"] {
                         row.remove(k);

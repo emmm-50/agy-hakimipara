@@ -24,6 +24,22 @@ use std::{
 type Result<T> = std::result::Result<T, &'static str>;
 type Response = SyncSender<Result<String>>;
 pub(crate) const DEFAULT_MODEL: &str = "gemini-4-hydrogen-low";
+// Only local proxy endpoints set by the operator's service. Never forward
+// credentials, proxy URLs with userinfo, shell variables or a home directory.
+pub(crate) fn local_proxy(cmd: &mut std::process::Command) {
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        if let Ok(s) = std::env::var(key) {
+            if s.strip_prefix("http://127.0.0.1:")
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| p >= 1024 && p != 3120)
+            {
+                cmd.env(key, s);
+            }
+        }
+    }
+    cmd.env("NO_PROXY", "localhost,127.0.0.1,::1")
+        .env("no_proxy", "localhost,127.0.0.1,::1");
+}
 pub(crate) fn root() -> PathBuf {
     hakimi_continuous::data_root().join("r")
 }
@@ -253,7 +269,16 @@ impl<'a> Runtime<'a> {
             None
         };
         let console = if cfg["console"].is_object() {
-            Some(Console::start(&cfg["console"], handle.clone())?)
+            let shared = cfg["console"]["port"]
+                .as_u64()
+                .filter(|port| {
+                    explicit_profile
+                        && (1024..=65535).contains(port)
+                        && cfg["onebot"]["mode"] == "ws-reverse"
+                        && cfg["onebot"]["reversePort"] == *port
+                })
+                .map(|p| p as u16);
+            Some(Console::start(&cfg["console"], handle.clone(), shared)?)
         } else {
             None
         };
@@ -262,6 +287,8 @@ impl<'a> Runtime<'a> {
             Some(Platform::start(
                 &cfg["onebot"],
                 &config["policy"]["selfUserId"],
+                opts.managed && !synthetic,
+                console.as_ref().and_then(Console::relay),
                 move |v| {
                     callback.emit(Event::Gateway(0, v));
                 },

@@ -99,6 +99,7 @@ impl Settings {
             ..Default::default()
         };
         settings.update_affection(&config["affectionConfig"], false)?;
+        settings.legacy_preset(&config["legacyPreset"]);
         // With persistence enabled a reference can point to a saved card.
         // Validate these references after applying saved edits and deletions.
         let role_name = |settings: &Self, v: &Value| -> Result<String> {

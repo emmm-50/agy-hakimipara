@@ -100,9 +100,7 @@ pub(crate) fn config(payload: &Value, current: &Value) -> Result<Value> {
     let port = field("reversePort")
         .map_or(Some(0), Value::as_u64)
         .ok_or("invalid_platform_port")?;
-    if port != 0
-        && (!(1024..=65535).contains(&port) || port == 3120 || current["reversePort"] != port)
-    {
+    if port != 0 && (!(1024..=65535).contains(&port) || current["reversePort"] != port) {
         return Err("invalid_platform_port");
     }
     if next["wsUrl"].is_null() {

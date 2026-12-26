@@ -39,6 +39,49 @@ pub(super) fn social(v: &mut Value, out: &mut Value, report: &mut Report) {
  copy(&mut v[old],&mut out[new],fields,kind)
  }
  }
+    let wake = &mut v["wake"];
+    copy(
+        wake,
+        &mut out["wake"],
+        "speakerCooldownMs speakerWarmWindowMs speakerColdCooldownMs",
+        Kind::Integer,
+    );
+    copy(
+        wake,
+        &mut out["wake"],
+        "speakerColdProbability",
+        Kind::Number,
+    );
+    for name in [
+        "speakerAliases",
+        "speakerProbabilities",
+        "speakerColdProbabilities",
+        "speakerRelatedProbabilities",
+        "speakerRelatedColdProbabilities",
+    ] {
+        let entries = take(wake, name);
+        for (id, value) in entries.as_object().into_iter().flatten() {
+            let valid = !id.starts_with('0')
+                && id
+                    .parse::<u64>()
+                    .is_ok_and(|n| n > 0 && n <= 9_007_199_254_740_991)
+                && if name == "speakerAliases" {
+                    value.as_array().is_some_and(|a| {
+                        a.len() <= 100
+                            && a.iter().all(|v| {
+                                v.as_str().is_some_and(|s| s.len() <= 512 && !sensitive(s))
+                            })
+                    })
+                } else {
+                    value.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v))
+                };
+            if valid {
+                out["wake"][name][id] = value.clone()
+            } else {
+                report.unsupported += 1;
+            }
+        }
+    }
     let keywords = take(&mut v["wake"], "recommendedKeywords");
     if let Some(words) = keywords.as_array() {
         let kept: Vec<_> = words

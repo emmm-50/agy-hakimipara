@@ -133,17 +133,114 @@ fn incoming(owner: &Shared, stream: TcpStream, base: &str) {
     }
 }
 
-pub(super) fn reverse(owner: Arc<Shared>, listener: TcpListener, base: String) {
+// The legacy loopback listener serves the console and OneBot on one port.
+// Classify by the request target without consuming any part of the HTTP
+// request. The console still verifies Host, Origin and its own token.
+fn route(owner: &Shared, stream: TcpStream, base: &str, console: Option<u16>) {
+    let Some(port) = console else {
+        return incoming(owner, stream, base);
+    };
+    let mut buf = [0u8; 2048];
+    let until = Instant::now() + Duration::from_secs(3);
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .is_err()
+    {
+        return;
+    }
+    while !owner.stopped() && Instant::now() < until {
+        let Ok(n) = stream.peek(&mut buf) else { return };
+        if n == 0 {
+            return;
+        }
+        let mut words = buf[..n].split(|b| *b == b' ');
+        let method = words.next().unwrap();
+        let Some(target) = words.next() else {
+            thread::sleep(POLL);
+            continue;
+        };
+        if words.next().is_none() && n < buf.len() {
+            thread::sleep(POLL);
+            continue;
+        }
+        if method == b"GET" && target.starts_with(base.as_bytes()) {
+            return incoming(owner, stream, base);
+        }
+        if !matches!(method, b"GET" | b"POST") {
+            return;
+        }
+        forward_console(owner, stream, port);
+        return;
+    }
+}
+fn forward_console(owner: &Shared, client: TcpStream, port: u16) {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    let Ok(server) = TcpStream::connect_timeout(
+        &SocketAddrV4::new(LOCAL, port).into(),
+        Duration::from_secs(1),
+    ) else {
+        return;
+    };
+    for socket in [&client, &server] {
+        if socket
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .is_err()
+            || socket
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .is_err()
+        {
+            return;
+        }
+    }
+    let pump = |mut src: &TcpStream, mut dst: &TcpStream| {
+        let mut buf = [0u8; 16384];
+        while !owner.stopped() {
+            match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if dst.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = dst.shutdown(Shutdown::Write);
+    };
+    thread::scope(|scope| {
+        let task = scope.spawn(|| pump(&client, &server));
+        pump(&server, &client);
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = task.join();
+    });
+}
+pub(super) fn reverse(
+    owner: Arc<Shared>,
+    listener: TcpListener,
+    base: String,
+    console: Option<u16>,
+) {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while !owner.stopped() {
         workers.retain(|w| !w.is_finished());
         match listener.accept() {
-            Ok((stream, addr)) if addr.ip() == LOCAL && workers.len() < 8 => {
+            Ok((stream, addr))
+                if addr.ip() == LOCAL && workers.len() < if console.is_some() { 32 } else { 8 } =>
+            {
                 let owner = owner.clone();
                 let path = base.clone();
                 if let Ok(t) = thread::Builder::new()
                     .name("onebot-peer".into())
-                    .spawn(move || incoming(&owner, stream, &path))
+                    .spawn(move || route(&owner, stream, &path, console))
                 {
                     workers.push(t);
                 }

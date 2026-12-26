@@ -48,6 +48,7 @@ fn command() -> Result<Command> {
         .env("LANG", "C.UTF-8")
         .env("TZ", "Asia/Shanghai")
         .env("PATH", "/usr/bin:/bin");
+    crate::runtime::local_proxy(&mut cmd);
     Ok(cmd)
 }
 pub(super) fn start() -> Result<Value> {

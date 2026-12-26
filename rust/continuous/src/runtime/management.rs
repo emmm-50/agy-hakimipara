@@ -191,6 +191,9 @@ impl Runtime<'_> {
 
     fn replace_gateway(&mut self, mut next: Value) -> Result<()> {
         self.idle_for_change()?;
+        if self.console.as_ref().and_then(Console::relay).is_some() {
+            return Err("shared_listener_requires_restart");
+        }
         if !next.is_null() && self.gateway_cfg["enabled"] == false {
             return Err("platform_disabled");
         }
@@ -208,6 +211,8 @@ impl Runtime<'_> {
             Some(Platform::start(
                 &private,
                 &self.config["policy"]["selfUserId"],
+                self.managed && !self.synthetic,
+                None,
                 move |v| {
                     if active.load(Ordering::Acquire) {
                         handle.emit(Event::Gateway(epoch, v));

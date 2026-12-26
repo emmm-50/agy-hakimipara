@@ -44,6 +44,14 @@ fn required<'a>(v: &'a Value, k: &str) -> R<&'a str> {
 fn number(v: &Value, k: &str) -> R<i64> {
     Ok(v[k].as_i64().ok_or("legacy_invalid_number")?)
 }
+// Old message bodies can contain a path or credential-shaped fragment.
+// Preserve chronology and IDs, but never carry such text into a new prompt.
+fn redact_text(v: &mut Value, stats: &mut Stats) {
+    if v.is_string() && safe(v).is_err() {
+        *v = "（迁移时已隐去敏感内容）".into();
+        count(stats, "redactedTextFields");
+    }
+}
 fn safe(v: &Value) -> R {
     match v {
         Value::String(s)

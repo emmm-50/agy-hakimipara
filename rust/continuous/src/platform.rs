@@ -137,6 +137,8 @@ impl Platform {
     pub(crate) fn start(
         config: &Value,
         self_id: &Value,
+        managed_live: bool,
+        console_relay: Option<u16>,
         emit: impl Fn(Value) + Send + Sync + 'static,
     ) -> Result<Self> {
         let cfg = config.as_object().ok_or("invalid_platform_config")?;
@@ -199,7 +201,14 @@ impl Platform {
             let n = cfg
                 .get("reversePort")
                 .map_or(Some(0), Value::as_u64)
-                .filter(|p| *p == 0 || (1024..=65535).contains(p) && *p != 3120)
+                .filter(|p| {
+                    *p == 0
+                        || (1024..=65535).contains(p)
+                            && (*p != 3120
+                                || managed_live
+                                    && mode == "ws-reverse"
+                                    && account_id(self_id).is_some())
+                })
                 .ok_or("invalid_platform_port")?;
             let listener =
                 TcpListener::bind((LOCAL, n as u16)).map_err(|_| "platform_bind_failed")?;
@@ -249,7 +258,7 @@ impl Platform {
                 if let Some((addr, url)) = ws {
                     socket::forward(owner, addr, &url);
                 } else if let Some(l) = listener {
-                    socket::reverse(owner, l, base);
+                    socket::reverse(owner, l, base, console_relay);
                 }
             })
             .map_err(|_| "platform_thread_failed")?;

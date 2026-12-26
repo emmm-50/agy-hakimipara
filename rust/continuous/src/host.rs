@@ -245,6 +245,36 @@ impl Host {
         let mut v = input::request(&self.config, key, op, self.now);
         self.settings.inject(&mut v);
         self.access.apply(key, &mut v);
+        if v["policy"]["separateToolFlags"] == true {
+            if op == "console" && v["canUseConsole"] == true {
+                for (tool, flags) in [
+                    ("socialState", &["canReadStatus"][..]),
+                    ("searchHistory", &["canReadHistory"][..]),
+                    ("setWakeConfig", &["canSetWakeConfig"][..]),
+                    (
+                        "memory",
+                        &[
+                            "canReadProfiles",
+                            "canWriteProfiles",
+                            "canReadMemory",
+                            "canAppendMemory",
+                            "canUpdateMemory",
+                            "canRemoveMemory",
+                            "canMaintainFacts",
+                            "canRecallProfiles",
+                            "canRecallFacts",
+                        ][..],
+                    ),
+                ] {
+                    if let Some(tools) = v["policy"]["tools"].as_object_mut() {
+                        tools.remove(tool);
+                    }
+                    for flag in flags {
+                        v[*flag] = true.into();
+                    }
+                }
+            }
+        }
         if matches!(op, "prepare" | "toolCall") {
             v["sharedPublicApproved"] = (self.config["sharedPublicApproved"] == true).into();
             if v["policy"]["sharedMemory"]["enabled"] == false {

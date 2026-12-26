@@ -27,6 +27,7 @@ pub(crate) fn random_hex<const N: usize>() -> Result<String, &'static str> {
 
 pub(crate) struct Console {
     info: Value,
+    relay: Option<u16>,
     streams: Arc<live::Streams>,
     stop: Arc<AtomicBool>,
     listener: Option<thread::JoinHandle<()>>,
@@ -39,8 +40,12 @@ struct Endpoint {
     streams: Arc<live::Streams>,
 }
 impl Console {
-    pub(crate) fn start(config: &Value, handle: Handle) -> Result<Self, &'static str> {
-        if config.get("port").is_some_and(|p| p != 0)
+    pub(crate) fn start(
+        config: &Value,
+        handle: Handle,
+        shared: Option<u16>,
+    ) -> Result<Self, &'static str> {
+        if config.get("port").is_some_and(|p| p != shared.unwrap_or(0))
             || config.get("host").is_some_and(|h| h != "127.0.0.1")
         {
             return Err("loopback_required");
@@ -50,7 +55,14 @@ impl Console {
         if addr.port() == 3120 {
             return Err("reserved_port");
         }
-        let secret = random_hex::<32>()?;
+        let relay = shared.map(|_| addr.port());
+        let mut addr = addr;
+        let secret = if let Some(port) = shared {
+            addr.set_port(port);
+            crate::standalone::console_secret()?
+        } else {
+            random_hex::<32>()?
+        };
         let info = json!({"url":format!("http://{addr}/?token={secret}"),"port":addr.port()});
         let stop = Arc::new(AtomicBool::new(false));
         let streams = Arc::new(live::Streams::default());
@@ -93,10 +105,14 @@ impl Console {
             .map_err(|_| "console_thread_failed")?;
         Ok(Self {
             info,
+            relay,
             streams,
             stop,
             listener: Some(listener),
         })
+    }
+    pub(crate) fn relay(&self) -> Option<u16> {
+        self.relay
     }
     pub(crate) fn port(&self) -> u16 {
         self.info["port"].as_u64().unwrap() as u16

@@ -320,6 +320,27 @@ pub(super) fn validated(base: &Value, current: &Value, body: &Value) -> Result<V
 }
 
 impl Settings {
+    pub(super) fn legacy_preset(&mut self, saved: &Value) {
+        if !saved["socialV2"].is_object() {
+            return;
+        }
+        let mut overlay = json!({});
+        if patch(&mut overlay, &saved["socialV2"], &self.base, "", false).is_err() {
+            return;
+        }
+        if let Some(n) = saved["maxConcurrentTurns"].as_u64() {
+            overlay["maxConcurrentTurns"] = n.into()
+        }
+        if let Ok(mut clean) = validated(&self.base, &json!({}), &overlay) {
+            let limit = clean
+                .as_object_mut()
+                .unwrap()
+                .remove("maxConcurrentTurns")
+                .unwrap_or_else(|| self.base["maxConcurrentTurns"].clone());
+            self.preset =
+                json!({"savedAt":saved["savedAt"],"maxConcurrentTurns":limit,"socialV2":clean});
+        }
+    }
     pub(crate) fn limit(&self) -> Option<usize> {
         self.global
             .get("maxConcurrentTurns")

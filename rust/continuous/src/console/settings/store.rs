@@ -18,6 +18,9 @@ fn scope_allowed(config: &Value, key: &str, flag: &str) -> bool {
         return false;
     }
     let mut request = json!({"key":key,"op":"console","policy":config["policy"],"canSetWakeConfig":config["permissions"]["canSetWakeConfig"]});
+    if config["policy"]["separateToolFlags"] == true {
+        request["policy"]["tools"]["setWakeConfig"] = true.into();
+    }
     session_policy::apply(&mut request, &mut None)
         && (flag != "canSetWakeConfig" || request[flag] == true)
 }
@@ -57,6 +60,9 @@ impl Settings {
 
     fn restore(&mut self, config: &Value, conn: &Connection) -> Result<()> {
         // Filter metadata before fetching any stored operator text.
+        let manage_wake = config["policy"]["separateToolFlags"] == true
+            || (config["policy"]["tools"]["setWakeConfig"] != false
+                && config["policy"]["socialV2"]["tools"]["setWakeConfig"] != false);
         let mut stmt =
             db(conn.prepare("SELECT kind,target FROM console_overrides_v1 ORDER BY kind,target"))?;
         let mut rows = db(stmt.query([]))?;
@@ -102,10 +108,8 @@ impl Settings {
                     }
                 }
                 "preset" => {
-                    if let Some(raw) = text.filter(|_| {
-                        config["policy"]["tools"]["setWakeConfig"] != false
-                            && config["policy"]["socialV2"]["tools"]["setWakeConfig"] != false
-                    }) {
+                    self.preset = Value::Null;
+                    if let Some(raw) = text.filter(|_| manage_wake) {
                         let saved: Value = serde_json::from_str(&raw).map_err(|_| FAILED)?;
                         let mut patch = saved["socialV2"].clone();
                         if !patch.is_object() {
@@ -123,9 +127,7 @@ impl Settings {
                     }
                 }
                 "wake" => {
-                    if config["policy"]["tools"]["setWakeConfig"] != false
-                        && config["policy"]["socialV2"]["tools"]["setWakeConfig"] != false
-                    {
+                    if manage_wake {
                         let mut body: Value = serde_json::from_str(text.as_deref().ok_or(FAILED)?)
                             .map_err(|_| FAILED)?;
                         if body.get("tools").is_some_and(Value::is_null) {

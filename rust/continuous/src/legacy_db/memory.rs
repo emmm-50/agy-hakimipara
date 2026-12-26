@@ -59,6 +59,25 @@ pub(super) fn copy(src: &Connection, dest: &Connection, stats: &mut Stats) -> R 
                     _ => return Err("legacy_unsupported_value".into()),
                 };
             }
+            let text_fields: &[&str] = match name {
+                "raw_events" => &["text", "nickname"],
+                "memory_recalls" => &["query", "preview"],
+                "member_profiles" => &[
+                    "nickname",
+                    "summary",
+                    "relation",
+                    "dm_summary",
+                    "dm_relation",
+                    "dm_nickname",
+                    "affinity_note",
+                ],
+                _ => &[],
+            };
+            for field in text_fields {
+                if let Some(value) = v.get_mut(*field) {
+                    redact_text(value, stats)
+                }
+            }
             safe(&v)?;
             project(dest, name, &v, stats)?;
             count(stats, "sqliteRows");

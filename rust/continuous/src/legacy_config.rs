@@ -168,7 +168,17 @@ pub fn load(source: &Path) -> Result<Value, String> {
         "maxEntries promptInjectMax",
         Kind::Integer,
     );
-    let permissions = policy::grants(&mut v2, &mut policy);
+    let mut permissions = policy::grants(&mut v2, &mut policy);
+    // An operator's authenticated console still needs status, even when
+    // the corresponding model tool was removed to save prompt tokens.
+    for flag in ["canReadStatus", "canSetWakeConfig", "canWriteProfiles"] {
+        permissions[flag] = true.into();
+    }
+    let contextual = v2["memoryV2"]["enabled"] != false;
+    if contextual {
+        permissions["canRecallProfiles"] = true.into();
+        permissions["canRecallFacts"] = true.into();
+    }
     let mut config = json!({
     "policy":policy,"permissions":permissions,"directReplyEnabled":false,
     "wake":{"maxWakePerMinute":1,"maxWakePerHour":12,"lockAgentWakeOverride":true},
@@ -216,7 +226,7 @@ pub fn load(source: &Path) -> Result<Value, String> {
     );
     // The persistent launcher opts into recall. A bare --runtime line
     // cannot request an SQLite read without a database.
-    let memory_recall = take(&mut v2["memoryV2"], "enabled") == true
+    let memory_recall = take(&mut v2["memoryV2"], "enabled") != false
         && config["permissions"]["canRecallFacts"] == true;
     config["contextRequest"] = json!({});
     copy(
@@ -318,6 +328,10 @@ pub fn load(source: &Path) -> Result<Value, String> {
         if !clean.is_empty() {
             config[key] = Value::Array(clean)
         }
+    }
+    let preset = take(&mut v2, "customPreset");
+    if preset["socialV2"].is_object() && preset["savedAt"].is_i64() {
+        config["legacyPreset"] = preset;
     }
     let choices = batch.model_selections(&config)?;
     let model_count = choices.as_object().map_or(0, |v| v.len());
