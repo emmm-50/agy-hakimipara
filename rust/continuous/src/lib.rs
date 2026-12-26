@@ -70,7 +70,6 @@ mod staged;
 mod stream;
 mod tool_bridge;
 mod usage_records;
-pub mod video_ref;
 pub mod voice_text;
 mod view;
 pub use view::sanitize_str;
@@ -232,9 +231,4 @@ impl<'a> PreviewCuts<'a> {
         self.escapes.push((marker, high));
         marker
     }
-}
-
-/// Only bundled images may be attached by id to an external post.
-pub fn builtin_sticker(id: &str) -> Option<Value> {
-    media::stickers::segment(id)
 }

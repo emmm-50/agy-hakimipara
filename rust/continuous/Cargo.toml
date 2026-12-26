@@ -16,6 +16,4 @@ nix = { version = "0.30", default-features = false, features = ["signal","proces
 sha2 = "0.10"
 base64 = "0.23"
 
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-md5 = "0.8"
 curl = { version = "0.4", default-features = false }
