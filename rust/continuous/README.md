@@ -1,6 +1,50 @@
-# C 路径 · 本地连续 JSONL
+# 哈基米 Rust 独立版与 JSONL 入口
 
-上层只能提供已获授权的合成输入。默认只读写标准输入输出，可显式启用隔离历史库和会话持久化，不启动服务，不连接真实会话。
+无参数时只通过标准输入输出回放。独立运行由同一个可执行文件提供启动、监督、HTTP 控制台、桌面 MCP、会话工具和守卫。发行版不需要 Node、node_modules 或旧版桥接进程。前端仍是内嵌的浏览器 JavaScript，MCP Apps SDK 和内置表情随程序发布。原项目的 Node 启动方式保持不变。
+
+## 独立副本
+
+本机发行目录为 `.local-rust/deploy/a6444b5/`，默认空配置，未安装、未运行。只用该目录内的 `hakimi-continuous` 操作这份副本。下文的命令示例均在发行目录执行。若移动目录，应在新位置重新执行 `./hakimi-continuous --export-plugin`，它会按当前位置生成桌面插件清单、MCP 和守卫路径及许可文件，不写入任何客户端目录。首次打包时将程序单独复制到新的私有目录，不要覆盖旧插件。
+
+```sh
+./hakimi-continuous --init
+./hakimi-continuous --doctor
+./hakimi-continuous --start
+./hakimi-continuous --status
+./hakimi-continuous --stop
+```
+
+- `--serve` 在前台运行。后台的 `--start` 可重复执行。`--restart` 和 `--stop` 通过私有套接字只控制当前副本。启动后用 `--console` 获取回环地址，返回值带本次访问密钥，不要记录或转发。端口在重启后可能变化。
+- 已导出的桌面入口 `--desktop-mcp` 被客户端显式调用时可拉起同目录实例。工作进程重启后只重建协议握手，不重放业务请求。切换配置后需重新连接。模型工作区使用单独的按回合授权套接字，无法从该入口取得管理权限。普通桌面会话的守卫默认只自动允许只读工具和进度操作，其余交客户端询问。旧版宽松行为仅在私有配置顶层显式设置 `normalSessionPolicy="permissive"` 时生效。
+- 数据根目录是可执行文件旁的 `hakimi-data/`，目录权限 0700，配置权限 0600。开发构建放在 `.local-rust/continuous-target/release/` 时，仍以原来的 `.local-rust/` 为根。两者不自动探测其他数据目录。
+- 当前版本适用于本机 Linux，依赖系统 SQLite 和 FTS5。音视频需要 ffmpeg、ffprobe，系统语音使用 eSpeak NG。模型和生图各自需要授权的外部可执行文件及其独立环境。使用原生二进制可避免引入基于 Node 的外部启动器。默认不启用模型、消息网关、联网服务或发送。
+
+## 导入旧配置与快照
+
+停下目标副本后，将一份已关闭且完成 WAL 检查点的旧版副本置于 `hakimi-data/import/demo/`。下列相对路径从该批次目录起算，不会扫描本机账户或旧插件目录。
+
+| 来源 | 用途 |
+|---|---|
+| `config.json` | 必需。映射白名单、权限、唤醒、直出、上下文、模型和服务选项 |
+| `roles/*.md`、`state/current-role.json`、`state/initial-prompts.json` | 角色卡、会话覆盖、初始提示 |
+| `state/mode.json`、`state/bot-permissions.json`、`state/slang.json`、`state/group-styles.json` | 模式、动作权限、词库与群风格 |
+| `state/memory-v2.sqlite` | 历史、成员、事实、关系、好感度、冲突、索引及相关记录 |
+| `state/social-v2.json`、`shared-memory.json`、`token-usage.jsonl`、`reminders.json`、`feedback.json` | 这五个文件同放在 state 下。导入会话状态、共享记忆、用量、暂停的提醒及反馈 |
+| `audio/`、`assets/cat-avatar.png` 或 `.jpg` | 复制合法音频和自定义形象图，PNG 优先 |
+
+```sh
+./hakimi-continuous --import demo
+./hakimi-continuous --use demo
+./hakimi-continuous --doctor
+```
+
+导入只读源文件，创建 `profiles/demo.json`、`history/profile-demo.sqlite` 及相应媒体目录。必须显式选用批次。用 `--use default` 可切回空配置。重导核对映射后的设置、媒体和数据库快照，保持已有运行数据。源批次变化时另取名字。缺失已导入库或快照标记不匹配时拒绝启动。备份时应在停止后保留整个数据根目录。Rust 不直接写旧库，不提供双向同步。
+
+导入报告区分跳过项、归档项和已生效内容。无法安全绑定到会话的旧记录不会用于召回。未带入原凭据、正在进行的模型回合或旧的发送授权。缺失自号时保留授权只读查询并禁用唤醒，准备合成批次时可在源配置设置 `selfUserId`。缺失模式默认采用 reserved2，未知非私有代理预设会标记 `needsPresetReview` 并禁用自动唤醒。
+
+仅在另行授权的环境配置传输。私有配置内的 `runtime.model` 或 `runtime.onebot` 可以显式选择 `"imported"`，使用已清洗的旧参数，也可直接提供对象。模型必须另设顶层 `modelBin` 绝对路径。顶层 `persistentHome=true` 时，`--model-home private:40001` 这类命令可为当前配置和指定会话准备独立模型目录，不继承日常登录。网关只支持本机回环，反向监听默认分配临时端口。启用顶层 `useAuthFile` 时从数据根目录 `tmp/<批次名>.auth` 读取 0600 的独立认证文件。账号绑定、发送审核、工具权限和 `runtime.services.online` 分开检查。直接 JSONL 的 `--runtime` 仍要求合成模式。托管配置的非合成模式另要求有效自号，不允许后续从标准输入注入业务事件。
+
+本次仅用合成数据和临时回环验证。[迁移、重启与性能记录](../perf/2026-12-26-standalone.md) 说明了实测范围和仍需外部环境验证的部分。
 
 ## 当前入口与边界
 
@@ -133,7 +177,7 @@
 
 ## 可选离线 L0 历史库
 
-本机使用系统 SQLite 和 FTS5。仅在进程启动时提供 `--history-db 文件名` 才开启。文件名解析到构建副本的 `.local-rust/history/`，也可直接指定该目录下的绝对路径。首次创建空库并写入本程序的 application_id 和 schema 版本；重开检查这两个标记，拒绝链接、其他目录和未标记的库。请求行不能改库路径。标记用于识别隔离测试库，不是授权凭据。
+本机使用系统 SQLite 和 FTS5。直接运行 JSONL 时提供 `--history-db 文件名` 才开启，托管入口自动选用当前配置的库。文件名解析到数据根目录的 `history/` 下，也可直接指定该目录下的绝对路径。首次创建空库并写入本程序的 application_id 和 schema 版本；重开检查这两个标记，拒绝链接、其他目录和未标记的库。请求行不能改库路径。标记用于识别隔离测试库，不是授权凭据。
 
 `incoming`、`enqueue` 成功入队才写入正文，暂停或群禁言仍记入，关闭、拒绝和重复不写。调用方确认的直出文本作为自发事件记入。每行输入及发送记录共用事务，响应编码成功才提交。三个只读请求为 `searchHistory`、`getHistoryContext`、`listHistoryPage`。同一行的 `key` 限定会话，冲突的 `scope` 被拒绝。无启动参数时返回 history_disabled。
 
@@ -361,9 +405,9 @@ JSONL
 
 ### 模型与工具
 
-- 兼容 CLI 必须由可信启动命令显式给出 `--model-bin 绝对路径`，并在 runtime.model 配置 mode、model 和可选 effort。只在授权的合成隔离环境使用。为复用原离线夹具，可在本机 Node 22 后加 `--model-script` 指向本副本 .local-rust/tmp 下的原夹具。消息和控制台无法指定可执行文件。命令按参数数组直接执行，清空继承环境，不经过 shell，不自动跳过模型权限。
-- 模式 stream 使用逐行 stream-json，同键常驻，按 result 收束。模式 print 使用 `--print=`，并要求冷进程成功退出。每个键各有独立 HOME，空闲回收后可在本次运行内沿用底层会话。轮转使用新工作区。正文上限为 24000 个 UTF-16 单元，超长按原规则附截断提示。模型步骤只保留必要字段和数字用量，不把思考、工具日志或 stderr 当作实际回执。默认最多保留 4 个热进程，warmIdleTtlMs 默认 2 小时，turnTimeoutMs 默认 10 分钟无活动，另受宿主回合租期约束。
-- 模型工具在每次子进程的独立工作目录内注册，`--mcp` 经私有 Unix 套接字转发。每次工具调用绑定当时的回合及权限。runtime.model.mcp=false 可以关闭。runtime.adminMcp=true 独立提供仅供操作员使用的 `--mcp-console` 套接字，管理路径不注入模型。控制台 App 使用副本 node_modules 的现有前端依赖，缺失时不能渲染此资源。
+- 兼容 CLI 必须由可信启动命令显式给出 `--model-bin 绝对路径`，并在 runtime.model 配置 mode、model 和可选 effort。只在授权的合成隔离环境使用。仅开发验证版构建时加 `--features node-fixtures`，才接受本机 Node 22 和 `--model-script` 指向数据根目录 tmp 下的原离线夹具。默认发行版拒绝此参数。消息和控制台无法指定可执行文件。命令按参数数组直接执行，清空继承环境，不经过 shell，不自动跳过模型权限。
+- 模式 stream 使用逐行 stream-json，同键常驻，按 result 收束。模式 print 使用 `--print=`，并要求冷进程成功退出。每个键各有独立 HOME，空闲回收后可在本次运行内沿用底层会话。轮转使用新工作区。正文上限为 24000 个 UTF-16 单元，超长按原规则附截断提示。模型步骤只保留必要字段和数字用量，不把思考、工具日志或 stderr 当作实际回执。单步思考默认上限 75 秒和 5500 个 UTF-16 单元，maxThinkingMs 和 maxThinkingChars 各自设为 0 可关闭对应限制。默认最多保留 4 个热进程，warmIdleTtlMs 默认 2 小时，turnTimeoutMs 默认 10 分钟无活动，另受宿主回合租期约束。
+- 模型工具在每次子进程的独立工作目录内注册，`--mcp` 经私有 Unix 套接字转发。每次工具调用绑定当时的回合及权限。runtime.model.mcp=false 可以关闭。runtime.adminMcp=true 独立提供仅供操作员使用的 `--mcp-console` 套接字，管理路径不注入模型。控制台 App 使用随程序内嵌的 ext-apps 资源。
 
 隔离工作区只生成本仓 `cat-workspace/AGENTS.md` 的会话约束、静态插件清单、当前 MCP 注册和 PreToolUse 配置。旧工具传令牌说明已移除。`--guard <私有模型套接字>` 从标准输入读一条工具请求，向当前绑定核对工具名与目标键。无绑定、管理工具、命令、文件操作、未知请求和异群均拒绝。`--guard -` 用于工具关闭的工作区。实际调用仍要再次检查权限。此钩子依赖兼容 CLI 执行，不能隔离任意不可信可执行文件。
 
@@ -396,6 +440,7 @@ JSONL
 | 取网页 | web_fetch | canFetchWeb | online |
 | 发送公网图片 | qq_send_web_image | canSendWebImage | online |
 | 朗读、查库、发库内语音 | qq_speak、qq_list_voices、qq_send_voice | canSendVoice | 朗读用 voice.tts.enabled，库工具用 voice.enabled |
+| 读取可见短视频 | qq_get_message_video | canReadVideo | 只返回九宫格预览，远端下载另需授权 |
 | 听可见消息 | qq_get_message_audio | canReadAudio | 可见的近期或未读消息，下载还需 online 和 voice.online |
 | 读取、发送形象图 | qq_get_self_image、qq_send_self_image | canGetSelfImage、canSendSelfImage | 默认用副本内置图 |
 | 发送已生成的图片 | qq_send_generated_image | canSendGeneratedImage | 仅当前模型会话的隔离工作区及其生成目录 |
