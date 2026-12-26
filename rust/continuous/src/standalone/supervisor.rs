@@ -7,7 +7,7 @@ use std::{
         process::CommandExt,
     },
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -87,6 +87,7 @@ pub(super) fn start() -> Result<Value> {
 struct Worker {
     child: Child,
     ready: Value,
+    gateway: Arc<Mutex<Option<Value>>>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -129,7 +130,10 @@ impl Worker {
             .as_object_mut()
             .ok_or_else(|| fail("invalid_profile"))?
             .remove("legacyImport");
+        let gateway = Arc::new(Mutex::new(None));
+        let latest = gateway.clone();
         let mut worker = Self {
+            gateway,
             child: cmd
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -143,7 +147,27 @@ impl Worker {
             let mut line = String::new();
             let _ = stdout.by_ref().take(65536).read_line(&mut line);
             let _ = tx.send(line);
-            let _ = io::copy(&mut stdout, &mut io::sink());
+            // Discard ordinary turn output without retaining potentially large
+            // payloads. Only small, top-level transport notifications matter.
+            loop {
+                let mut row = Vec::new();
+                match stdout.by_ref().take(8192).read_until(b'\n', &mut row) {
+                    Ok(0) | Err(_) => break,
+                    _ if !row.ends_with(b"\n") => {
+                        if stdout.skip_until(b'\n').is_err() {
+                            break;
+                        }
+                    }
+                    _ if row.starts_with(b"{\"event\":\"gateway_changed\"") => {
+                        if let Ok(mut v) = serde_json::from_slice::<Value>(&row) {
+                            if let Ok(mut value) = latest.lock() {
+                                *value = Some(v["onebot"].take());
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
         });
         writeln!(worker.child.stdin.as_mut().unwrap(), "{packet}")?;
         let raw = rx
@@ -158,7 +182,15 @@ impl Worker {
         worker.ready = ready;
         Ok(worker)
     }
-    fn status(&self, id: &str) -> Value {
+    fn status(&mut self, id: &str) -> Value {
+        if let Ok(mut latest) = self.gateway.lock() {
+            if let Some(value) = latest.take() {
+                self.ready["onebot"] = value;
+            }
+        }
+        if let Some(ob) = self.ready["onebot"].as_object_mut() {
+            ob.remove("connections");
+        }
         json!({"ok":true,"running":true,"profile":id,"consolePort":self.ready["console"]["port"],"platform":self.ready["onebot"],"modelConfigured":self.ready["model"].is_object(),"adminMcp":self.ready["adminMcp"].is_object()})
     }
 }
@@ -223,7 +255,7 @@ pub(super) fn serve() -> Result<()> {
                 json!({"ok":true,"url":worker.ready["console"]["url"]})
             }
             "admin" if worker.ready["adminMcp"]["path"].is_string() => {
-                json!({"ok":true,"socket":worker.ready["adminMcp"]["path"]})
+                json!({"ok":true,"profile":id,"socket":worker.ready["adminMcp"]["path"]})
             }
             "stop" => {
                 drop(worker);

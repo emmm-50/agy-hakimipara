@@ -155,7 +155,8 @@ pub(crate) fn client() -> io::Result<()> {
                 .ends_with("/cat-workspace")
         })
     };
-    let cat = workspace(&v["cwd"])
+    let cat = std::env::var_os("QQ_BRIDGE_SELF_KEY").is_some()
+        || workspace(&v["cwd"])
         || v["workspacePaths"]
             .as_array()
             .is_some_and(|a| a.iter().any(workspace))
@@ -186,6 +187,37 @@ pub(crate) fn client() -> io::Result<()> {
             "read_file" | "view_file" | "list_dir" | "find_by_name" | "grep_search"
             | "ask_question" | "update_focus" | "update_steps",
         ) => "allow",
+        Some(name)
+            if (matches!(
+                name,
+                "write_file"
+                    | "edit_file"
+                    | "write_to_file"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+                    | "call_mcp_tool"
+                    | "list_resources"
+                    | "read_resource"
+                    | "list_plugin_accounts"
+                    | "search_marketplace"
+                    | "search_web"
+                    | "manage_task"
+                    | "manage_subagents"
+                    | "send_message"
+                    | "invoke_subagent"
+                    | "define_subagent"
+                    | "generate_image"
+                    | "enter_plan_mode"
+                    | "exit_plan_mode"
+                    | "run_workflow"
+                    | "schedule"
+                    | "swarm"
+            ) || name.starts_with("mcp_")
+                || name.starts_with("browser_"))
+                && crate::standalone::permissive_desktop() =>
+        {
+            "allow"
+        }
         _ => "ask",
     };
     writeln!(io::stdout().lock(), "{}", json!({"decision":decision}))

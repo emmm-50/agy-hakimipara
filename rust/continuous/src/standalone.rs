@@ -79,6 +79,11 @@ fn active() -> Result<String> {
     let v = read(&data_root().join("active.json"))?;
     Ok(name(v["profile"].as_str().unwrap_or_default())?.to_owned())
 }
+pub(crate) fn permissive_desktop() -> bool {
+    active()
+        .and_then(|id| read(&settings(&id)))
+        .is_ok_and(|v| v["normalSessionPolicy"] == "permissive")
+}
 fn database(id: &str) -> String {
     format!("profile-{id}.sqlite")
 }
@@ -145,6 +150,15 @@ fn resolved(id: &str) -> Result<Value> {
         if cfg["runtime"].get(part).is_some_and(|v| !v.is_object()) {
             return Err(fail("invalid_profile_transport"));
         }
+    }
+    if cfg["runtime"]["synthetic"] != true
+        && (cfg["runtime"]["synthetic"] != false
+            || !cfg["config"]["policy"]["selfUserId"]
+                .as_str()
+                .and_then(|id| id.parse::<u64>().ok())
+                .is_some_and(|id| id > 0))
+    {
+        return Err(fail("invalid_profile_identity"));
     }
     if cfg["runtime"]["model"].is_object() && cfg["persistentHome"] == true {
         cfg["runtime"]["model"]["persistentHome"] = true.into();
@@ -318,12 +332,22 @@ fn export() -> Result<Value> {
         .ok_or_else(|| fail("invalid_executable_name"))?;
     let cmd = format!("'{}' --client-guard", exe.replace('\'', "'\"'\"'"));
     let manifest = json!({"mcpServers":{"console":{"command":exe,"args":["--desktop-mcp"]}}});
-    let hooks = json!({"qq-cat-client-sandbox":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":cmd,"timeout":10}]}]}});
-    for file in ["plugin.json", "mcp_config.json", "hooks.json"] {
+    let matcher = env!("HAKIMI_HOOK_MATCHER");
+    let hooks = json!({"qq-cat-client-sandbox":{"PreToolUse":[{"matcher":matcher,"hooks":[{"type":"command","command":cmd,"timeout":10}]}]}});
+    for file in [
+        "plugin.json",
+        "mcp_config.json",
+        "hooks.json",
+        "LICENSE",
+        "NOTICE.md",
+        "ext-apps.LICENSE",
+        "ext-apps.NOTICE",
+    ] {
         if root.join(file).exists() && !root.join(".hakimi-portable").is_file() {
             return Err(fail("unmanaged_plugin_directory"));
         }
     }
+    init()?;
     write(&root.join(".hakimi-portable"), b"rust\n")?;
     save(
         &root.join("plugin.json"),
@@ -389,18 +413,36 @@ pub fn command() -> Option<Result<()>> {
                 layout()?;
                 json!({"ok":true,"home":credential_home(&argv[1])?})
             }
-            "--export-plugin" => {
-                init()?;
-                export()?
-            }
+            "--export-plugin" => export()?,
             "--serve" => return supervisor::serve(),
             "--start" => supervisor::start()?,
             "--desktop-mcp" => {
-                let v = supervisor::request("admin")?;
-                let path = v["socket"]
-                    .as_str()
-                    .ok_or_else(|| fail("console_unavailable"))?;
-                return mcp::run_admin(Path::new(path));
+                // Only the exported, explicitly invoked desktop entry may start
+                // its adjacent copy. A stopped instance stays stopped on reconnect.
+                if std::env::var_os("QQ_BRIDGE_SELF_KEY").is_some()
+                    || std::env::current_dir()?.starts_with(crate::runtime::root())
+                {
+                    return Err(fail("model_workspace_denied"));
+                }
+                let id = active()?;
+                if data_root()
+                    .parent()
+                    .unwrap()
+                    .join(".hakimi-portable")
+                    .is_file()
+                {
+                    supervisor::start()?;
+                }
+                return mcp::desktop(|| {
+                    let v = supervisor::request("admin")?;
+                    if v["profile"] != id {
+                        return Err(fail("desktop_profile_changed"));
+                    }
+                    v["socket"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .ok_or_else(|| fail("console_unavailable"))
+                });
             }
             "--client-guard" => return crate::guard::client(),
             "--import" | "--use" => {

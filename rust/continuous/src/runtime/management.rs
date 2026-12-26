@@ -224,6 +224,9 @@ impl Runtime<'_> {
         self.gateway_live = next.take();
         let previous = std::mem::replace(&mut self.platform, staged);
         enabled.store(true, Ordering::Release);
+        if self.managed {
+            output(&json!({"event":"gateway_changed","onebot":self.platform.as_ref().map(Platform::info)}).to_string())?;
+        }
         if let Some(previous) = previous {
             // A peer can be blocked waiting for this owner's input queue.
             // Its destructor joins workers, so never run it on the owner.

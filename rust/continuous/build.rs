@@ -2,6 +2,15 @@
 // libraries are never scanned or included in release binaries.
 use std::{env, fmt::Write, fs, path::PathBuf};
 fn main() {
+    // Keep the desktop matcher, never the legacy executable or hook command.
+    println!("cargo:rerun-if-changed=../../hooks.json");
+    let hooks: serde_json::Value =
+        serde_json::from_slice(&fs::read("../../hooks.json").unwrap()).unwrap();
+    let matcher = hooks["qq-cat-client-sandbox"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .unwrap();
+    assert!(!matcher.contains(['\r', '\n']));
+    println!("cargo:rustc-env=HAKIMI_HOOK_MATCHER={matcher}");
     let mut table = String::from("fn bundled(id:&str)->Option<&'static [u8]>{match id{\n");
     for pack in ["gemini-neko", "hakimi", "gemini-flash"] {
         let path = PathBuf::from("../../assets/stickers").join(pack);

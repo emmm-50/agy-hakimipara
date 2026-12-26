@@ -47,6 +47,12 @@ pub(super) fn project(
             *status = diagnostics(path, config, platform, pool, status);
         }
         "/api/status" => {
+            status["backend"] = if config["synthetic"] == true {
+                "rust-offline"
+            } else {
+                "rust"
+            }
+            .into();
             status["onebot"] = platform.map(Platform::health).unwrap_or(Value::Null);
             status["modelConfigured"] = pool.is_some().into();
             status["dshReady"] = pool.is_some().into();

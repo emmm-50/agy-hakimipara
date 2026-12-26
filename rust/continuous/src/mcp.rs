@@ -281,3 +281,58 @@ pub(crate) fn run(path: &Path) -> io::Result<()> {
 pub(crate) fn run_admin(path: &Path) -> io::Result<()> {
     transport(path, true)
 }
+
+/// A desktop app can outlive a supervised worker. Only negotiate the protocol
+/// again. Never repeat an application request, even after an ambiguous EOF.
+pub(crate) fn desktop(resolve: impl Fn() -> io::Result<PathBuf>) -> io::Result<()> {
+    let mut path = resolve()?;
+    let mut channel = BufReader::new(connect(&path, true)?);
+    let mut hello = None::<Vec<u8>>;
+    let mut initialized = false;
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    while let Some(line) = frame(&mut input, 1 << 20)? {
+        if !path.exists() {
+            path = resolve()?;
+            channel = BufReader::new(connect(&path, true)?);
+            if let Some(init) = &hello {
+                channel.get_mut().write_all(init)?;
+                let answer = frame(&mut channel, 65536)?.ok_or(io::ErrorKind::UnexpectedEof)?;
+                if !serde_json::from_slice::<Value>(&answer)?["result"].is_object() {
+                    return Err(io::Error::other("desktop_negotiation_failed"));
+                }
+                if initialized {
+                    channel.get_mut().write_all(
+                        b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                    )?;
+                    if frame(&mut channel, 4)?.as_deref() != Some(b"\n") {
+                        return Err(io::Error::other("desktop_init_failed"));
+                    }
+                }
+            }
+        }
+        channel.get_mut().write_all(&line)?;
+        let reply = frame(&mut channel, 16 << 20)?.ok_or(io::ErrorKind::UnexpectedEof)?;
+        if !initialized {
+            if let Ok(req) = serde_json::from_slice::<Value>(&line) {
+                if req["method"] == "initialize"
+                    && serde_json::from_slice::<Value>(&reply)
+                        .is_ok_and(|v| v["result"].is_object())
+                {
+                    hello = Some(line)
+                } else if hello.is_some()
+                    && req["method"] == "notifications/initialized"
+                    && req["jsonrpc"] == "2.0"
+                    && req.get("id").is_none()
+                {
+                    initialized = true
+                }
+            }
+        }
+        if reply != b"\n" {
+            output.write_all(&reply)?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}
