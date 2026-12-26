@@ -93,7 +93,7 @@ fn allowed(path: &Path, payload: &Value) -> Option<Value> {
             None => (name, params.clone(), None),
         }
     };
-    if !tool.starts_with("qq_")
+    if (!tool.starts_with("qq_") && crate::service_tools::find(tool).is_none())
         || !tool
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')

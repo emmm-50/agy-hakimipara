@@ -18,6 +18,7 @@ pub(super) fn tool(
         "canReadMyRecent",
         "canReadMessageDetail",
         "canReadImages",
+        "canReadAudio",
         "canReadForward",
         "canSendSticker",
         "canReadStickerImage",

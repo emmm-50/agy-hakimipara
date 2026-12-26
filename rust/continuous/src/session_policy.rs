@@ -183,6 +183,8 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
     let at = send && action(matrix, group, "atMention");
     let allow_forward = action(matrix, group, "sendForward");
     let sticker = action(matrix, group, "sendSticker");
+    let voice_allowed = action(matrix, group, "sendVoice");
+    let image_allowed = action(matrix, group, "sendImage");
     let mode = p["mode"].as_str().unwrap_or("reserved2");
     let actions = [
         ("canSendPoke", "sendPoke", "sendPoke"),
@@ -250,6 +252,15 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         ("canSendSticker", "sendSticker"),
         ("canReadStickerImage", "getStickerImage"),
         ("canReadImages", "getImages"),
+        ("canSendVoice", "sendVoice"),
+        ("canGetSelfImage", "getSelfImage"),
+        ("canSendSelfImage", "sendSelfImage"),
+        ("canSendGeneratedImage", "sendGeneratedImage"),
+        ("canGenerateImage", "codexGenerateImage"),
+        ("canSendWebImage", "sendWebImage"),
+        ("canSearchWeb", "webSearch"),
+        ("canFetchWeb", "webFetch"),
+        ("canReadAudio", "getAudio"),
         ("canReadGroupStyle", "memory"),
         ("canReadSlang", "memory"),
         ("canWaitMessages", "waitMessages"),
@@ -258,6 +269,24 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         ("allowLegacyMarkAll", "markRead"),
     ] {
         input[field] = (enabled && input[field] == true && p[field] != false && tool(name)).into();
+    }
+    for (flag, act) in [
+        ("canSendVoice", "sendVoice"),
+        ("canSendSelfImage", "sendImage"),
+        ("canGenerateImage", "sendImage"),
+        ("canSendGeneratedImage", "sendImage"),
+        ("canSendWebImage", "sendImage"),
+    ] {
+        if !send
+            || p["actions"][act] == false
+            || !(if act == "sendVoice" {
+                voice_allowed
+            } else {
+                image_allowed
+            })
+        {
+            input[flag] = false.into()
+        }
     }
     input["canSendSticker"] = (input["canSendSticker"] == true && sticker).into();
     input["exposeUserId"] = (p["privacy"]["exposeUserId"] == true).into();

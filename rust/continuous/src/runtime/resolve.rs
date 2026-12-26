@@ -20,12 +20,12 @@ pub(super) fn plan(req: &Value, result: &Value, keys: &[String]) -> Option<Value
     let key = result["key"].as_str()?;
     let read = &result["readPlan"];
     let mut p = match req["tool"]["name"].as_str()? {
-        "qq_get_message_images" => {
+        "qq_get_message_images" | "qq_get_message_audio" => {
             let first = read.as_array()?.first()?;
             if first["key"] != key || first["messageId"].is_null() || first["seq"].is_null() {
                 return None;
             }
-            json!({"kind":"images","messageId":first["messageId"],"visible":read})
+            json!({"kind":if req["tool"]["name"]=="qq_get_message_audio"{"audio"}else{"images"},"messageId":first["messageId"],"visible":read})
         }
         "qq_get_forward_msg"
             if read["key"] == key && read["id"].is_string() && read["seq"].is_number() =>

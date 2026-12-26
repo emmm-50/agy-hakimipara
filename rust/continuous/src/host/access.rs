@@ -5,12 +5,14 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 
-const ACTIONS: [&str; 8] = [
+const ACTIONS: [&str; 10] = [
     "sendText",
     "atMention",
     "atAll",
     "sendForward",
     "sendSticker",
+    "sendVoice",
+    "sendImage",
     "sendPoke",
     "emojiLike",
     "deleteMsg",
@@ -61,6 +63,21 @@ impl Access {
             }
         }
         Ok(this)
+    }
+    pub fn image_limit(&self, base: &Value) -> usize {
+        Self::effective_limit(base, &self.matrix)
+    }
+    fn effective_limit(base: &Value, matrix: &Value) -> usize {
+        let base = base["limits"]["maxImagesPerTurn"]
+            .as_u64()
+            .unwrap_or(2)
+            .min(20);
+        let extra = matrix["limits"]["maxImagesPerTurn"].as_u64().unwrap_or(0);
+        (if base == 0 || extra == 0 {
+            base.max(extra)
+        } else {
+            base.min(extra)
+        }) as usize
     }
     pub fn apply(&self, key: &str, input: &mut Value) {
         if self.disabled.contains(key) {
@@ -234,6 +251,13 @@ impl Host {
                                 }
                             }
                             "limits" => {
+                                if let Some(value) = v.get("maxImagesPerTurn") {
+                                    matrix["limits"]["maxImagesPerTurn"] = value
+                                        .as_u64()
+                                        .filter(|n| *n <= 20)
+                                        .ok_or("invalid_permissions")?
+                                        .into();
+                                }
                                 if let Some(value) = v.get("pokeCooldownSec") {
                                     let ceiling = value
                                         .as_u64()
@@ -253,6 +277,8 @@ impl Host {
                     .unwrap_or(0)
                     .max(base["limits"]["pokeCooldownSec"].as_u64().unwrap_or(60))
                     .into();
+                let lim = Access::effective_limit(base, &matrix);
+                cfg["limits"]["maxImagesPerTurn"] = lim.into();
                 let groups: Vec<_> = ceiling
                     .iter()
                     .filter(|k| !disabled.contains(*k))

@@ -833,3 +833,59 @@ impl Host {
         Ok(())
     }
 }
+
+impl Host {
+    pub fn image_limit(&self) -> usize {
+        self.access
+            .image_limit(&self.config["policy"]["botPermissions"])
+    }
+    pub fn record_service(&mut self, key: &str, tool: &str, now: i64, ok: bool) {
+        self.activity.service(key, tool, now, ok)
+    }
+    /// The service transport has no session selector of its own.
+    pub fn service_grant(&self, id: &str, flag: &str, now: i64) -> Option<&str> {
+        let key = self.bound_key(id)?;
+        let f = self.sessions.flight(key)?;
+        if !self.runnable(key)
+            || f.waiting()
+            || !f.allows(&json!({"turnId":id}), flag, now)
+            || self.model_permissions(key)[flag] != true
+        {
+            return None;
+        }
+        Some(key)
+    }
+    pub fn service_console(&self, flag: &str, key: &str, send: bool) -> bool {
+        let mut v = self.request(key, "console");
+        v["canUseConsole"] == true
+            && v["policy"]["canUseConsole"] != false
+            && v[flag] == true
+            && v["policy"][flag] != false
+            && (key.is_empty()
+                || crate::sessions::canonical(key).as_deref() == Some(key)
+                    && crate::session_policy::apply(&mut v, &mut None)
+                    && (!send || v["canSendMessage"] == true && !crate::incoming::paused(&v)))
+    }
+    pub fn service_send(
+        &mut self,
+        key: &str,
+        source: &str,
+        text: &str,
+        now: i64,
+    ) -> Result<Output> {
+        if now < self.now
+            || !self.runnable(key)
+            || crate::sessions::canonical(key).as_deref() != Some(key)
+        {
+            return Err("session_denied");
+        }
+        self.now = now;
+        let mut out = Output::default();
+        self.immediate(key, source, &json!({"text":text}), &mut out)?;
+        if out.effects.is_empty() {
+            return Err("send_denied");
+        }
+        self.next = Some(self.next.unwrap_or(i64::MAX).min(now + 60000));
+        Ok(out)
+    }
+}

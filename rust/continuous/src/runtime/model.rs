@@ -271,6 +271,9 @@ impl Pool {
             handle,
         })
     }
+    pub(super) fn home(&self, key: &str) -> Option<PathBuf> {
+        self.homes.get(key).cloned()
+    }
     pub fn connected(&self) -> bool {
         self.workers.values().any(|w| !w.closed)
     }

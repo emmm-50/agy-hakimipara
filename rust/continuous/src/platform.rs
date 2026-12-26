@@ -6,6 +6,7 @@ mod health;
 mod inline;
 mod picture;
 mod query;
+pub(crate) use query::MediaReader;
 mod socket;
 
 use serde_json::{json, Value};

@@ -171,6 +171,9 @@ const TOOLS: &[(&str, &str, &str)] = &[
     ),
 ];
 pub(super) fn allowed(name: &str, permissions: &Value) -> bool {
+    if let Some(spec) = crate::service_tools::find(name) {
+        return spec.allowed(permissions);
+    }
     TOOLS.iter().any(|&(tool, flag, _)| {
         tool == name
             && permissions[flag] == true
@@ -195,7 +198,7 @@ pub(super) fn allowed(name: &str, permissions: &Value) -> bool {
     })
 }
 pub(super) fn list(permissions: &Value) -> Value {
-    let tools: Vec<_> = TOOLS
+    let mut tools: Vec<_> = TOOLS
         .iter()
         .filter(|(name, _, _)| allowed(name, permissions))
         .map(|(name, _, description)| {
@@ -209,6 +212,12 @@ pub(super) fn list(permissions: &Value) -> Value {
             json!({"name":name,"description":description,"inputSchema":schema})
         })
         .collect();
+    tools.extend(
+        crate::service_tools::ALL
+            .iter()
+            .filter(|s| s.allowed(permissions))
+            .map(|s| s.tool()),
+    );
     json!({"tools":tools})
 }
 fn schema(name: &str) -> Value {

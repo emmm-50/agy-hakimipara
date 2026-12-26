@@ -14,6 +14,15 @@ const TOOLS: &[(&str, &str)] = &[
     ("searchHistory", "canReadHistory"),
     ("markRead", "canMarkRead"),
     ("getImages", "canReadImages"),
+    ("getAudio", "canReadAudio"),
+    ("getSelfImage", "canGetSelfImage"),
+    ("sendSelfImage", "canSendSelfImage"),
+    ("sendVoice", "canSendVoice"),
+    ("sendWebImage", "canSendWebImage"),
+    ("sendGeneratedImage", "canSendGeneratedImage"),
+    ("codexGenerateImage", "canGenerateImage"),
+    ("webSearch", "canSearchWeb"),
+    ("webFetch", "canFetchWeb"),
     ("getForwardMsg", "canReadForward"),
     ("getActiveMembers", "canReadActiveMembers"),
     ("listStickers", "canListStickers"),
@@ -82,10 +91,7 @@ fn defaults() -> Value {
     // Disabled tools still have checkboxes on the original page.
     for k in [
         "collectSticker",
-        "getSelfImage",
         "sendBurst",
-        "sendVoice",
-        "sendWebImage",
         "setStickerRemark",
         "slangQuery",
         "slangSubmit",
@@ -222,7 +228,16 @@ pub(super) fn initial(config: &Value) -> Value {
         }
         if matches!(
             tool,
-            "sendPoke" | "reactEmoji" | "recallMessage" | "reply" | "sendSticker"
+            "sendPoke"
+                | "reactEmoji"
+                | "recallMessage"
+                | "reply"
+                | "sendSticker"
+                | "sendVoice"
+                | "sendWebImage"
+                | "sendSelfImage"
+                | "sendGeneratedImage"
+                | "codexGenerateImage"
         ) {
             granted &= config["permissions"]["canSendMessage"] == true
                 && p["canSendMessage"] != false

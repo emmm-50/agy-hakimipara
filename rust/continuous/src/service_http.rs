@@ -89,7 +89,7 @@ fn transfer(
     let ip = if provider && host == "127.0.0.1" && port >= 1024 && port != 3120 {
         Ipv4Addr::LOCALHOST
     } else {
-        if port != default
+        if (provider && port != default || !provider && !matches!(port, 80 | 443 | 8080 | 8443))
             || (provider && scheme != "https")
             || !host.contains('.')
             || host.len() > 253

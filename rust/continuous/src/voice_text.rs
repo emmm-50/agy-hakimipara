@@ -144,6 +144,16 @@ fn stage(mut s: &str, square: bool) -> String {
     out
 }
 
+pub fn fallback_text(raw: &str) -> String {
+    prefix(
+        &stage(raw, false)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        220,
+    )
+    .to_owned()
+}
 pub fn clean_text_for_tts(raw: &str, max_chars: Option<f64>) -> String {
     let s = code(&code(raw, "```"), "`");
     let s = without_urls(&links(&links(&s, true), false));

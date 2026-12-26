@@ -248,6 +248,22 @@ impl Batch {
                                                 && s.bytes().all(|b| b.is_ascii_digit())
                                         })
                                 }
+                                Some("record" | "image") if plan["media"] == p["type"] => {
+                                    messages.len() == 1
+                                        && j + 1 == parts.len()
+                                        && p["data"].as_object().is_some_and(|d| d.len() == 1)
+                                        && p["data"]["file"]
+                                            .as_str()
+                                            .and_then(|v| v.strip_prefix("base64://"))
+                                            .is_some_and(|v| {
+                                                !v.is_empty()
+                                                    && v.len() <= 32 * 1024 * 1024
+                                                    && v.bytes().all(|b| {
+                                                        b.is_ascii_alphanumeric()
+                                                            || b"+/=".contains(&b)
+                                                    })
+                                            })
+                                }
                                 Some("image") => {
                                     !send_id.is_empty()
                                         && i + 1 == bubbles.len()
@@ -334,6 +350,7 @@ impl Batch {
             (owner.emit)(frame);
             return;
         }
+        let mut rejected = false;
         let mut unknown = false;
         let mut sent = vec![];
         let mut ids = vec![];
@@ -357,7 +374,10 @@ impl Batch {
                     sent.push(&self.plan["messages"][i]);
                     ids.push(message_id(&id));
                 }
-                Receipt::Rejected => continue,
+                Receipt::Rejected => {
+                    rejected = true;
+                    continue;
+                }
                 Receipt::Unavailable => break,
                 Receipt::Unknown => {
                     unknown = true;
@@ -370,6 +390,60 @@ impl Batch {
         }
         let mut frame =
             json!({"op":"confirm","turnId":self.turn,"sentMessages":sent,"sentMessageIds":ids});
+        if self.plan["media"] == "record" {
+            let mut info = json!({"verified":false,"rejected":rejected});
+            if let Some(id) = frame["sentMessageIds"][0]
+                .as_i64()
+                .or_else(|| frame["sentMessageIds"][0].as_str()?.parse().ok())
+            {
+                if self.plan["verify"] != false {
+                    if let Receipt::Accepted(data) =
+                        request(&owner, &cancel, "get_msg", json!({"message_id":id}))
+                    {
+                        let scope = if self.group {
+                            format!("group:{}", self.target)
+                        } else {
+                            format!("private:{}", self.target)
+                        };
+                        let matches =
+                            message_id(&data) == id || message_id(&data) == id.to_string();
+                        let same = if self.group {
+                            query::same_scope(&data, &scope)
+                        } else {
+                            data["group_id"].is_null()
+                                && data["message_type"] != "group"
+                                && (query::same_scope(&data, &scope)
+                                    || data["target_id"] == self.target
+                                    || data["target_id"] == self.target.to_string())
+                        };
+                        if matches
+                            && same
+                            && data["message"]
+                                .as_array()
+                                .is_some_and(|a| a.iter().any(|v| v["type"] == "record"))
+                        {
+                            info["verified"] = true.into()
+                        }
+                    }
+                }
+                if self.plan["readback"] == true {
+                    if let Receipt::Accepted(data) = request(
+                        &owner,
+                        &cancel,
+                        "fetch_ptt_text",
+                        json!({"message_id":id.to_string()}),
+                    ) {
+                        if let Some(t) = data["text"]
+                            .as_str()
+                            .filter(|s| !hakimi_continuous::sensitive_text(s))
+                        {
+                            info["readback"] = t.chars().take(800).collect::<String>().into()
+                        }
+                    }
+                }
+            }
+            frame["_voice"] = info;
+        }
         if unknown {
             frame["deliveryUnknown"] = true.into();
         } else if sent.is_empty() {

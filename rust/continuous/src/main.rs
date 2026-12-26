@@ -1,9 +1,14 @@
 mod guard;
 mod http_console;
+mod imagegen;
 mod mcp;
 mod platform;
 mod realtime;
 mod runtime;
+mod service_http;
+mod service_tools;
+mod voice;
+mod web;
 use std::io::{self, BufRead, Write};
 use std::panic;
 
@@ -20,6 +25,9 @@ fn main() -> io::Result<()> {
     let mut realtime = false;
     let invalid = || io::Error::other("invalid arguments");
     while let Some(arg) = args.next() {
+        if arg == "--voice-system" && std::env::args_os().len() == 2 {
+            return voice::system_worker();
+        }
         if arg == "--guard" && std::env::args_os().len() == 3 {
             return guard::run(std::path::Path::new(&args.next().ok_or_else(invalid)?));
         }

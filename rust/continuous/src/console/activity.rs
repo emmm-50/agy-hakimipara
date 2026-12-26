@@ -56,6 +56,11 @@ pub(crate) struct Activity {
     tools: VecDeque<Value>,
 }
 impl Activity {
+    pub(crate) fn service(&mut self, key: &str, tool: &str, time: i64, ok: bool) {
+        self.tools
+            .push_front(json!({"time":time,"key":key,"type":"result","tool":tool,"ok":ok}));
+        self.tools.truncate(500);
+    }
     pub(crate) fn record(&mut self, input: &Value, output: &Value) {
         let (Some(key), Some(time)) = (input["key"].as_str(), safe_seq_i64(input.get("now")))
         else {
@@ -70,9 +75,7 @@ impl Activity {
                     return;
                 }
                 let ok = output["ok"] == true && output.get("error").is_none();
-                self.tools
-                    .push_front(json!({"time":time,"key":key,"type":"result","tool":tool,"ok":ok}));
-                self.tools.truncate(500);
+                self.service(key, tool, time, ok);
             }
             Some("prepare") if input["recordUsage"] == true && output["status"] == "prepared" => {
                 let turn = &output["turn"];

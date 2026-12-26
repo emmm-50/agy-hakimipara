@@ -2,6 +2,7 @@
 mod model;
 mod overview;
 mod resolve;
+mod services;
 use crate::{
     http_console::{random_hex, Console},
     mcp::Admin,
@@ -95,6 +96,7 @@ enum Event {
     Invalid,
     Platform(Value),
     Rpc(Value, Response),
+    Service(u64, Value),
     Model(u64, model::Line),
 }
 #[derive(Clone)]
@@ -126,6 +128,7 @@ struct Query {
 }
 struct Runtime<'a> {
     host: Host,
+    services: services::Services,
     db: Option<&'a Connection>,
     config: Value,
     pending: HashMap<String, Response>,
@@ -156,7 +159,7 @@ impl<'a> Runtime<'a> {
         if cfg.as_object().unwrap().keys().any(|k| {
             !matches!(
                 k.as_str(),
-                "synthetic" | "model" | "onebot" | "console" | "adminMcp"
+                "synthetic" | "model" | "onebot" | "console" | "adminMcp" | "services"
             )
         }) {
             return Err("invalid_runtime_options");
@@ -209,6 +212,8 @@ impl<'a> Runtime<'a> {
                 init["config"]["effort"] = level.clone();
             }
         }
+        let services = services::Services::open(cfg["services"].take(), handle.clone())?;
+        services.restrict(&mut init["config"]);
         let config = init["config"].clone();
         host.dispatch(init, db)?;
         let dir = Workspace::create()?;
@@ -244,6 +249,7 @@ impl<'a> Runtime<'a> {
             "adminMcp":admin.as_ref().map(|v|json!({"path":v.path()}))}).to_string())?;
         Ok(Self {
             host,
+            services,
             db,
             config,
             pending: HashMap::new(),
@@ -263,6 +269,7 @@ impl<'a> Runtime<'a> {
         }
     }
     fn stop(&mut self, id: &str) {
+        self.services.cancel(id);
         self.finish_rpc(id, Err("turn_cancelled"));
         if let Some(p) = &self.platform {
             p.cancel(id);
@@ -338,6 +345,7 @@ impl<'a> Runtime<'a> {
                 resolved = Some((q.plan, v["result"].take()));
                 (q.request, Some(q.tx), false)
             }
+            Event::Service(id, data) => return self.service_done(id, data, now),
             Event::Input(v) => (v, None, true),
             Event::Rpc(v, tx) => (v, Some(tx), false),
             Event::Platform(v) | Event::Internal(v) => (v, None, false),
@@ -353,6 +361,7 @@ impl<'a> Runtime<'a> {
         let id = req["turnId"].as_str().unwrap_or_default().to_owned();
         let op = req["op"].as_str().unwrap_or_default().to_owned();
         if op == "configure" {
+            self.services.restrict(&mut req["config"]);
             if let Some(pool) = &self.pool {
                 let info = pool.info();
                 req["config"]["model"] = info["model"].clone();
@@ -392,6 +401,27 @@ impl<'a> Runtime<'a> {
             let _ = rpc.unwrap().try_send(Err("tool_pending"));
             return Ok(());
         }
+        if op == "toolCall" && self.services.busy(&id) {
+            if let Some(tx) = rpc {
+                let _ = tx.try_send(Err("tool_pending"));
+                return Ok(());
+            }
+            return output(r#"{"ok":false,"error":"tool_pending"}"#);
+        }
+        if services::handles(&req) {
+            return self.service_request(req, rpc, now);
+        }
+        let voice = if !external && matches!(op.as_str(), "confirmSend" | "confirm") {
+            let mut info = req
+                .as_object_mut()
+                .unwrap()
+                .remove("_voice")
+                .unwrap_or_else(|| json!({}));
+            info["messageId"] = req["sentMessageIds"][0].clone();
+            info
+        } else {
+            Value::Null
+        };
         let key = self.host.bound_key(&id).map(str::to_owned);
         let check = rpc.is_some()
             && self.platform.is_some()
@@ -414,6 +444,10 @@ impl<'a> Runtime<'a> {
             }
             return Ok(());
         }
+        let voice_settings = req["op"] == "console"
+            && req["request"]["path"] == "/api/socialV2/config"
+            && req["request"]["method"] == "GET"
+            && self.host.service_console("canManageVoice", "", false);
         let inline = self
             .platform
             .as_ref()
@@ -431,6 +465,9 @@ impl<'a> Runtime<'a> {
         let mut out = match self.host.dispatch(req, self.db) {
             Ok(out) => out,
             Err(error) => {
+                if !external && matches!(op.as_str(), "confirmSend" | "confirm") {
+                    self.services.cancel(&id)
+                }
                 if let Some(tx) = rpc {
                     let _ = tx.try_send(Err(error));
                     return Ok(());
@@ -442,6 +479,9 @@ impl<'a> Runtime<'a> {
                 return output(&json!({"ok":false,"error":error}).to_string());
             }
         };
+        if voice_settings {
+            self.services.project_voice(&mut out.result);
+        }
         if let Some(p) = &self.platform {
             p.commit_inline(inline, &out.result);
         }
@@ -501,7 +541,19 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
+        if !external && matches!(op.as_str(), "confirmSend" | "confirm") {
+            self.service_receipt(&id, &out.result, voice, now)?;
+        }
+        if self.services.working()
+            && matches!(
+                op.as_str(),
+                "message" | "notice" | "complete" | "cancel" | "fail" | "console"
+            )
+        {
+            self.services.recheck(&self.host, now);
+        }
         if configure.is_some() || policy_change {
+            self.services.revoke();
             if let Some(pool) = &mut self.pool {
                 pool.refresh(&self.host);
             }
@@ -599,7 +651,11 @@ fn drive(
     };
     let mut rt = Runtime::open(host, db, init, opts, h, now())?;
     let run = (|| {
+        let mut eof = false;
         loop {
+            if eof && !rt.services.working() {
+                break;
+            }
             let time = now();
             rt.queries.retain(|_, q| {
                 if q.until <= Instant::now() {
@@ -642,6 +698,13 @@ fn drive(
                     || rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     |d| rx.recv_timeout(d),
                 ) {
+                    Ok(Event::Eof) if rt.services.working() => {
+                        if rt.pool.is_some() || rt.console.is_some() {
+                            rt.services.revoke();
+                        }
+                        eof = true;
+                        continue;
+                    }
                     Ok(Event::Eof) | Err(RecvTimeoutError::Disconnected) => break,
                     Ok(e) => e,
                     Err(RecvTimeoutError::Timeout) => continue,

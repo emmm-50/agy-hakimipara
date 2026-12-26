@@ -50,6 +50,7 @@ impl Platform {
             index += 1;
             let picture = matches!(kind, "image" | "mface");
             let sticker = kind == "mface";
+            let audio = matches!(kind, "record" | "file");
             let data = &mut part["data"];
             if !data.is_object() {
                 continue;
@@ -68,6 +69,16 @@ impl Platform {
             obj.remove("file");
             obj.remove("url");
             obj.remove("summary");
+            if audio && index <= 8 {
+                if let Some(raw) = supplied
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .filter(|s| s.len() <= 6 * 1024 * 1024)
+                {
+                    obj.insert("file".into(), "inline".into());
+                    entries.push(json!({"index":index,"audio":true,"data":raw}));
+                }
+            }
             if picture && index <= 8 && entries.len() < 5 {
                 if let Some(raw) = supplied {
                     if let Some(pic) = picture::extract(&json!({"base64":raw}), index, sticker) {
@@ -151,7 +162,10 @@ pub(super) fn images(owner: &Shared, plan: &Value) -> Option<Value> {
         .data
         .entries
         .iter()
-        .filter(|pic| rows.iter().any(|r| r["index"] == pic["index"]))
+        .filter(|pic| {
+            (pic["audio"] == true) == (plan["kind"] == "audio")
+                && rows.iter().any(|r| r["index"] == pic["index"])
+        })
         .collect();
     (!pics.is_empty()).then(|| json!({"ok":true,"images":pics}))
 }
