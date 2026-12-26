@@ -1,5 +1,5 @@
 {
-  "command": "/home/c/.local/node-v22/bin/node",
+  "command": "node",
   "args": [
     "main.mjs"
   ],

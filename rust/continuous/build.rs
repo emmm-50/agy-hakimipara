@@ -2,6 +2,15 @@
 // libraries are never scanned or included in release binaries.
 use std::{env, fmt::Write, fs, path::PathBuf};
 fn main() {
+    // Only development builds pin a local interpreter for the old CLI fixture.
+    if env::var_os("CARGO_FEATURE_NODE_FIXTURES").is_some() {
+        println!("cargo:rerun-if-env-changed=PATH");
+        let node = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("node"))
+            .find(|path| path.is_absolute() && path.is_file())
+            .expect("node-fixtures requires Node.js on PATH at build time");
+        println!("cargo:rustc-env=HAKIMI_FIXTURE_NODE={}", node.display());
+    }
     // Keep the desktop matcher, never the legacy executable or hook command.
     println!("cargo:rerun-if-changed=../../hooks.json");
     let hooks: serde_json::Value =

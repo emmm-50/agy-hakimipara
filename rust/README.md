@@ -1,6 +1,6 @@
 # 记忆检索与本地向量的 Rust 迁移
 
-基线 `8caba65`。默认入口使用 JS。标准库核心和 Node 22 扩展可独立构建。以下为副本根目录中的显式构造示例，`filePath` 和 `stateDir` 由调用方提供，分别指向隔离账本和 SQLite 目录。仅需评分与融合时，只导入 `rust/node/index.mjs` 即可。
+基线 `8caba65`。此文介绍旧版 JS 对照路径。当前主程序见 [Rust 独立版](continuous/README.md)。标准库核心和 Node 22 扩展可独立构建。以下为副本根目录中的显式构造示例，`filePath` 和 `stateDir` 由调用方提供，分别指向隔离账本和 SQLite 目录。仅需评分与融合时，只导入 `rust/node/index.mjs` 即可。
 
 ```js
 import {

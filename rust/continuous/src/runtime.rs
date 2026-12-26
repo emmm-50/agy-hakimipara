@@ -62,7 +62,7 @@ impl Options {
         }
         #[cfg(feature = "node-fixtures")]
         if let Some(script) = &self.script {
-            if self.binary.as_deref() != Some(Path::new("/home/c/.local/node-v22/bin/node"))
+            if self.binary.as_deref() != Some(Path::new(env!("HAKIMI_FIXTURE_NODE")))
                 || !local_file(script)
                 || !matches!(
                     script.extension().and_then(|s| s.to_str()),
