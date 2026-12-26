@@ -31,6 +31,7 @@ pub fn encode_effect_result(e: &HostEffect) -> String {
 }
 mod host;
 pub use host::{Effect as HostEffect, Host, Output as HostOutput};
+pub mod image_request;
 mod incoming;
 mod ingest;
 mod interaction;
@@ -69,6 +70,8 @@ mod staged;
 mod stream;
 mod tool_bridge;
 mod usage_records;
+pub mod video_ref;
+pub mod voice_text;
 mod view;
 pub use view::sanitize_str;
 
@@ -229,4 +232,9 @@ impl<'a> PreviewCuts<'a> {
         self.escapes.push((marker, high));
         marker
     }
+}
+
+/// Only bundled images may be attached by id to an external post.
+pub fn builtin_sticker(id: &str) -> Option<Value> {
+    media::stickers::segment(id)
 }
