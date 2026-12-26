@@ -8,12 +8,15 @@ fn section(s: &mut String, from: &str, to: &str, replacement: &str) {
     }
 }
 pub(super) fn page(src: &'static str) -> &'static str {
-    let mut html=src.replace("</head>",r#"<style>[data-portable-off],#memEvalAffBtn,[data-aff-eval-btn]{display:none!important}</style></head>"#)
+    let mut html=src.replace("</head>",r#"<style>[data-portable-off],#memEvalAffBtn,[data-aff-eval-btn],[data-set-owner]{display:none!important}</style></head>"#)
         .replace("定制版 v2.8.0","Rust 独立版")
         .replace("ws://127.0.0.1:3120/onebot/v11/ws","尚未配置反向监听")
         .replace("http://127.0.0.1:3120/api/generic/v1/message","当前不可用")
         .replace("ws://127.0.0.1:3120/generic/v1/ws","当前不可用")
         .replace("按群查看原始消息流","按会话查看原始消息流")
+        .replace("静默模式下仅管理员可对话。拉取好友后可直接从下拉框选择（会自动加入私聊白名单），拉取不到时再手动填 QQ 号。","管理员由启动配置指定。只能在授权范围内启停白名单。")
+        .replace(r#"id="obOwnerQQ" placeholder="或手动输入 QQ 号""#,r#"id="obOwnerQQ" readonly placeholder="未指定或不可见""#)
+        .replace("阻尼防崩与 LLM 动态评估参数设置","全局好感度与阻尼设置")
         .replace("按群筛选好感度","按会话筛选好感度")
         .replace("声音与作息","语音设置").replace("语音、心情、生活日程","语音库与合成")
         .replace("由 LLM 结合上下文动态加减，","")
@@ -56,6 +59,33 @@ pub(super) fn page(src: &'static str) -> &'static str {
         "<div class=\"slang-quick",
         r#"<div class="row"><label for="rustSlangScope">词库范围</label><select id="rustSlangScope"><option value="">全局词库</option></select><span class="meta">选定群后可从本群历史提取并审核候选。</span></div>"#,
     );
+    section(
+        &mut html,
+        "<details class=\"settings-group\" hidden><summary>语音库与语音发送",
+        "<button id=\"voiceRefreshBtn\"",
+        r#"
+      <details class="settings-group"><summary>语音库与发送校验</summary><div class="settings-content">
+      <div class="meta">使用独立运行时的 audio/ 语音库。默认仅校验，发送还需要目标授权和可用网关。</div>
+      <div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
+        "#,
+    );
+    section(
+        &mut html,
+        "        上限：时长 <code>maxSeconds</code>",
+        "      </div></details>",
+        "      </div>\n",
+    );
+    html = html
+        .replace(r#"id="voiceSendDryRun""#, r#"id="voiceSendDryRun" checked"#)
+        .replace("试发选中语音", "校验选中语音")
+        .replace(
+            "qq_send_voice / qq_list_voices",
+            "qq_speak / qq_send_voice / qq_list_voices",
+        )
+        .replace(
+            "发送语音条（只能发语音库里的音频；偶然而为的强表达）",
+            "合成语音或使用语音库发送语音条",
+        );
     html.leak()
 }
 
@@ -68,22 +98,53 @@ function hidePortable(el) {
 }
 document.querySelectorAll([
   '#optionalChannels','#section-extensions','#section-onboarding-launcher',
-  '#section-companion-state','#affConfigDetails','#clearWsBtn',
+  '#section-companion-state','#simPromptDetails','#obOwnerPickerWrap','#clearWsBtn',
   '#section-generic-channel','#section-security','#section-token','#obCheckMcp',
   '.ob-import-hero','#obManualPresetDetails','#openExternalBrowser','#refreshConsole',
   '#slangBatchResearch','#slangModalSendResearch','#slangResearch','#slangQuickSwitches',
   '#semAuxSaveBtn','#semAuxTestBtn','#semAuxOpenaiFields','#semAuxEmbedRemoteFields',
   '[data-route="social-v1"]','[data-route="stickers"]'
 ].join(',')).forEach(hidePortable);
+for (const id of ['affCfgLlmEval','affCfgAutoBg']){
+  hidePortable(document.getElementById(id)?.closest('label'));
+}
 hidePortable(document.getElementById('section-v2-trpg')?.closest('details.console-fold'));
 hidePortable(document.getElementById('obAccessToken')?.parentElement.parentElement);
 hidePortable(document.getElementById('semAuxEnabled')?.closest('label'));
 hidePortable(document.getElementById('slangModalSources')?.previousElementSibling);
 hidePortable(document.getElementById('slangModalSources'));
-for(const id of ['obClearToken','slangThresholds','slangLearnerPreset','slangWorkspaceTitle','slangAutoResearch','semAuxSilenceLlm','semAuxBackend']){
+for(const id of ['v2StickerCollectEnabled','v2StickerCollectRemarkMax','v2StickerPromptMax','obClearToken','slangThresholds','slangLearnerPreset','slangWorkspaceTitle','slangAutoResearch','semAuxSilenceLlm','semAuxBackend']){
   hidePortable(document.getElementById(id)?.closest('div.row'));
 }
-let portableGroupKeys=[],portableScopes=[];
+hidePortable(document.getElementById('permLimitAts')?.parentElement);
+const portableTools=[
+  ['getAudio','qq_get_message_audio','读取当前会话可见的语音消息'],
+  ['getVideo','qq_get_message_video','抽取当前会话可见的视频预览帧'],
+  ['searchHistory','qq_search_history','检索已授权的会话历史'],
+  ['sendSelfImage','qq_send_self_image','发送角色形象图'],
+  ['sendGeneratedImage','qq_send_generated_image','发送本会话隔离目录内的生成图'],
+  ['codexGenerateImage','qq_codex_generate_image','按要求生成或编辑图片并发送'],
+  ['webSearch','web_search','按启动授权搜索资料'],
+  ['webFetch','web_fetch','按启动授权提取网页正文']
+];
+for(const [key,name,description] of portableTools){
+  const el=document.querySelector('#v2Tools label.v2-tool-item')?.cloneNode(true);
+  if(!el)continue;
+  el.querySelector('input').dataset.v2Tool=key;
+  el.querySelector('b').textContent=name;
+  el.querySelector('.meta').textContent=description;
+  document.getElementById('v2Tools').append(el);
+}
+for(const input of document.querySelectorAll('[data-v2-tool]')){
+  if(['sendBurst','collectSticker','stickerNote','setStickerRemark','trpgDice'].includes(input.dataset.v2Tool)){
+    hidePortable(input.closest('label'));
+    input.removeAttribute('data-v2-tool');
+  }
+}
+let portableGroupKeys=[],portableScopes=[],portableGranted=new Set(),portableWlReadOnly=true;
+function canEditTarget(key){
+  return !portableWlReadOnly && portableGranted.has(key) && key!=='private:'+wlSavedState.ownerQQ;
+}
 function syncPortableGroups(raw,privateIds) {
   const valid=(ids,prefix)=>[...new Set(ids.map(String).filter(x=>/^[1-9]\d*$/.test(x)).map(x=>prefix+x))];
   const keys=valid(raw,'group:');
@@ -99,7 +160,7 @@ function syncPortableGroups(raw,privateIds) {
   }
   for(const id of ['memEventsGroupFilter','affGroupFilter']){
     const el=document.getElementById(id),old=el.value;
-    el.replaceChildren(new Option('选择会话',''),...scopes.map(k=>new Option(k,k)));
+    el.replaceChildren(new Option(id==='affGroupFilter'?'全部授权会话':'选择会话',''),...scopes.map(k=>new Option(k,k)));
     if(scopes.includes(old))el.value=old;
     else if(old)el.dispatchEvent(new Event('change'));
   }
@@ -108,7 +169,32 @@ function syncPortableGroups(raw,privateIds) {
 "#;
 
 fn onboarding(s: &mut String) {
-    *s=s.replace("let obBridgePort = 3120;","let obBridgePort = 0, savedReverseUrl = '';")
+    section(
+        s,
+        "    if (lastKnownStatus && lastKnownStatus.mode !== 'reserved2'",
+        "    const ecoHintText =",
+        "",
+    );
+    section(
+        s,
+        "      const actionSummary = chosen.enableSlang",
+        "      const syncHint = r.forceSyncedCount",
+        r#"
+      const actionSummary=slangFailed?'社交配置已保存，黑话配置更新失败':'已按启动授权应用设置';
+"#,
+    );
+    *s=s.replace("const r = await api('/api/socialV2/config', 'POST', payload);",r#"
+    const r=await api('/api/socialV2/config','POST',payload);
+    let slangFailed=false;
+    if(r?.ok && (chosen.enableSlang||chosen.disableSlang)){
+      try {
+        const sr=await api('/api/slang/config','POST',chosen.enableSlang?{enabled:true,autoExtract:true}:{autoExtract:false});
+        slangFailed=!sr?.ok;
+      } catch {slangFailed=true;}
+    }"#)
+      .replace("else if (k === 'sendVoice')","else if (k==='sendVoice' || portableTools.some(([key])=>key===k))")
+      .replace("includeInPrompt: true,", "includeInPrompt: false,")
+      .replace("let obBridgePort = 3120;","let obBridgePort = 0, savedReverseUrl = '';")
       .replace("obBridgePort = Number(r.consolePort) || 3120;",r#"
       obBridgePort=Number(r.consolePort)||0;
       savedReverseUrl=r.reverseWsUrl||'';
@@ -200,7 +286,8 @@ fn persona(s: &mut String) {
         "  const box = document.getElementById('gsList');",
         "",
     );
-    *s=s.replace("void refreshCompanionState({ fillForm: !compFormLoaded });","")
+    *s=s.replace("    const r = await api('/api/roles');","    const r = await api('/api/roles'); if(!r?.ok){setRoleMsg(r?.error||'读取人格列表失败',false);return;}")
+        .replace("void refreshCompanionState({ fillForm: !compFormLoaded });","")
         .replace("const r = await api('/api/group-styles/review', 'POST', { id, action });",r#"
         const key=items.find(item=>String(item.id)===id)?.scope;
         if(!key || key!==gsUiState.scope) return showConsoleToast('请重新选择群聊');
@@ -219,6 +306,7 @@ fn persona(s: &mut String) {
 }
 
 fn memory(s: &mut String) {
+    permissions(s);
     // The sync call reports only the batch it visited. Fetch current totals
     // again rather than present a partial count as the entire whitelist.
     section(
@@ -255,14 +343,10 @@ async function loadSemanticAuxPanel(){
         "  const scopes=portableGroupKeys;\n",
     );
     *s=s.replace("if (reqGroup) qs.set('groupId', reqGroup);","if(!reqGroup){listEl.textContent='请选择要查看的会话';return;} qs.set('key',reqGroup);")
-        .replace("if (memUiState.affGroupId) qs.set('groupId', memUiState.affGroupId);",r#"
-    if(!memUiState.affGroupId){
-      wrap.textContent='请选择要查看的会话';
-      document.getElementById('affRecentLogsList').replaceChildren();
-      document.getElementById('affStageBar').replaceChildren();
-      return;
-    }
-    qs.set('key',memUiState.affGroupId);"#)
+        .replace("qs.set('groupId', memUiState.affGroupId)","qs.set('key', memUiState.affGroupId)")
+        .replace("llmEvalEnabled: Boolean(document.getElementById('affCfgLlmEval')?.checked),","")
+        .replace("autoBackgroundEval: Boolean(document.getElementById('affCfgAutoBg')?.checked),","")
+        .replace("六级好感度与阻尼防崩参数已保存并热生效');","好感度与阻尼参数已保存'); memAffConfigLoaded=false;")
         .replace("if (seq !== memAffReqSeq || !r?.ok) return;","if(seq!==memAffReqSeq)return; if(!r?.ok){wrap.textContent=r?.error||'读取失败';document.getElementById('affRecentLogsList').replaceChildren();return;}")
         .replace("groupId: p.groupId, userId: p.userId","key: memScopeKey(p), userId: p.userId")
         .replace("groupId: prof.groupId,", "key: scopeKey,")
@@ -306,18 +390,77 @@ async function loadSemanticAuxPanel(){
 
 pub(super) fn script(name: &str, src: &'static str) -> &'static str {
     let mut s = src.to_owned();
-    match name{
-        "core"=>{s.insert_str(0,MOUNT); section(&mut s,"    // 若客户端 Sidecar Gateway","  if (res.status === 401)","    throw netErr;\n  }\n");}
-        "onboarding"=>onboarding(&mut s),
-        "memory"=>memory(&mut s),
-        "slang-security"=>slang(&mut s),
-        "persona"=>persona(&mut s),
-        "social-v2"=>{
-            if let Some(i)=s.find("function fillTrpgConfigForm("){s.truncate(i)}
-            s=s.replace("if (pageEl) pageEl.checked = on;", "if (pageEl && !document.getElementById('rustSlangScope')?.value) pageEl.checked = on;");
-            s=s.lines().filter(|line|!["slangResearch","factCheck","trpgDice"].iter().any(|id|line.trim().starts_with(&format!("{{ id: '{id}',")))).collect::<Vec<_>>().join("\n");
+    match name {
+        "core" => {
+            s.insert_str(0, MOUNT);
+            s=s.replace("const s = await api('/api/status');","const s = await api('/api/status'); if(!s?.ok)throw new Error(s?.error||'状态读取失败');");
+            s = s.replace(
+                "window.localStorage.",
+                "(k==='consoleToken'?window.sessionStorage:window.localStorage).",
+            );
+            section(
+                &mut s,
+                "  if (res.status === 401) {",
+                "  const textBody = await res.text();",
+                r#"
+  if (res.status === 401) {
+    safeStorageRemove('consoleToken');
+    throw new Error('控制台授权失效，请重新打开本副本的控制台地址');
+  }
+"#,
+            );
+            section(
+                &mut s,
+                "    // 若客户端 Sidecar Gateway",
+                "  if (res.status === 401)",
+                "    throw netErr;\n  }\n",
+            );
         }
-        "router"=>{
+        "onboarding" => onboarding(&mut s),
+        "memory" => memory(&mut s),
+        "slang-security" => slang(&mut s),
+        "persona" => persona(&mut s),
+        "social-v2" => {
+            social(&mut s);
+            if let Some(i) = s.find("function fillTrpgConfigForm(") {
+                s.truncate(i)
+            }
+            s=s.replace("if (pageEl) pageEl.checked = on;", "if (pageEl && !document.getElementById('rustSlangScope')?.value) pageEl.checked = on;");
+            s = s
+                .lines()
+                .filter(|line| {
+                    ![
+                        "slangResearch",
+                        "factCheck",
+                        "trpgDice",
+                        "stickerPrompt",
+                        "stickerCollect",
+                    ]
+                    .iter()
+                    .any(|id| line.trim().starts_with(&format!("{{ id: '{id}',")))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        "router" => {
+            section(
+                &mut s,
+                "    connection.textContent = ready ? '推理引擎已连接'",
+                "  if (typeof syncLiveInjectWhitelist",
+                r#"
+    const connected=status.dshConnected===true;
+    const label=connected?'已连接':ready?'已配置，待连接':'未配置';
+    connection.textContent='推理引擎'+label;
+    connection.className='status-badge '+(connected?'online':'offline');
+    metricDsh.textContent=label;
+    metricDsh.className=connected?'ok':'';
+    metricDshHint.textContent=ready?'按启动配置调用受信进程':'启动时未指定推理进程';
+  }
+"#,
+            );
+            s=s.replace("const engVal = engineReady ?", "const engVal = !isAgy && engineReady && !status.dshConnected?'待连接':engineReady ?")
+                .replace("const engState = engineReady ?", "const engState = !isAgy && engineReady && !status.dshConnected?'warn':engineReady ?")
+                .replace("refreshPending(), refreshSocialStatus(), refreshV2Activity()", "refreshPending(), refreshV2Activity()");
             s=s.replace("if (typeof loadGenericChannelConfig === 'function') void loadGenericChannelConfig();","")
                 .replace("void refreshExtensionsPanel();","")
                 .replace("if (fold) page = fold.dataset.route;","if(fold?.closest('[data-portable-off]')) return; if (fold) page = fold.dataset.route;")
@@ -325,13 +468,242 @@ pub(super) fn script(name: &str, src: &'static str) -> &'static str {
                 .replace("未检测到 agy CLI，推荐在「机器人接入」页切换为客户端内置引擎","请检查启动配置中的受信 CLI")
                 .replace("for (const entry of featureIndex) {","for(let i=featureIndex.length-1;i>=0;i--){if(featureIndex[i].target.closest('[data-portable-off]'))featureIndex.splice(i,1)}\nfor (const entry of featureIndex) {");
         }
-        "sessions"=>s=s.replace("r.message || '正在重启…'","r.ok ? (r.message || '已请求重启') : (r.error || '重启请求失败')"),
-        "updater-shared"=>s=s.replace("const pArr = (w.allow?.private", "if(w.ok && Array.isArray(w.allow?.groups) && Array.isArray(w.allow?.private))syncPortableGroups(gArr,w.allow.private); const pArr = (w.allow?.private")
-            .replace("refreshPending(), refreshSocialStatus(), refreshSlang()","refreshPending(), refreshSlang()"),
+        "sessions" => sessions(&mut s),
+        "updater-shared" => whitelist(&mut s),
+        "models" => models(&mut s),
         // Common startup and theme wiring lives after the Bilibili handlers.
-        "bilibili"=>{if let Some(i)=s.find("refresh(); refreshRoles();"){s=s[i..].replace("refreshPresets(); loadSocialForm();","").replace("refreshSocialStatus();","").replace("loadSecurity();","");}}
-        "douyin"=>return "",
-        _=>return src,
+        "bilibili" => {
+            if let Some(i) = s.find("refresh(); refreshRoles();") {
+                s = s[i..]
+                    .replace("refreshPresets(); loadSocialForm();", "")
+                    .replace("refreshSocialStatus();", "")
+                    .replace("loadSecurity();", "")
+                    .replace("refreshSimPrompt();", "");
+            }
+        }
+        "douyin" => return "",
+        _ => return src,
     }
     s.leak()
+}
+
+fn whitelist(s: &mut String) {
+    section(
+        s,
+        "  const ownerRaw = String(document.getElementById('obOwnerQQ')",
+        "  try {\n    const r = await api('/api/whitelist'",
+        r#"
+  const payload={allow:{
+    groups:splitIds(document.getElementById('obAllowGroups').value),
+    private:splitIds(document.getElementById('obAllowPrivate').value)
+  }};
+"#,
+    );
+    section(
+        s,
+        "      applySavedWhitelistSnapshot({",
+        "      syncWlSaveBar();",
+        "      applySavedWhitelistSnapshot(r);\n",
+    );
+    *s=s.replace("const pArr = (w.allow?.private",r#"
+  if(!w.ok || !Array.isArray(w.allow?.groups) || !Array.isArray(w.allow?.private))return;
+  syncPortableGroups(gArr,w.allow.private);
+  portableGranted=new Set([...portableScopes,
+    ...(w.deny?.groups||[]).map(id=>'group:'+id),
+    ...(w.deny?.private||[]).map(id=>'private:'+id)]);
+  portableWlReadOnly=!!w.readOnly;
+  for(const id of ['obAllowGroups','obAllowPrivate','wlSaveBtn','obSaveWhitelistBtn']){
+    const el=document.getElementById(id);
+    if(el)el.disabled=portableWlReadOnly;
+  }
+  const pArr = (w.allow?.private"#)
+        .replace("async function saveWhitelistChanges() {","async function saveWhitelistChanges() { if(portableWlReadOnly)return showConsoleToast('白名单只读');")
+        .replace("白名单与管理员已保存","白名单已保存")
+        .replace("if (saveBtn) saveBtn.disabled = false;","if (saveBtn) saveBtn.disabled = portableWlReadOnly;")
+        .replace("if (legacyBtn) legacyBtn.disabled = false;","if (legacyBtn) legacyBtn.disabled = portableWlReadOnly;")
+        .replace("refreshPending(), refreshSocialStatus(), refreshSlang()","refreshPending(), refreshSlang()");
+}
+
+fn sessions(s: &mut String) {
+    *s=s.replace("await saveMode(b.dataset.mode);","if(b.dataset.mode==='reserved2')showConsoleToast('当前使用发言模式');")
+        .replace("r.message || '正在重启…'","r.ok ? (r.message || '已请求重启') : (r.error || '重启请求失败')")
+        .replace("  for (const gid of draftGroups) {","  for(const key of portableGranted)ensureRow(key);\n  for (const gid of draftGroups) {")
+        .replace(r#"data-wl-toggle-key="${esc(x.key)}""#,r#"data-wl-toggle-key="${esc(x.key)}"${canEditTarget(x.key)?'':' disabled'}"#)
+        .replace("function toggleKeyInWhitelistDraft(key, nextChecked) {","function toggleKeyInWhitelistDraft(key, nextChecked) { if(!canEditTarget(key))return;")
+        .replace("function syncDrawerWhitelistButton() {\n  const btn = document.getElementById('sdToggleWlBtn');","function syncDrawerWhitelistButton() {\n  const btn = document.getElementById('sdToggleWlBtn'); if(btn)btn.disabled=!canEditTarget(activeSessionDrawerKey);")
+        .replace("let voiceLibraryLoaded = false;", r#"
+let voiceLibraryLoaded=false;
+document.getElementById('voiceSendDryRun').addEventListener('change',function(){
+  document.getElementById('voiceSendBtn').textContent=this.checked?'校验选中语音':'试发选中语音';
+});"#)
+        .replace("  const entry = voiceEntries[Number(pick.value)];",r#"
+  const entry=voiceEntries[Number(pick.value)];
+  if(!entry || entry.ok===false)return showConsoleToast('请选择可用语音');
+  if(!portableScopes.includes(target))return showConsoleToast('请选择白名单会话');
+  if(!dryRun && !await uiConfirm('确认向 '+target+' 发送选中语音？'))return;"#)
+        .replace("    voiceEntries = Array.isArray(r.voices)", "    if(!r?.ok)throw new Error(r?.error||'语音库不可用');\n    voiceEntries = Array.isArray(r.voices)")
+        .replace("if (r.dryRun) {", "if (r.ok && r.dryRun) {")
+        .replace("  }\n  const endpoint = editing || exists", "    roleEditorState.name=name;\n  }\n  const endpoint = editing || exists")
+        .replace("const modelSel = document.getElementById('dshModelSelect');","if(portableModelReadOnly)return; const modelSel = document.getElementById('dshModelSelect');")
+        .replace("this.disabled = false;\n  }\n});\ndocument.getElementById('silentOn')","this.disabled = portableModelReadOnly;\n  }\n});\ndocument.getElementById('silentOn')");
+}
+
+fn models(s: &mut String) {
+    // Each configured ID is distinct, even when both foo and foo-high exist.
+    section(
+        s,
+        "function getStandaloneSupportedEfforts(fam)",
+        "function syncResolvedModelInputs()",
+        r#"
+function getStandaloneSupportedEfforts(){ return msAdvertisedEfforts; }
+let portableModelReadOnly=true;
+document.getElementById('dshEffortSave').disabled=true;
+"#,
+    );
+    *s=s.replace("const MS_EFFORT_DEFS = [", "const MS_EFFORT_DEFS = [\n  {id:'none',icon:'◎',title:'跟随模型',desc:'不指定思考强度'},")
+        .replace("if (String(item.id || '').trim().toLowerCase() === 'gemini-pro-orchestrator-argon') continue;","")
+        .replace("const baseId = m ? m[1] : id;", "const baseId = id;")
+        .replace("-(low|medium|high|xhigh|max)$/i);","-(low|medium|high|xhigh|max)$/);")
+        .replace("allowed.includes('high') && finalEffort === 'xhigh' ? 'high' : 'medium'","allowed.includes('none')?'none':allowed[0]")
+        .replace("def.id !== 'max' || famVarKeys.includes('max')", "activeSupportedKeys.includes(def.id)")
+        .replace("    if (r.backend) currentBackend",r#"
+    portableModelReadOnly=!r?.ok || !!r.readOnly;
+    document.getElementById('dshEffortSave').disabled=portableModelReadOnly;
+    if(!r?.ok)throw new Error(r?.error==='model_not_configured'?'启动配置未指定模型':r?.error||'模型库不可用');
+    if (r.backend) currentBackend"#)
+        .replace("Array.isArray(r.options) && r.options.length ? r.options : ['low', 'medium', 'high', 'xhigh']","(r.options||[]).filter(e=>e!=='max')")
+        .replace("(!activeEffort || activeEffort === 'none') ? 'medium' : activeEffort", "activeEffort")
+        .replace("已聚合为 ${msFamilies.length} 款独立基座大模型（底层共 ${models.length} 个档位路由）","启动配置授权 ${models.length} 个模型")
+        .replace("parts.push('切换后自动写入配置并热更新全部 QQ 会话，互不干扰客户端日常工作区');","parts.push(r.readOnly?'当前为只读模式':'保存后从下一回合生效，单独指定模型的会话保留各自配置');")
+        .replace("款基座模型","个模型")
+        .replace("AGY 引擎","Rust 独立版").replace("QQ ↔ AGY 独立引擎","独立运行时").replace("AGY 推理引擎","受信推理引擎");
+}
+
+fn social(s: &mut String) {
+    // A successful write can still be capped by startup permissions.
+    s.insert_str(
+        0,
+        r#"
+function portableApplied(changes,effective){
+  if(!changes || typeof changes!=='object' || Array.isArray(changes))
+    return JSON.stringify(changes)===JSON.stringify(effective);
+  return Object.entries(changes).every(([k,v])=>portableApplied(v,effective?.[k]));
+}
+"#,
+    );
+    *s=s.replace("    const c = r.config || {};\n    document.getElementById('v2Enabled')",r#"
+    if(!r?.ok || !r.config)throw new Error(r?.error||'无法读取社交配置');
+    const c=r.config;
+    document.getElementById('v2Enabled')"#)
+        .replace("v2ConfigLoadedOnce = true;\n  } catch {}",r#"
+    v2ConfigLoadedOnce=true;
+    return true;
+  } catch(error) {
+    v2ConfigLoadedOnce=false;
+    const msg=document.getElementById('v2ConfigMsg');
+    msg.textContent=error?.message||'社交配置不可用';
+    msg.className='meta err';
+    return false;
+  }"#)
+        .replace("async function saveV2Config(options = {}) {",r#"
+async function saveV2Config(options = {}) {
+  if(!v2ConfigLoadedOnce){
+    if(await loadV2Config())showConsoleToast('已重新读取配置，请确认后再保存');
+    return;
+  }"#)
+        .replace("    await loadV2Config();\n    if (syncedToCustom)",r#"
+    if(!await loadV2Config())return;
+    if(!portableApplied(body,{...r.config,maxConcurrentTurns:r.maxConcurrentTurns})){
+      msg.textContent='部分设置受启动授权或参数范围限制，已重新显示生效值';
+      msg.className='meta';
+      v2Dirty.clear();
+      syncV2SaveBar();
+      showConsoleToast(msg.textContent);
+    }
+    if (syncedToCustom)"#)
+        .replace("  await loadV2Config();\n  syncV2SaveBar();","  if(!await loadV2Config())return;\n  syncV2SaveBar();")
+        .replace("    if (f.slang) {\n      v2HubSlangCfg", r#"
+    if(!f.slang && !portableApplied(f.body(on),f.id==='voiceTts'?{voice:{tts:r.config}}:r.config))
+      throw new Error('当前启动授权未允许该设置');
+    if (f.slang) {
+      v2HubSlangCfg"#)
+        .replace("    const el = document.getElementById('v2ActivityStatus');", r#"
+    const el = document.getElementById('v2ActivityStatus');
+    if(!r?.ok){el.textContent=r?.error||'状态未知';el.className='v2-run-pill err';return;}"#)
+        .replace("await api('/api/socialV2/activity', 'POST', { paused: true });", "const result=await api('/api/socialV2/activity','POST',{paused:true}); if(!result?.ok)showConsoleToast(result?.error||'暂停失败');")
+        .replace("await api('/api/socialV2/activity', 'POST', { paused: false });", "const result=await api('/api/socialV2/activity','POST',{paused:false}); if(!result?.ok)showConsoleToast(result?.error||'恢复失败');")
+        .replace("if (r?.ok && r.config) fillTtsConfigForm(r.config);",r#"
+    if(r?.ok && r.config){
+      fillTtsConfigForm(r.config);
+      renderV2FeatureHub();
+    } else {
+      document.getElementById('v2TtsMsg').textContent=r?.error||'语音配置不可用';
+    }"#)
+        .replace("语音合成设置已保存并热生效","语音合成设置已保存，实际合成受启动授权限制");
+}
+
+fn permissions(s: &mut String) {
+    // The response is the effective policy. Don't write inherited denials
+    // back as new group-specific vetoes when editing an unrelated field.
+    *s=s.replace("  ['sendImage', '发图 / 生图'],","  ['sendImage','发图 / 生图'], ['sendVoice','发送语音'],")
+        .replace("    case 'sendSticker':", "    case 'sendVoice':return tools?.sendVoice===false;\n    case 'sendSticker':")
+        .replace("let botPermCache = null;", r#"
+let botPermCache=null;
+const permTarget=document.getElementById('permGroupOverrideId');
+const permGroupFields={sendImage:'permGroupSendImage',sendPoke:'permGroupSendPoke',atAll:'permGroupAtAll'};
+function syncPermGroup(){
+  const policy=botPermCache?.groups?.[permTarget.value.trim()];
+  for(const [key,id] of Object.entries(permGroupFields)){
+    const el=document.getElementById(id);
+    el.disabled=!policy;
+    el.checked=policy?.[key]===true;
+  }
+}
+permTarget.addEventListener('input',syncPermGroup);
+document.getElementById('permSaveBtn').disabled=true;
+"#)
+        .replace("    botPermCache = r.config;", r#"
+    botPermCache=r.config;
+    document.getElementById('permSaveBtn').disabled=!!r.readOnly;
+    syncPermGroup();"#)
+        .replace("    globalPatch[act] = el.checked;",r#"
+    if(el.checked===(botPermCache.global[act]!==false && botPermCache.roles.autonomous[act]!==false))return;
+    globalPatch[act] = el.checked;"#);
+    section(
+        s,
+        "  const gid = document.getElementById('permGroupOverrideId')",
+        "  if (r && r.ok) {",
+        r#"
+  const gid=permTarget.value.trim();
+  const groups={};
+  if(gid){
+    if(!/^[1-9]\d*$/.test(gid) || !botPermCache.groups?.[gid])return showConsoleToast('请输入已授权并启用的群号');
+    const patch={};
+    for(const [key,id] of Object.entries(permGroupFields)){
+      const next=document.getElementById(id).checked;
+      if(next!==botPermCache.groups[gid][key])patch[key]=next;
+    }
+    if(Object.keys(patch).length)groups[gid]=patch;
+  }
+  const limits={};
+  for(const [key,id] of [['maxImagesPerTurn','permLimitImages'],['pokeCooldownSec','permLimitPokeSec']]){
+    const el=document.getElementById(id);
+    if(!el.value || !el.reportValidity())return showConsoleToast('请检查限频参数');
+    if(el.valueAsNumber!==botPermCache.limits[key])limits[key]=el.valueAsNumber;
+  }
+  const changes={global:globalPatch,roles:{autonomous:autoPatch},groups,limits};
+  const r=await api('/api/permissions','POST',changes);
+  if(r?.ok && !portableApplied(changes,r.config)){
+    msgEl.textContent='部分权限受上级配置限制，已显示生效值';
+    msgEl.className='meta';
+    showConsoleToast(msgEl.textContent);
+    await loadBotPermissions();
+    return;
+  }
+"#,
+    );
+    *s = s.replace(
+        "gid ? `✅ 已保存全局矩阵并覆写群 ${gid}`",
+        "groups[gid] ? `✅ 已更新群 ${gid} 的权限`",
+    );
 }

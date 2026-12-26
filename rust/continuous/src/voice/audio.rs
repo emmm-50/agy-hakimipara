@@ -209,13 +209,17 @@ pub(super) fn process(
     let (filter, detail, mode) = if let Some(loudness) = plan["loudness"].as_f64() {
         (
             format!("loudnorm=I={loudness}:TP=-1.5:LRA=11"),
-            format!("响度标准化 {loudness} LUFS"),
-            "normalize",
+            format!("智能音量（响度归一 {loudness} LUFS）"),
+            "loudnorm",
         )
     } else if let Some(volume) = plan["volume"].as_f64().filter(|v| (*v - 1.).abs() > 1e-9) {
         (
             format!("volume={volume}"),
-            format!("音量 ×{volume}"),
+            format!(
+                "音量{}至 {}%",
+                if volume > 1. { "提升" } else { "压低" },
+                (volume * 100.).round()
+            ),
             "volume",
         )
     } else {
@@ -223,37 +227,55 @@ pub(super) fn process(
         info["audioProcessing"] = "原始音量".into();
         return Ok((path.to_owned(), info));
     };
-    let out = job.0.join("processed.wav");
-    job.run(
-        Command::new("/usr/bin/ffmpeg")
-            .args(INPUT)
-            .args(["-nostdin", "-i"])
-            .arg(path)
-            .args([
-                "-vn",
-                "-map_metadata",
-                "-1",
-                "-af",
-                &filter,
-                "-ac",
-                "1",
-                "-ar",
-                "24000",
-                "-c:a",
-                "pcm_s16le",
-                "-fs",
-                &(limits["maxBytes"].as_u64().unwrap() + 1).to_string(),
-            ])
-            .arg(&out),
-        None,
-        None,
-        120,
-        cancel,
-    )?;
-    let mut result = probe(job, &out, limits, cancel)?;
-    result["audioMode"] = mode.into();
-    result["audioProcessing"] = detail.into();
-    Ok((out, result))
+    // Preserve common audio containers. The WAV retry also covers systems
+    // whose ffmpeg build lacks an optional encoder.
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let encode = |ext: &str| -> Result<(PathBuf, Value), String> {
+        let out = job.0.join(format!("processed.{ext}"));
+        let mut cmd = Command::new("/usr/bin/ffmpeg");
+        cmd.args(INPUT).args(["-nostdin", "-i"]).arg(path).args([
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-map_metadata",
+            "-1",
+            "-af",
+            &filter,
+            "-ac",
+            "1",
+            "-ar",
+            "24000",
+        ]);
+        if ext == "wav" {
+            cmd.args(["-c:a", "pcm_s16le"]);
+        }
+        cmd.args([
+            "-fs",
+            &(limits["maxBytes"].as_u64().unwrap() + 1).to_string(),
+        ])
+        .arg(&out);
+        job.run(&mut cmd, None, None, 120, cancel)?;
+        let processed = probe(job, &out, limits, cancel)?;
+        Ok((out, processed))
+    };
+    let (out, processed) = if matches!(
+        ext,
+        "mp3" | "ogg" | "oga" | "opus" | "m4a" | "aac" | "flac" | "wma"
+    ) {
+        match encode(ext) {
+            Err(e) if cancel() || e == "语音处理超时" => return Err(e),
+            Err(_) => encode("wav")?,
+            Ok(done) => done,
+        }
+    } else {
+        encode("wav")?
+    };
+    // Match the source metadata shown in the console's dry run. The wire
+    // file has independently passed size and duration checks above.
+    info["processedBytes"] = processed["bytes"].clone();
+    info["audioMode"] = mode.into();
+    info["audioProcessing"] = detail.into();
+    Ok((out, info))
 }
 
 /// Decode gateway bytes only. Never interpret a gateway file name as a host path.
@@ -287,11 +309,11 @@ pub(crate) fn incoming(
     let src = job.0.join("received.audio");
     let dst = job.0.join("received.mp3");
     fs::write(&src, bytes).map_err(|_| "写入语音数据失败")?;
-    job.run(
+    let transcode = job.run(
         Command::new("/usr/bin/ffmpeg")
             .args(INPUT)
             .args(["-nostdin", "-t", "180", "-i"])
-            .arg(src)
+            .arg(&src)
             .args([
                 "-vn",
                 "-map",
@@ -312,7 +334,28 @@ pub(crate) fn incoming(
         None,
         25,
         cancel,
-    )?;
+    );
+    if let Err(e) = transcode {
+        check(cancel)?;
+        // Only use a native MCP type when both magic and the probed audio
+        // stream agree, and the unmodified clip meets the same duration cap.
+        let info = probe(
+            &job,
+            &src,
+            &json!({"maxSeconds":180,"maxBytes":4<<20}),
+            cancel,
+        )?;
+        let mime = match s(&info["codec"]) {
+            "mp3" if bytes.starts_with(b"ID3") || bytes[0] == 0xff => "audio/mpeg",
+            "vorbis" | "opus" if bytes.starts_with(b"OggS") => "audio/ogg",
+            codec if codec.starts_with("pcm_") && bytes.starts_with(b"RIFF") => "audio/wav",
+            _ => return Err(e),
+        };
+        check(cancel)?;
+        return Ok(
+            json!({"ok":true,"mimeType":mime,"data":B64.encode(bytes),"bytes":bytes.len(),"transcoded":false}),
+        );
+    }
     let data = read_audio(&dst, 4 * 1024 * 1024)?;
     check(cancel)?;
     Ok(

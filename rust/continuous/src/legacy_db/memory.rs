@@ -172,13 +172,16 @@ fn project(db: &Connection, name: &'static str, v: &Value, stats: &mut Stats) ->
                 && key.strip_prefix("private:").is_none_or(|id| id == uid) =>
         {
             let source = field("source");
+            // memory-sqlite.js excludes only operator actions from daily
+            // damping. This includes both llm_tool and confirmed llm_turn.
+            let automatic = !matches!(source, "manual" | "lock" | "unlock");
             let ts = num("created_at")?;
             let entry = json!({"scope":key,"groupId":group,"userId":uid,"nickname":field("nickname"),"source":source,
                 "rawDelta":v["raw_delta"],"appliedDelta":v["applied_delta"],"beforeScore":v["before_score"],"afterScore":v["after_score"],
                 "stageKey":field("stage_key"),"stageLabel":field("stage_label"),"damped":num("damped")?!=0,"damperNote":field("damper_note"),
                 "reason":field("reason"),"dateStr":field("date_str"),"createdAt":ts});
             db.prepare("INSERT INTO affection_logs_v1(id,scope,user_id,day,applied,automatic,entry) VALUES(?,?,?,?,?,?,?)")?
-                .execute(params![num("id")?,key,uid,ts.saturating_add(28_800_000).div_euclid(86_400_000),v["applied_delta"].as_f64().ok_or("legacy_invalid_affinity")?,matches!(source,"llm"|"llm_bg"),entry.to_string()])?;
+                .execute(params![num("id")?,key,uid,ts.saturating_add(28_800_000).div_euclid(86_400_000),v["applied_delta"].as_f64().ok_or("legacy_invalid_affinity")?,automatic,entry.to_string()])?;
             count(stats, "affectionLogs");
         }
         "member_relations"

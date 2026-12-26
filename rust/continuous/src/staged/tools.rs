@@ -11,6 +11,8 @@ pub(super) fn tool(
     }
     for field in [
         "canAtMention",
+        "canAdjustAffection",
+        "canSendBurst",
         "canSendPoke",
         "canReactEmoji",
         "canRecallMessage",
@@ -49,6 +51,9 @@ pub(super) fn tool(
         input[name] = f.basis[name].clone();
     }
 
+    if !input["affectionConfig"].is_object() {
+        input["affectionConfig"] = f.basis["affectionConfig"].clone();
+    }
     input["frozenThroughSeq"] = f.through.into();
     f.expose(&mut input["st"]);
     if input["op"] == "confirmSend" {
@@ -70,6 +75,15 @@ pub(super) fn tool(
         (result, vec![])
     } else if crate::media::permission(input["op"].as_str().unwrap_or_default()).is_some() {
         (crate::media::run(&input, &mut f.basis), vec![])
+    } else if input["op"] == "adjustAffection" {
+        if !f.send_plan.is_null() || input["canAdjustAffection"] != true {
+            return Err("tool_denied");
+        }
+        (
+            crate::profiles::tool_delta(db.ok_or("history_disabled")?, &input, "llm_tool")
+                .map_err(|_| "history_failed")?,
+            vec![],
+        )
     } else if input["op"] == "getActiveMembers" {
         (
             crate::profiles::active(&input, &f.basis, db).map_err(|_| "history_failed")?,
@@ -111,9 +125,30 @@ pub(super) fn tool(
         }
         input["canSendMessage"] = input["toolSendAllowed"].clone();
         let now = input["now"].as_i64().ok_or("invalid_request")?;
+        if input["_burst"] == true && input["canSendBurst"] != true {
+            return Err("tool_denied");
+        }
+        let adjustment = if input["affectionDelta"].is_number() {
+            if input["canAdjustAffection"] != true {
+                return Err("tool_denied");
+            }
+            input["target"] = input["affectionTarget"].clone();
+            let target = crate::profiles::tool_target(&input, input["key"].as_str().unwrap_or(""))
+                .map(|t| t.0);
+            Some(
+                serde_json::json!({"target":target,"delta":input["affectionDelta"],"reason":input["affectionReason"],"isFriendlyBanter":input["affectionFriendlyBanter"]}),
+            )
+        } else {
+            None
+        };
         let mut result = crate::send_tool::reserve(&mut input, &mut f.basis, now);
         if result["ok"] == true && result["plan"].is_object() {
             f.send_plan = result["plan"].clone();
+            // Keep the resolved user on the private flight only. A newer
+            // incoming message cannot inherit an earlier pending adjustment.
+            if let Some(adjustment) = adjustment {
+                f.send_plan["adjustment"] = adjustment;
+            }
             f.render(&input, &mut result["plan"]);
             if result["plan"]["sticker"].is_object()
                 && !result["plan"]["wire"]["bubbles"]
@@ -133,7 +168,7 @@ pub(super) fn tool(
         (result, vec![])
     } else if matches!(
         input["op"].as_str(),
-        Some("getMemory" | "updateMemory" | "removeMemory")
+        Some("getMemory" | "updateMemory" | "removeMemory" | "clearMemory")
     ) {
         let op = input["op"].as_str().unwrap().to_owned();
         crate::memory_tools::run(&op, &mut input)
@@ -200,7 +235,51 @@ fn confirm_send(
     let mut escapes = vec![];
     if !sent.is_empty() {
         f.tool_sent = true;
-        f.record_affection(&mut input, db)?;
+        if f.basis["canRecallMessage"] == true && input["canRecallMessage"] == true {
+            let confirmed: Vec<_> = ids
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|id| !id.is_null())
+                .collect();
+            if !confirmed.is_empty() {
+                reply["messageIds"] = serde_json::json!(confirmed);
+            }
+        }
+        if let Some(change) = plan.get("adjustment") {
+            if reply["ok"] == true
+                && input["canAdjustAffection"] == true
+                && change["target"].is_string()
+            {
+                for k in ["target", "reason", "delta", "isFriendlyBanter"] {
+                    input[k] = change[k].clone();
+                }
+                // Failure to update a profile must not turn a delivered bubble
+                // into a retry. Roll back only the optional profile update.
+                reply["affection"] = if let Some(db) = db {
+                    db.execute_batch("SAVEPOINT turn_affection")
+                        .map_err(|_| "history_failed")?;
+                    match crate::profiles::tool_delta(db, &input, "llm_turn") {
+                        Ok(value) => {
+                            db.execute_batch("RELEASE turn_affection")
+                                .map_err(|_| "history_failed")?;
+                            value
+                        }
+                        Err(_) => {
+                            db.execute_batch("ROLLBACK TO turn_affection; RELEASE turn_affection")
+                                .map_err(|_| "history_failed")?;
+                            serde_json::json!({"ok":false,"error":"affection_store_failed"})
+                        }
+                    }
+                } else {
+                    serde_json::json!({"ok":false,"error":"history_disabled"})
+                };
+            } else if reply["ok"] == true {
+                reply["affection"] = serde_json::json!({"ok":false,"skipped":true});
+            }
+        } else {
+            f.record_affection(&mut input, db)?;
+        }
         f.marked |= reply["markedRead"] == true;
         if let Some(db) = db {
             crate::history::record_sent_rows(db, &input, sent).map_err(|_| "history_failed")?;

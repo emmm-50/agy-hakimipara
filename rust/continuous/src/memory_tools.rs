@@ -110,7 +110,7 @@ pub(crate) fn run(op: &str, input: &mut Value) -> (Value, Vec<(char, u16)>) {
     let permission = match op {
         "getMemory" => "canReadMemory",
         "updateMemory" => "canUpdateMemory",
-        "removeMemory" => "canRemoveMemory",
+        "removeMemory" | "clearMemory" => "canRemoveMemory",
         _ => return fail("tool_denied"),
     };
     if input[permission] != true
@@ -121,17 +121,32 @@ pub(crate) fn run(op: &str, input: &mut Value) -> (Value, Vec<(char, u16)>) {
         return fail("tool_denied");
     }
     let read = op == "getMemory";
+    let clear = op == "clearMemory";
     let category = text(&input["category"]);
     if !(matches!(
         category.as_str(),
         "activeTopic" | "pendingThought" | "memberImpression"
-    ) || read && category.is_empty())
+    ) || (read || clear) && category.is_empty())
     {
         return fail("invalid_memory");
     }
     let now = num(input.get("now"));
     clean(&mut input["st"], now);
-    if !read {
+    if clear {
+        for (kind, field) in [
+            ("activeTopic", "activeTopics"),
+            ("pendingThought", "pendingThoughts"),
+            ("memberImpression", "memberImpressions"),
+        ] {
+            if category.is_empty() || category == kind {
+                input["st"][field] = if kind == "memberImpression" {
+                    json!({})
+                } else {
+                    json!([])
+                };
+            }
+        }
+    } else if !read {
         if let Err(e) = edit(input, &category, op == "removeMemory", now) {
             return fail(e);
         }
@@ -164,6 +179,9 @@ pub(crate) fn run(op: &str, input: &mut Value) -> (Value, Vec<(char, u16)>) {
     }
     let memory = sanitize_str(&recall::format_memory(&ranked, "", now as i64, &mut cuts));
     let mut out = json!({"ok":true,"key":input["key"],"category":category});
+    if clear && category.is_empty() {
+        out["category"] = "all".into();
+    }
     if read {
         out["raw"] = raw;
         out["formatted"] = memory.into();

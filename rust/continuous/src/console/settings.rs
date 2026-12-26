@@ -1,5 +1,6 @@
 //! Host-local cards and per-session operator notes. Only the explicitly
 //! enabled session owner supplies a connection for saving console edits.
+mod affection;
 mod snapshots;
 mod social;
 mod store;
@@ -11,6 +12,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Default)]
 pub(crate) struct Settings {
     persist: bool,
+    affection: Value,
     global: Value,
     base: Value,
     preset: Value,
@@ -77,6 +79,7 @@ impl Settings {
         let mut settings = Self {
             global: json!({}),
             base: social::initial(config),
+            affection: affection::defaults(),
             silent: config["roleMode"] == "silent" || config["roleState"]["mode"] == "silent",
             inject_every: config["role"]["injectEveryNWakes"]
                 .as_u64()
@@ -95,6 +98,7 @@ impl Settings {
                 .clamp(1000., 20000.) as usize,
             ..Default::default()
         };
+        settings.update_affection(&config["affectionConfig"], false)?;
         // With persistence enabled a reference can point to a saved card.
         // Validate these references after applying saved edits and deletions.
         let role_name = |settings: &Self, v: &Value| -> Result<String> {
@@ -166,6 +170,17 @@ impl Settings {
             return;
         };
         self.apply_global(input);
+        input["affectionConfig"] = self.affection.clone();
+        // An in-flight turn retains its original config, but its authorization
+        // is intersected with the current one again on confirmation.
+        if self.global["tools"]["memory"] == false
+            || input["policy"]["tools"]["memory"] == false
+            || input["policy"]["socialV2"]["tools"]["memory"] == false
+            || self.affection["enabled"] == false
+            || self.affection["llmEvalEnabled"] == false
+        {
+            input["canAdjustAffection"] = false.into()
+        }
         let owner = crate::js::js_to_string(&input["policy"]["ownerQQ"]);
         let exempt = input["op"] != "console"
             && !owner.is_empty()
@@ -215,7 +230,8 @@ impl Settings {
     fn handles(path: &str) -> bool {
         matches!(
             path,
-            "/api/socialV2/config"
+            "/api/memory-v2/affection/config"
+                | "/api/socialV2/config"
                 | "/api/socialV2/custom-preset"
                 | "/api/role"
                 | "/api/role-mode"
@@ -227,6 +243,14 @@ impl Settings {
         let (method, path, args) = super::params(input)?;
         let key = input["key"].as_str().ok_or("invalid_key")?;
         let permission = match path {
+            "/api/memory-v2/affection/config"
+                if method == "GET"
+                    && input["canReadProfiles"] == true
+                    && input["policy"]["canReadProfiles"] != false =>
+            {
+                "canReadProfiles"
+            }
+            "/api/memory-v2/affection/config" => "canWriteProfiles",
             "/api/socialV2/config" if method == "GET" => "canReadStatus",
             "/api/socialV2/config" | "/api/socialV2/custom-preset" => "canSetWakeConfig",
             "/api/socialV2/initial-prompt" => "canManageInitialPrompts",
@@ -235,6 +259,12 @@ impl Settings {
         };
         if input[permission] != true || input["policy"][permission] == false {
             return Err("console_denied");
+        }
+        if path == "/api/memory-v2/affection/config" {
+            if !key.is_empty() {
+                return Err("global_settings_only");
+            }
+            return self.affection_request(method, args);
         }
         // Settings bypass Sessions::exchange; consult the current policy
         // again before reading or replacing a conversation-specific value.

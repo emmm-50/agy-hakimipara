@@ -4,6 +4,10 @@
   window.__CAT_MCP_APP__ = true;
   window.__CAT_SIDECAR__ = { embedded: true, mcpApp: true, consoleToken: 'mcp-app-managed', bridgePort: ${getBridgePort()} };
 
+  // Keep the embedded app on the MCP transport even if the SDK fails to initialize.
+  window.__catMcpApiCall = function () {
+    return Promise.resolve({ ok: false, status: 503, error: '控制台未连接到 MCP 宿主' });
+  };
   var ext = window.__MCP_EXT_APPS__ || {};
   var AppClass = ext.App;
   var applyDocumentTheme = ext.applyDocumentTheme;
@@ -93,30 +97,5 @@
     });
   };
 
-  window.__catMcpOpenBrowser = function () {
-    return new Promise(function (resolve, reject) {
-      // 优先由本地服务端委托正在运行的桥接进程以其内存中的权威 consoleToken 直接拉起系统浏览器，
-      // 避免宿主因安全策略拦截 http://127.0.0.1 并静默 resolve { isError: true } 导致免密打开无响应
-      queue.push({
-        toolName: 'qq_cat_open_browser',
-        args: { clientHandlesOpen: false },
-        resolve: function (res) {
-          if (res && res.url && !res.openedByServer && app && typeof app.openLink === 'function') {
-            Promise.resolve(app.openLink({ url: res.url })).then(function (linkRes) {
-              if (linkRes && linkRes.isError) {
-                reject(new Error('宿主拦截了外部浏览器打开请求'));
-                return;
-              }
-              resolve(res);
-            }).catch(reject);
-            return;
-          }
-          resolve(res);
-        },
-        reject: reject,
-      });
-      pumpQueue();
-    });
-  };
 })();
 </script>

@@ -99,6 +99,22 @@ fn argument(op: &str, key: &str, v: &Value) -> bool {
             safe_seq_i64(Some(v)).is_some_and(|n| n >= 0)
         }
         ("setWakeConfig", "config") => config(v),
+        ("adjustAffection", "delta") | ("sendMessage", "affectionDelta") => {
+            v.as_f64().is_some_and(|d| (-10.0..=10.0).contains(&d))
+        }
+        ("adjustAffection", "reason") | ("sendMessage", "affectionReason") => {
+            v.as_str().is_some_and(|s| {
+                s.encode_utf16().count() <= 100
+                    && (op == "sendMessage" || !s.trim().is_empty())
+                    && !crate::content_guard::sensitive(s)
+            })
+        }
+        ("adjustAffection", "target") | ("sendMessage", "affectionTarget") => {
+            v.as_str().is_some_and(|s| s.encode_utf16().count() <= 48)
+        }
+        ("adjustAffection", "isFriendlyBanter") | ("sendMessage", "affectionFriendlyBanter") => {
+            v.is_boolean()
+        }
         ("sendMessage", "messages") => {
             v.is_string()
                 || v.as_array()
@@ -108,7 +124,7 @@ fn argument(op: &str, key: &str, v: &Value) -> bool {
             id(v)
         }
         ("waitForMessages", "purpose") => matches!(v.as_str(), Some("messages" | "reply")),
-        ("appendMemory" | "getMemory" | "removeMemory", "category") => matches!(
+        ("appendMemory" | "getMemory" | "removeMemory" | "clearMemory", "category") => matches!(
             v.as_str(),
             Some("activeTopic" | "pendingThought" | "memberImpression")
         ),
@@ -210,11 +226,41 @@ pub(crate) fn project(request: &Value) -> Result<Value, String> {
         out[k] = v.clone();
     }
     let args = &tool["arguments"];
+    if name == "qq_send_burst" {
+        if request["canSendBurst"] != true {
+            return Err("tool_denied".into());
+        }
+        let dest = crate::js::js_to_string(&args["groupId"]);
+        if !id(&args["groupId"])
+            || request["key"]
+                .as_str()
+                .and_then(|k| k.strip_prefix("group:"))
+                != Some(&dest)
+            || args.get("key").is_some_and(|k| k != &request["key"])
+        {
+            return Err("scope_mismatch".into());
+        }
+        if !argument(op, "messages", &args["messages"])
+            || args
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|k| !matches!(k.as_str(), "messages" | "groupId" | "key"))
+        {
+            return Err(INVALID.into());
+        }
+        out["messages"] = args["messages"].clone();
+        out["_burst"] = true.into();
+        return Ok(out);
+    }
     if text_alias(name) {
         alias_arguments(name, args, &mut out)?;
         return Ok(out);
     }
     match op {
+        "adjustAffection" if args["delta"].is_null() || args["reason"].is_null() => {
+            return Err(INVALID.into())
+        }
         "sendPoke"
             if request["key"].as_str().unwrap().starts_with("group:")
                 && args["targetUserId"].is_null() =>
@@ -340,6 +386,9 @@ pub(crate) fn host_field(name: &str) -> bool {
             | "canReactEmoji"
             | "canRecallMessage"
             | "canUseTextAliases"
+            | "canSendBurst"
+            | "canAdjustAffection"
+            | "affectionConfig"
             | "canReply"
             | "canSendMessage"
             | "canWaitMessages"
@@ -402,7 +451,9 @@ pub(crate) fn operation(name: &str) -> Option<&'static str> {
         "qq_react_emoji" => "reactEmoji",
         "qq_recall_message" => "recallMessage",
         n if text_alias(n) => "sendMessage",
-        "qq_send_message" => "sendMessage",
+        "qq_send_message" | "qq_send_burst" => "sendMessage",
+        "qq_adjust_affection" => "adjustAffection",
+        "qq_memory_clear" => "clearMemory",
         "qq_wait_for_messages" => "waitForMessages",
         "qq_get_my_recent_messages" => "getMyRecent",
         "qq_get_message_detail" => "getMessageDetail",

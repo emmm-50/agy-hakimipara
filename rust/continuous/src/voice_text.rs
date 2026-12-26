@@ -147,7 +147,8 @@ fn stage(mut s: &str, square: bool) -> String {
 pub fn fallback_text(raw: &str) -> String {
     prefix(
         &stage(raw, false)
-            .split_whitespace()
+            .split(space)
+            .filter(|v| !v.is_empty())
             .collect::<Vec<_>>()
             .join(" "),
         220,
@@ -155,6 +156,9 @@ pub fn fallback_text(raw: &str) -> String {
     .to_owned()
 }
 pub fn clean_text_for_tts(raw: &str, max_chars: Option<f64>) -> String {
+    if js_trim(raw).is_empty() {
+        return String::new();
+    }
     let s = code(&code(raw, "```"), "`");
     let s = without_urls(&links(&links(&s, true), false));
     let s = stage(&stage(&s, false), true);

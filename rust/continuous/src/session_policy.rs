@@ -237,6 +237,7 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
         ("canRecallFacts", "memory"),
         ("canReadHistory", "searchHistory"),
         ("canReadStatus", "socialState"),
+        ("canReadAccountStatus", "status"),
         ("canReadPrompt", "getPrompt"),
         ("canReadActiveMembers", "getActiveMembers"),
         ("canReadUsage", "usage"),
@@ -300,6 +301,19 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
     for (flag, allowed) in actions {
         input[flag] = allowed.into();
     }
+    input["canSendBurst"] = (send
+        && !private
+        && mode == "reserved2"
+        && tool("sendBurst")
+        && input["canSendBurst"] == true
+        && p["canSendBurst"] != false)
+        .into();
+    input["canAdjustAffection"] = (input["canAdjustAffection"] == true
+        && mode == "reserved2"
+        && !paused
+        && input["affectionConfig"]["enabled"] != false
+        && input["affectionConfig"]["llmEvalEnabled"] != false)
+        .into();
     input["canUseTextAliases"] = (send
         && mode == "reserved2"
         && p["canUseTextAliases"] != false

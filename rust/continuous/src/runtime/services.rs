@@ -55,6 +55,7 @@ struct Delivery {
     detail: Value,
     key: String,
     category: &'static str,
+    quota_key: String,
 }
 #[derive(Clone)]
 struct Call {
@@ -69,6 +70,13 @@ struct Call {
     plans: Vec<Value>,
 }
 impl Call {
+    fn quota_key(&self) -> &str {
+        if self.route == "manual" {
+            "operator:cli"
+        } else {
+            &self.key
+        }
+    }
     fn category(&self) -> &'static str {
         match self.route.as_str() {
             "speak" | "sendVoice" | "manual" => "voice",
@@ -280,7 +288,7 @@ fn run(
     cfg: &Value,
     online: bool,
     reader: Option<MediaReader>,
-    home: Option<(PathBuf, PathBuf)>,
+    home: Option<(PathBuf, PathBuf, Option<String>)>,
     stop: Stop,
 ) -> Answer {
     let cancel = service_http::cancelled;
@@ -290,6 +298,12 @@ fn run(
     let a = &c.args;
     let route = c.route.as_str();
     match route {
+        "status" => {
+            let probe = reader.ok_or("platform_unavailable")?.probe()?;
+            Ok(
+                json!({"ok":true,"user_id":probe["self"]["user_id"],"nickname":probe["self"]["nickname"],"online":probe["status"]["online"],"good":probe["status"]["good"]}),
+            )
+        }
         "tts" | "list" | "manual" | "preview" | "speak" | "sendVoice" => {
             let mut v = cfg["voice"].clone();
             if !v.is_object() {
@@ -316,7 +330,9 @@ fn run(
                         && v["tts"]["fallbackToText"] == true
                         && !cancel() =>
                 {
-                    Ok(json!({"fallbackText":true,"verified":false}))
+                    Ok(
+                        json!({"fallbackText":true,"verified":false,"fallbackReason":"synthesis_failed"}),
+                    )
                 }
                 Ok(mut result) if route == "speak" => {
                     result["_allowFallback"] = v["tts"]["fallbackToText"].clone();
@@ -483,15 +499,17 @@ impl Services {
         if self
             .receipts
             .values()
-            .any(|d| d.category == cat && d.key == c.key)
-            || self
-                .jobs
-                .values()
-                .any(|j| j.call.key == c.key && j.call.category() == cat && j.call.sends())
+            .any(|d| d.category == cat && d.quota_key == c.quota_key())
+            || self.jobs.values().any(|j| {
+                j.call.quota_key() == c.quota_key() && j.call.category() == cat && j.call.sends()
+            })
         {
             return Err("media_pending");
         }
-        let times = self.quota.entry((c.key.clone(), cat)).or_default();
+        let times = self
+            .quota
+            .entry((c.quota_key().to_owned(), cat))
+            .or_default();
         times.retain(|at| now - *at < 3600000);
         if cat == "image" {
             self.turn_images
@@ -534,7 +552,10 @@ impl Services {
                 *self.turn_images.entry(id.into()).or_default() += 1
             }
             if !d.category.is_empty() {
-                self.quota.entry((d.key, d.category)).or_default().push(now)
+                self.quota
+                    .entry((d.quota_key, d.category))
+                    .or_default()
+                    .push(now)
             }
         }
         if d.category == "voice" {
@@ -713,7 +734,12 @@ impl Runtime<'_> {
             if c.authorize(&self.host, now).is_err() {
                 return reply(d.tx, error("service_revoked"));
             }
-            return self.send_media(c, d.tx, json!({"fallbackText":true}), now);
+            return self.send_media(
+                c,
+                d.tx,
+                json!({"fallbackText":true,"fallbackReason":"platform_rejected"}),
+                now,
+            );
         }
         self.services.confirm(id, raw, info, now, &mut self.host)
     }
@@ -726,6 +752,15 @@ impl Runtime<'_> {
     ) -> Result<()> {
         let fallback = data["fallbackText"] == true;
         let voice = c.category() == "voice";
+        let mut units = 0;
+        let caption: String = s(&c.args["caption"])
+            .trim()
+            .chars()
+            .take_while(|ch| {
+                units += ch.len_utf16();
+                units <= 300
+            })
+            .collect();
         let segment = if fallback {
             None
         } else if voice {
@@ -756,12 +791,10 @@ impl Runtime<'_> {
                 format!("[语音] {}", label.chars().take(180).collect::<String>())
             }
         } else {
-            format!("[图片] {}", s(&c.args["caption"]))
-                .trim()
-                .to_owned()
+            format!("[图片] {caption}").trim().to_owned()
         };
         let result = if c.spec.is_some() {
-            let mut args = json!({"messages":[text]});
+            let mut args = json!({"messages":[&text]});
             for k in ["replyToMessageId", "atUserId", "throughSeq"] {
                 if let Some(v) = c.args.get(k) {
                     args[k] = v.clone()
@@ -794,22 +827,24 @@ impl Runtime<'_> {
         if let Some(segment) = segment {
             let plan = &mut effect.value["plan"];
             plan["media"] = segment["type"].clone();
-            plan["verify"] = c
-                .args
-                .get("verify")
-                .unwrap_or(&self.services.cfg["voice"]["autoReadback"])
-                .clone();
+            plan["verify"] = c.args.get("verify").cloned().unwrap_or_else(|| {
+                if c.route == "manual" {
+                    true.into()
+                } else {
+                    self.services.cfg["voice"]["autoReadback"].clone()
+                }
+            });
             plan["readback"] = c.args["readback"].clone();
             plan["wire"].as_object_mut().unwrap().remove("forwardNodes");
             let parts = plan["wire"]["bubbles"][0].as_array_mut().unwrap();
             parts.retain(|p| p["type"] != "text");
-            if let Some(caption) = c.args["caption"].as_str().filter(|s| !s.is_empty()) {
-                parts.push(json!({"type":"text","data":{"text":caption}}))
-            }
             parts.push(segment);
+            if !caption.is_empty() {
+                parts.push(json!({"type":"text","data":{"text":format!("\n{caption}")}}))
+            }
         }
         let mut detail = if fallback {
-            json!({"verified":false})
+            json!({"verified":false,"text":text})
         } else {
             json!({})
         };
@@ -830,6 +865,24 @@ impl Runtime<'_> {
                 detail[k] = v.clone()
             }
         }
+        if voice {
+            for k in [
+                "file",
+                "via",
+                "limits",
+                "audioMode",
+                "audioProcessing",
+                "volume",
+                "loudness",
+                "readback",
+                "processedBytes",
+                "fallbackReason",
+            ] {
+                if let Some(v) = data.get(k) {
+                    detail[k] = v.clone()
+                }
+            }
+        }
         self.services.receipts.insert(
             turn,
             Delivery {
@@ -839,6 +892,7 @@ impl Runtime<'_> {
                 tx,
                 detail,
                 key: c.key.clone(),
+                quota_key: c.quota_key().to_owned(),
                 category: if fallback { "" } else { c.category() },
             },
         );

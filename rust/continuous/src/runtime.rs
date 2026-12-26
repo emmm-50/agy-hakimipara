@@ -418,6 +418,7 @@ impl<'a> Runtime<'a> {
                         | "/api/role-mode"
                         | "/api/socialV2/activity"
                         | "/api/socialV2/custom-preset"
+                        | "/api/memory-v2/affection/config"
                         | "/api/socialV2/config"
                 )
             );

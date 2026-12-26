@@ -39,6 +39,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("reactEmoji", "canReactEmoji"),
     ("recallMessage", "canRecallMessage"),
     ("reply", "canUseTextAliases"),
+    ("sendBurst", "canSendBurst"),
     ("sendGroup", "canSendMessage"),
     ("sendPrivate", "canSendMessage"),
     ("sendMessage", "canSendMessage"),
@@ -94,7 +95,6 @@ fn defaults() -> Value {
     // Disabled tools still have checkboxes on the original page.
     for k in [
         "collectSticker",
-        "sendBurst",
         "setStickerRemark",
         "stickerNote",
         "trpgDice",
@@ -223,6 +223,7 @@ pub(super) fn initial(config: &Value) -> Value {
                 "canAppendMemory",
                 "canUpdateMemory",
                 "canRemoveMemory",
+                "canAdjustAffection",
             ]
             .iter()
             .any(|f| config["permissions"][*f] == true && p[*f] != false);
@@ -234,6 +235,7 @@ pub(super) fn initial(config: &Value) -> Value {
                 | "recallMessage"
                 | "reply"
                 | "sendSticker"
+                | "sendBurst"
                 | "sendVoice"
                 | "sendWebImage"
                 | "sendSelfImage"

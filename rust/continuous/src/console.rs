@@ -214,6 +214,7 @@ pub(crate) fn project(input: &Value) -> Result<Value, &'static str> {
         "sessionAllowed",
         "roleState",
         "contextGuard",
+        "affectionConfig",
         "wake",
         "canUseConsole",
         permission,

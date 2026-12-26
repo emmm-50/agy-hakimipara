@@ -14,7 +14,11 @@ use hakimi_bm25::affection::round_affection_score;
 use rusqlite::{params, Connection, OptionalExtension, Result};
 use serde_json::{json, Value};
 
-pub(crate) use affection::confirmed;
+pub(crate) use affection::{confirmed, tool_delta, tool_target};
+
+pub(crate) fn affection_stages() -> &'static Value {
+    &affection::STAGES
+}
 
 pub(crate) fn permission(op: &str) -> Option<&'static str> {
     Some(match op {
@@ -212,7 +216,7 @@ pub(crate) fn run(db: &Connection, input: &Value) -> Result<Value> {
         save(db, key, &user, &p, now(input))?;
         return Ok(json!({"ok":true,"profile":load(db,key,&user)?}));
     }
-    affection::adjust(db, input, &user, p, false)
+    affection::adjust(db, input, &user, p, "llm")
 }
 
 pub(crate) fn prompt(db: &Connection, input: &Value, owner: &str) -> Result<Option<String>> {

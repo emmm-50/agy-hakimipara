@@ -44,6 +44,7 @@ fn public(ip: Ipv4Addr) -> bool {
             ip.octets(),
             [0 | 224..=255, ..]
                 | [100, 64..=127, ..]
+                | [168, 63, 129, 16] // Azure platform service, also blocked by safe-fetch.js.
                 | [192, 0, 0, _]
                 | [192, 88, 99, _]
                 | [198, 18 | 19, ..]
@@ -76,6 +77,23 @@ impl Resolver for Destination {
     }
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    Binary,
+    Text,
+    Provider,
+}
+
+/// Bound decoded text by code points, independently from the strict byte
+/// limit used for binary media and provider JSON.
+pub fn public_text(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_chars: usize,
+) -> Result<Response, String> {
+    transfer(url, "GET", headers, &[], max_chars, 20, Mode::Text)
+}
+
 pub fn public_request(
     url: &str,
     method: &str,
@@ -84,7 +102,15 @@ pub fn public_request(
     limit: usize,
     timeout_secs: u64,
 ) -> Result<Response, String> {
-    transfer(url, method, headers, body, limit, timeout_secs, false)
+    transfer(
+        url,
+        method,
+        headers,
+        body,
+        limit,
+        timeout_secs,
+        Mode::Binary,
+    )
 }
 pub fn request(
     url: &str,
@@ -94,7 +120,15 @@ pub fn request(
     limit: usize,
     timeout_secs: u64,
 ) -> Result<Response, String> {
-    transfer(url, method, headers, body, limit, timeout_secs, true)
+    transfer(
+        url,
+        method,
+        headers,
+        body,
+        limit,
+        timeout_secs,
+        Mode::Provider,
+    )
 }
 fn transfer(
     url: &str,
@@ -103,11 +137,12 @@ fn transfer(
     body: &[u8],
     limit: usize,
     timeout_secs: u64,
-    provider: bool,
+    mode: Mode,
 ) -> Result<Response, String> {
     if cancelled() {
         return Err("cancelled".into());
     }
+    let provider = mode == Mode::Provider;
     let bad = "invalid_service_url";
     let (scheme, rest) = url.split_once("://").ok_or(bad)?;
     if url.len() > 16384
@@ -184,9 +219,26 @@ fn transfer(
         .iter()
         .filter_map(|(k, v)| Some((k.as_str().into(), v.to_str().ok()?.into())))
         .collect();
+    // Redirects are handled by the caller after validating each Location.
+    // Never consume a redirect body: it may be arbitrarily long or stalled.
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Ok(Response {
+            status,
+            headers,
+            body: Vec::new(),
+        });
+    }
     let mut reader = response.body_mut().as_reader();
     let mut chunk = [0; 16384];
     let mut bytes = Vec::new();
+    let mut counted = 0;
+    let mut chars = 0;
+    let max_bytes = if mode == Mode::Text {
+        limit.saturating_mul(4)
+    } else {
+        limit
+    }
+    .min(64 * 1024 * 1024);
     loop {
         if cancelled() {
             return Err("cancelled".into());
@@ -197,10 +249,36 @@ fn transfer(
         if n == 0 {
             break;
         }
-        if bytes.len() + n > limit.min(64 * 1024 * 1024) {
+        if mode != Mode::Text && bytes.len() + n > max_bytes {
             return Err("service_response_too_large".into());
         }
-        bytes.extend_from_slice(&chunk[..n]);
+        bytes.extend_from_slice(&chunk[..n.min(max_bytes - bytes.len())]);
+        if mode == Mode::Text {
+            // UTF-8 characters may straddle reads. Count complete prefixes only;
+            // malformed sequences consume one replacement character each.
+            while counted < bytes.len() {
+                let tail = &bytes[counted..];
+                match std::str::from_utf8(tail) {
+                    Ok(s) => {
+                        chars += s.chars().count();
+                        counted = bytes.len();
+                    }
+                    Err(e) => {
+                        chars += std::str::from_utf8(&tail[..e.valid_up_to()])
+                            .unwrap()
+                            .chars()
+                            .count();
+                        counted += e.valid_up_to();
+                        let Some(len) = e.error_len() else { break };
+                        counted += len;
+                        chars += 1;
+                    }
+                }
+            }
+            if chars >= limit || bytes.len() == max_bytes {
+                break;
+            }
+        }
     }
     Ok(Response {
         status,

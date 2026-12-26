@@ -228,7 +228,17 @@ pub(super) fn startup(raw: &mut Value, v2: &mut Value, out: &mut Value, profile:
         Kind::Integer,
     );
     copy(voice, dest, "defaultVolume", Kind::Number);
-    copy(voice, dest, "loudness", Kind::Text);
+    if voice["loudness"]
+        .as_f64()
+        .is_some_and(|v| (-40.0..=-5.0).contains(&v))
+    {
+        dest["loudness"] = take(voice, "loudness");
+    } else if matches!(
+        voice["loudness"].as_str(),
+        Some("quiet" | "normal" | "loud")
+    ) {
+        dest["loudness"] = take(voice, "loudness");
+    }
     if let Some(dir) = voice["dir"].as_str().map(str::trim) {
         let sub = dir.strip_prefix("./").unwrap_or(dir).trim_end_matches('/');
         if Path::new(sub).starts_with("audio")

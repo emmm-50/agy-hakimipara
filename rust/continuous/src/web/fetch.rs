@@ -1,5 +1,5 @@
 use super::*;
-use crate::service_http::Response;
+use crate::service_http::{public_text, Response};
 use ureq::http::Uri;
 
 pub(super) fn normalize(raw: &str) -> Option<String> {
@@ -8,7 +8,25 @@ pub(super) fn normalize(raw: &str) -> Option<String> {
         return None;
     }
     let (url, fragment) = raw.split_once('#').unwrap_or((raw, ""));
-    let uri = url.parse::<Uri>().ok()?;
+    let (scheme, rest) = url.split_once("://")?;
+    let (authority, resource) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    if !authority.is_ascii() || authority.contains('@') || raw.contains(char::is_control) {
+        return None;
+    }
+    let mut encoded = format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase()
+    );
+    for b in resource.bytes() {
+        if !b.is_ascii() || matches!(b, b' ' | b'"' | b'<' | b'>' | b'`' | b'{' | b'}') {
+            use std::fmt::Write;
+            write!(encoded, "%{b:02X}").ok()?;
+        } else {
+            encoded.push(b as char)
+        }
+    }
+    let uri = encoded.parse::<Uri>().ok()?;
     if !matches!(uri.scheme_str(), Some("https" | "http"))
         || uri.authority()?.as_str().contains('@')
         || uri.host()?.is_empty()
@@ -36,7 +54,9 @@ fn redirect(current: &str, location: &str) -> Option<String> {
     if next.is_empty() {
         return None;
     }
-    if next.starts_with("http://") || next.starts_with("https://") {
+    if next.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) {
         return normalize(next);
     }
     let uri = current.parse::<Uri>().ok()?;
@@ -59,6 +79,12 @@ fn redirect(current: &str, location: &str) -> Option<String> {
 }
 
 pub(super) fn get(raw: &str, limit: usize, qq_only: bool) -> Result<(String, Response)> {
+    follow(raw, limit, qq_only, false)
+}
+fn follow(raw: &str, limit: usize, qq_only: bool, document: bool) -> Result<(String, Response)> {
+    if sensitive_text(raw) {
+        return Err("web_url_blocked".into());
+    }
     let mut url = normalize(raw).ok_or("invalid_web_url")?;
     for _ in 0..=5 {
         if cancelled() {
@@ -73,18 +99,17 @@ pub(super) fn get(raw: &str, limit: usize, qq_only: bool) -> Result<(String, Res
         if sensitive_text(&url) {
             return Err("web_url_blocked".into());
         }
-        let response = public_request(
-            &url,
-            "GET",
-            &[
-                ("User-Agent", "Mozilla/5.0 (compatible; Hakimi/1.0)"),
-                ("Accept", "*/*"),
-                ("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6"),
-            ],
-            &[],
-            limit,
-            20,
-        )?;
+        let accept = if document {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        } else {
+            "image/*,*/*;q=0.8"
+        };
+        let headers=[("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"),("Accept",accept),("Accept-Language","zh-CN,zh;q=0.9")];
+        let response = if document {
+            public_text(&url, &headers, limit)?
+        } else {
+            public_request(&url, "GET", &headers, &[], limit, 20)?
+        };
         if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             return Ok((url, response));
         }
@@ -99,17 +124,16 @@ pub(super) fn get(raw: &str, limit: usize, qq_only: bool) -> Result<(String, Res
 }
 
 pub(super) fn page(raw: &str) -> Result<Value> {
-    let (url, response) = get(raw, 2 * 1024 * 1024, false)?;
+    let (url, response) = follow(raw, 50000, false, true)?;
     let text = String::from_utf8_lossy(&response.body);
-    let mut chars = text.chars();
-    let body: String = chars.by_ref().take(50000).collect();
+    let body: String = text.chars().take(50000).collect();
     Ok(
-        json!({"url":url,"statusCode":response.status,"truncated":chars.next().is_some(),"body":body}),
+        json!({"url":url,"statusCode":response.status,"truncated":body.chars().count()>=50000,"body":body}),
     )
 }
 
 pub(super) fn document(url: &str, limit: usize) -> Result<String> {
-    let (_, response) = get(url, 2 * 1024 * 1024, false)?;
+    let (_, response) = follow(url, limit, false, true)?;
     if !(200..300).contains(&response.status) {
         return Err(format!("bing_http_{}", response.status));
     }

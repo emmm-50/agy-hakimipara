@@ -339,14 +339,14 @@ impl Pool {
             self.stream = stream
         }
     }
-    pub(super) fn home(&self, key: &str) -> Option<(PathBuf, PathBuf)> {
+    pub(super) fn home(&self, key: &str) -> Option<(PathBuf, PathBuf, Option<String>)> {
         let work = self.homes.get(key)?.clone();
         let identity = if self.persistent_home {
             crate::standalone::credential_home(key).ok()?
         } else {
             work.clone()
         };
-        Some((work, identity))
+        Some((work, identity, self.conversations.get(key).cloned()))
     }
     pub fn connected(&self) -> bool {
         self.workers.values().any(|w| !w.closed)

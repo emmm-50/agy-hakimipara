@@ -361,7 +361,7 @@ fn classify(raw: &mut Value, v2: &mut Value, invalid: usize) -> Value {
         + remove(&mut v2["sticker"], "collect")
         + remove(
             &mut v2["tools"],
-            "sendBurst collectSticker stickerNote setStickerRemark",
+            "collectSticker stickerNote setStickerRemark",
         );
     let unsupported = leaves(raw) + leaves(v2);
     json!({"excludedModules":excluded,"legacyChat":old_chat,"deploymentSpecific":local,

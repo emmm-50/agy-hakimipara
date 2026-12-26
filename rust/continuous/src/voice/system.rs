@@ -102,6 +102,14 @@ pub(crate) fn system_worker() -> io::Result<()> {
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     let bytes = 2 * samples.len() as u32;
+    wav_header(&mut out, rate, bytes)?;
+    for x in samples.iter() {
+        out.write_all(&x.to_le_bytes())?
+    }
+    out.flush()
+}
+
+pub(super) fn wav_header(mut out: impl Write, rate: u32, bytes: u32) -> io::Result<()> {
     out.write_all(b"RIFF")?;
     out.write_all(&(bytes + 36).to_le_bytes())?;
     out.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x01\0")?;
@@ -109,8 +117,5 @@ pub(crate) fn system_worker() -> io::Result<()> {
     out.write_all(&(2 * rate).to_le_bytes())?;
     out.write_all(b"\x02\0\x10\0data")?;
     out.write_all(&bytes.to_le_bytes())?;
-    for x in samples.iter() {
-        out.write_all(&x.to_le_bytes())?
-    }
-    out.flush()
+    Ok(())
 }

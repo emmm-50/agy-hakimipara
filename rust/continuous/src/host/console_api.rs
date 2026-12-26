@@ -27,6 +27,8 @@ impl Host {
         if key.is_empty() {
             for (flag, name) in [
                 ("canReadUsage", "usage"),
+                ("canReadProfiles", "memory"),
+                ("canWriteProfiles", "memory"),
                 ("canReadStatus", "socialState"),
                 ("canReadToolLog", "toolLog"),
             ] {
@@ -197,8 +199,12 @@ impl Host {
             }
             return Ok(v.to_string());
         }
+        let affection = path == "/api/memory-v2/affection" && read && key.is_empty();
         let recalls = path == "/api/memory-v2/recalls" && read && key.is_empty();
-        let mut keys = if recalls {
+        let mut keys = if affection {
+            console::project(&input)?;
+            self.overview_keys(&cmd)
+        } else if recalls {
             console::project(&input)?;
             console::memory_admin::recall_scopes(store.ok_or("history_disabled")?)
                 .map_err(|_| "history_failed")?
@@ -385,6 +391,7 @@ impl Host {
             && matches!(
                 path.as_str(),
                 "/api/memory-v2/recalls"
+                    | "/api/memory-v2/affection"
                     | "/api/memory-v2/overview"
                     | "/api/sessions"
                     | "/api/socialV2/states"
@@ -516,7 +523,39 @@ impl Host {
             };
             rows.push(row);
         }
-        let mut value = if recalls {
+        let mut value = if affection {
+            let mut counts = json!({"total":0,"locked":0});
+            let mut profiles = Vec::new();
+            let mut logs = Vec::new();
+            for mut row in rows {
+                if row["ok"] != true {
+                    return Ok(row.to_string());
+                }
+                for (k, n) in row["stageCounts"].as_object().into_iter().flatten() {
+                    counts[k] = (counts[k].as_u64().unwrap_or(0) + n.as_u64().unwrap_or(0)).into();
+                }
+                if let Some(list) = row["profiles"].as_array_mut() {
+                    profiles.append(list)
+                }
+                if let Some(list) = row["recentLogs"].as_array_mut() {
+                    logs.append(list)
+                }
+            }
+            profiles.sort_by(|a, b| {
+                b["affinity"]
+                    .as_f64()
+                    .partial_cmp(&a["affinity"].as_f64())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            logs.sort_by_key(|l| std::cmp::Reverse(l["createdAt"].as_i64().unwrap_or(0)));
+            logs.truncate(40);
+            let groups: Vec<_> = self
+                .overview_keys(&cmd)
+                .into_iter()
+                .filter_map(|k| k.strip_prefix("group:").map(str::to_owned))
+                .collect();
+            json!({"ok":true,"profiles":profiles,"stageCounts":counts,"stages":crate::profiles::affection_stages(),"recentLogs":logs,"config":input["affectionConfig"],"groups":groups,"groupNames":{}})
+        } else if recalls {
             console::memory_admin::aggregate_recalls(rows, req)
         } else if overview {
             merge_overview(rows, &input)

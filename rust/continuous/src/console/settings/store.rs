@@ -66,13 +66,17 @@ impl Settings {
             let key: String = db(row.get(1))?;
             let flag = match kind.as_str() {
                 "card" | "role" | "history" | "mode" => "canManageRoles",
+                "affection" if key.is_empty() => "canWriteProfiles",
                 "wake" | "preset" => "canSetWakeConfig",
                 "prompt" => "canManageInitialPrompts",
                 k if HINTS.contains(&k) => "canSetWakeConfig",
                 _ => return Err(FAILED),
             };
             let global = matches!(kind.as_str(), "card" | "history")
-                || (matches!(kind.as_str(), "role" | "mode" | "wake" | "preset") && key.is_empty());
+                || (matches!(
+                    kind.as_str(),
+                    "role" | "mode" | "wake" | "preset" | "affection"
+                ) && key.is_empty());
             if !authorized(config, flag) || (!global && !scope_allowed(config, &key, flag)) {
                 continue;
             }
@@ -84,6 +88,11 @@ impl Settings {
                 return Err(FAILED);
             }
             match kind.as_str() {
+                "affection" => {
+                    let saved: Value =
+                        serde_json::from_str(text.as_deref().ok_or(FAILED)?).map_err(|_| FAILED)?;
+                    self.update_affection(&saved, true).map_err(|_| FAILED)?;
+                }
                 "history" => self.load_history(&key, text.as_deref().ok_or(FAILED)?)?,
                 "mode" => {
                     self.silent = match text.as_deref() {
@@ -250,6 +259,9 @@ impl Settings {
                 if body["action"] == "apply" {
                     write("wake", "", Some(&self.global.to_string()), 0, 0)?;
                 }
+            }
+            "/api/memory-v2/affection/config" => {
+                write("affection", "", Some(&self.affection.to_string()), 0, 0)?
             }
             "/api/socialV2/config" => write("wake", "", Some(&self.global.to_string()), 0, 0)?,
             "/api/socialV2/initial-prompt" => {

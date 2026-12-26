@@ -120,16 +120,16 @@ pub(super) fn grants(v2: &mut Value, p: &mut Value) -> Value {
     // Only local administrative capabilities. There is no listener in the
     // imported envelope. Management still requires a separate trusted launch.
     let mut grants = json!({});
-    for field in "canUseConsole canManageGateway canManageRuntime canTestSend canManageSlang canManageGroupStyle canManageInitialPrompts canManageRoles canManageModels canManageWhitelist canManagePermissions canManageActivity canManageSilence canManageContextGuard canReadToolLog canReadFeedback canReadUsage canManageVoice canManageImages canAbortTurn canResetSession canPersistConsoleSettings".split_whitespace(){
+    for field in "canUseConsole canManageGateway canManageRuntime canTestSend canManageSlang canManageGroupStyle canManageInitialPrompts canManageRoles canManageModels canManageWhitelist canManagePermissions canManageActivity canManageSilence canManageContextGuard canReadToolLog canReadFeedback canReadUsage canManageVoice canManageImages canInjectTurn canAbortTurn canResetSession canPersistConsoleSettings".split_whitespace(){
  grants[field]=true.into()
  }
     let mut tools = json!({});
     for (tool,flags) in [
- ("getContacts","canReadContacts"),("getPrompt","canReadPrompt"),("getUnread","canReadUnread"),("getRecent","canReadRecent"),("socialState","canReadStatus"),
+ ("status","canReadAccountStatus"),("getContacts","canReadContacts"),("getPrompt","canReadPrompt"),("getUnread","canReadUnread"),("getRecent","canReadRecent"),("socialState","canReadStatus"),
  ("getActiveMembers","canReadActiveMembers"),("getMyRecent","canReadMyRecent"),("getMessageDetail","canReadMessageDetail"),
  ("setWakeConfig","canSetWakeConfig"),("markRead","canMarkRead"),("waitMessages","canWaitMessages"),("feedback","canReportFeedback"),
  ("getImages","canReadImages"),("getVideo","canReadVideo"),("getAudio","canReadAudio"),("getForwardMsg","canReadForward"),
- ("sendMessage","canSendMessage"),("sendGroup",""),("sendPrivate",""),("reply","canUseTextAliases"),
+ ("sendMessage","canSendMessage"),("sendBurst","canSendBurst"),("sendGroup",""),("sendPrivate",""),("reply","canUseTextAliases"),
  ("sendPoke","canSendPoke"),("reactEmoji","canReactEmoji"),("recallMessage","canRecallMessage"),
  ("sendSticker","canSendSticker"),("getStickerImage","canReadStickerImage"),("listStickers","canListStickers"),
  ("getSelfImage","canGetSelfImage"),("sendSelfImage","canSendSelfImage"),("sendGeneratedImage","canSendGeneratedImage"),

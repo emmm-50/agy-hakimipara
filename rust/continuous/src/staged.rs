@@ -104,6 +104,7 @@ impl Flight {
     fn record_affection(&self, input: &mut Value, db: Option<&rusqlite::Connection>) -> Result<()> {
         if input["affectionEval"].is_object()
             && self.basis["affectionConfig"]["autoBackgroundEval"] == true
+            && input["affectionConfig"]["autoBackgroundEval"] != false
         {
             input["affectionConfig"] = self.basis["affectionConfig"].clone();
             for flag in ["canAdjustAffection", "canReadRecent", "canReadUnread"] {
@@ -230,6 +231,7 @@ fn prepare(
         "canAtMention",
         "canReply",
         "canUseTextAliases",
+        "canSendBurst",
         "canSendPoke",
         "canReactEmoji",
         "canRecallMessage",
@@ -264,6 +266,7 @@ fn prepare(
         "longForward",
         "canReadHistory",
         "canReadStatus",
+        "canReadAccountStatus",
         "canReadPrompt",
         "canReadUsage",
         "canReadProfiles",

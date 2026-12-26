@@ -73,6 +73,9 @@ fn walk(
     };
     for e in entries.flatten() {
         check(cancel)?;
+        if e.file_name().as_encoded_bytes().first() == Some(&b'.') {
+            continue;
+        }
         let Ok(kind) = e.file_type() else { continue };
         if kind.is_dir() && depth < 4 {
             walk(&e.path(), base, depth + 1, out, cancel)?
@@ -91,6 +94,52 @@ fn walk(
     Ok(())
 }
 
+// Operator paths are resolved relative to the isolated library, never cwd
+// or HOME. File URLs are decoded before applying the same descriptor walk.
+fn library_name(dir: &Path, raw: &str, manual: bool) -> Result<(String, &'static str), String> {
+    let via = if manual {
+        "voice-dir"
+    } else {
+        "voice-dir-safe"
+    };
+    let mut raw = raw.replace('\\', "/");
+    let uri = manual
+        && raw
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("file://"));
+    if uri {
+        let mut bytes = raw[7..].bytes();
+        let mut decoded = Vec::new();
+        while let Some(c) = bytes.next() {
+            if c != b'%' {
+                decoded.push(c);
+                continue;
+            }
+            let mut digit = || {
+                bytes
+                    .next()
+                    .and_then(|v| (v as char).to_digit(16))
+                    .ok_or("无效文件地址")
+            };
+            decoded.push((digit()? * 16 + digit()?) as u8)
+        }
+        raw = String::from_utf8(decoded).map_err(|_| "无效文件地址")?;
+        if !raw.starts_with('/') {
+            return Err("仅允许本地语音库文件".into());
+        }
+    }
+    if manual && Path::new(&raw).is_absolute() {
+        let rel = Path::new(&raw)
+            .strip_prefix(dir)
+            .map_err(|_| "只允许语音库内的文件")?;
+        return Ok((
+            rel.to_string_lossy().into_owned(),
+            if uri { "file-url" } else { "absolute" },
+        ));
+    }
+    Ok((raw.strip_prefix("./").unwrap_or(&raw).to_owned(), via))
+}
+
 fn copy_input(
     job: &Job,
     dir: &Path,
@@ -102,7 +151,7 @@ fn copy_input(
         || name.contains(['\\', ':', '\0'])
         || source
             .components()
-            .any(|p| !matches!(p, Component::Normal(_)))
+            .any(|p| !matches!(p, Component::Normal(v) if !v.as_encoded_bytes().starts_with(b".")))
     {
         return Err("只允许语音库中的相对文件名".into());
     }
@@ -241,13 +290,32 @@ pub(crate) fn prepare(
                 return Err("语音功能已关闭".into());
             }
             let name = if op == "manual" {
-                body.get("file").unwrap_or(&body["path"])
+                body.get("file")
+                    .filter(|v| !v.is_null())
+                    .unwrap_or(&body["path"])
             } else {
-                body.get("voice").unwrap_or(&body["file"])
+                body.get("voice")
+                    .filter(|v| !v.is_null())
+                    .unwrap_or(&body["file"])
             };
             job = Job::new(root)?;
-            let (path, file) = copy_input(&job, &library(root, voice)?, s(name), &limits)?;
-            (path, json!({"file":file,"via":"voice-dir-safe"}))
+            let dir = library(root, voice)?;
+            let (name, via) = library_name(&dir, s(name), op == "manual")?;
+            let (path, file) = copy_input(&job, &dir, &name, &limits)?;
+            let via = if file == name {
+                via.to_owned()
+            } else {
+                format!("{via}+ext")
+            };
+            let file = if op == "manual" {
+                file
+            } else {
+                file.rsplit('/').next().unwrap().to_owned()
+            };
+            (
+                path,
+                json!({"file":file,"via":via,"limits":limits,"readback":null}),
+            )
         }
         _ => return Err("unknown_voice_operation".into()),
     };
@@ -255,12 +323,19 @@ pub(crate) fn prepare(
     let mut options = json!({});
     if op != "preview" {
         let audio = if op == "speak" { &Value::Null } else { body };
-        let vol = audio.get("volume").unwrap_or(&voice["defaultVolume"]);
+        let vol = audio
+            .get("volume")
+            .filter(|v| !v.is_null())
+            .unwrap_or(&voice["defaultVolume"]);
         if !vol.is_null() {
             options["volume"] = vol.clone()
         }
         options["normalize"] = audio["normalize"].clone();
-        options["loudness"] = audio.get("loudness").unwrap_or(&voice["loudness"]).clone();
+        options["loudness"] = audio
+            .get("loudness")
+            .filter(|v| !v.is_null())
+            .unwrap_or(&voice["loudness"])
+            .clone();
     }
     let plan = resolve_audio_processing(&options)?;
     let (out, info) = if dry {
@@ -272,6 +347,10 @@ pub(crate) fn prepare(
     data.as_object_mut()
         .unwrap()
         .extend(info.as_object().unwrap().clone());
+    if op != "preview" {
+        data["volume"] = plan["volume"].clone();
+        data["loudness"] = plan["loudness"].clone();
+    }
     data["ok"] = true.into();
     data["key"] = body["key"].clone();
     if dry {

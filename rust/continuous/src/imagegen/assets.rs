@@ -28,7 +28,13 @@ pub(super) fn read(root: &Path, relative: &Path) -> Result<Vec<u8>> {
         } else {
             flags
         };
-        fd = openat(&fd, name, mode, Mode::empty()).map_err(|_| "image_unavailable")?;
+        fd = openat(&fd, name, mode, Mode::empty()).map_err(|e| {
+            if e == nix::errno::Errno::ENOENT {
+                "image_not_found"
+            } else {
+                "image_unavailable"
+            }
+        })?;
     }
     let file = File::from(fd);
     let meta = file.metadata().map_err(|_| "image_unavailable")?;
@@ -49,7 +55,11 @@ fn image_path(raw: &str) -> Result<PathBuf> {
     if raw.is_empty() || raw.len() > 4096 || raw.contains('\0') {
         return Err("invalid_image_path");
     }
-    let Some(encoded) = raw.strip_prefix("file://") else {
+    let Some(encoded) = raw
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        .map(|_| raw[7..].split(['?', '#']).next().unwrap_or_default())
+    else {
         return Ok(PathBuf::from(raw));
     };
     if !encoded.starts_with('/') {
@@ -75,12 +85,22 @@ fn image_path(raw: &str) -> Result<PathBuf> {
         .map_err(|_| "invalid_image_uri")
 }
 
-pub(crate) fn local((home, identity): &(PathBuf, PathBuf), body: &Value) -> Result<Value> {
+pub(crate) fn local(
+    (home, identity, conversation): &(PathBuf, PathBuf, Option<String>),
+    body: &Value,
+) -> Result<Value> {
     let path = image_path(body["imagePath"].as_str().unwrap_or("").trim())?;
     // The scratch workspace expires with the worker, while the optional
     // persistent brain always belongs to this profile and conversation.
     let workspace = Path::new("cat-workspace");
     let brain = Path::new(".gemini/antigravity-cli/brain");
+    let path = path.strip_prefix("~/").map(Path::to_owned).unwrap_or(path);
+    if path.components().any(|p| {
+        p == Component::ParentDir
+            || matches!(p,Component::Normal(name) if name==".system_generated")
+    }) {
+        return Err("image_path_denied");
+    }
     let (base, relative) = if path.is_absolute() {
         if path.starts_with(home.join(workspace)) {
             (home, path.strip_prefix(home).unwrap().to_owned())
@@ -101,7 +121,34 @@ pub(crate) fn local((home, identity): &(PathBuf, PathBuf), body: &Value) -> Resu
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let bytes = read(base, &relative)?;
+    let bytes = match read(base, &relative) {
+        // An image-generator subagent can report its own UUID in the path
+        // while the host stores the image under the parent conversation.
+        // Never enumerate sibling conversations or resolve user-provided IDs.
+        Err("image_not_found") if relative.starts_with(brain) => {
+            let owner = conversation
+                .as_deref()
+                .filter(|s| {
+                    !s.is_empty()
+                        && *s != "."
+                        && *s != ".."
+                        && s.len() <= 160
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                })
+                .ok_or("image_unavailable")?;
+            let file = relative
+                .file_name()
+                .and_then(|f| f.to_str())
+                .filter(|s| {
+                    s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                })
+                .ok_or("image_unavailable")?;
+            read(identity, &brain.join(owner).join(file))?
+        }
+        other => other?,
+    };
     let mime = mime(&bytes)?;
     if !matches!(
         (ext.as_str(), mime),

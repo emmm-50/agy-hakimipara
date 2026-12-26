@@ -143,6 +143,7 @@ pub(crate) fn transaction<'a>(
                     | "confirm"
                     | "confirmSend"
                     | "appendMemory"
+                    | "adjustAffection"
                     | "prepare"
             )
         )

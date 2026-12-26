@@ -43,19 +43,81 @@ fn gemini(data: &Value) -> Result<Vec<u8>, String> {
         })
         .or_else(|| data["outputs"].as_array().into_iter().flatten().find(audio))
         .ok_or("Gemini TTS 响应未包含音频数据")?;
-    decode(&part["data"])
+    let bytes = decode(&part["data"])?;
+    let mime = s(part.get("mime_type").unwrap_or(&part["mimeType"])).to_ascii_lowercase();
+    let mut parts = mime.split(';').map(str::trim);
+    if !matches!(
+        parts.next(),
+        Some("audio/l16" | "audio/pcm" | "audio/x-pcm")
+    ) || bytes.starts_with(b"RIFF")
+    {
+        return Ok(bytes);
+    }
+    // Some Interactions endpoints return headerless mono PCM. Only wrap
+    // explicitly identified PCM, never guess the codec of an unknown payload.
+    let mut rate = 24000;
+    for field in parts {
+        if let Some(raw) = field.strip_prefix("rate=") {
+            rate = raw
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (8000..=96000).contains(n))
+                .ok_or("PCM 采样率无效")?;
+        } else if field.starts_with("channels=") && field != "channels=1" {
+            return Err("仅支持单声道 PCM".into());
+        }
+    }
+    if bytes.len() % 2 != 0 || bytes.len() > DEFAULT_MAX_BYTES as usize - 44 {
+        return Err("PCM 长度无效".into());
+    }
+    let mut wav = Vec::with_capacity(44 + bytes.len());
+    system::wav_header(&mut wav, rate, bytes.len() as u32).map_err(|_| "PCM 转换失败")?;
+    wav.extend_from_slice(&bytes);
+    Ok(wav)
+}
+
+fn doubao_error(obj: &Value) -> Option<String> {
+    let h = if obj["header"].is_object() {
+        &obj["header"]
+    } else {
+        obj
+    };
+    let code = h["code"].as_i64().or_else(|| s(&h["code"]).parse().ok())?;
+    let msg = match code {
+        0 | 20000000 => return None,
+        45000010 => "请检查豆包语音技术 API Key",
+        45000030 => "未开通音色所需的语音模型",
+        55000000 => "音色与资源版本不匹配，请检查 seed-tts-1.0 或 seed-tts-2.0",
+        40402003 => "语音文本过长，请精简内容",
+        _ => "请检查语音配置与额度",
+    };
+    Some(format!("豆包语音合成失败 ({code})，{msg}"))
 }
 fn doubao(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut result = Vec::new();
-    for obj in serde_json::Deserializer::from_slice(raw).into_iter::<Value>() {
-        let v = obj.map_err(|_| "豆包 TTS 响应无效")?;
-        if let Some(code) = v["header"]["code"].as_i64().or_else(|| v["code"].as_i64()) {
-            if code != 0 && code != 20000000 {
-                return Err(format!("豆包语音合成失败 ({code})"));
-            }
+    let mut stream = std::str::from_utf8(raw)
+        .map_err(|_| "豆包 TTS 响应无效")?
+        .trim();
+    while !stream.is_empty() {
+        stream = stream.strip_prefix("data:").unwrap_or(stream).trim_start();
+        if stream == "[DONE]" {
+            break;
+        }
+        let mut iter = serde_json::Deserializer::from_str(stream).into_iter::<Value>();
+        let v = iter
+            .next()
+            .and_then(Result::ok)
+            .filter(Value::is_object)
+            .ok_or("豆包 TTS 响应无效")?;
+        stream = stream[iter.byte_offset()..].trim_start();
+        if let Some(message) = doubao_error(&v) {
+            return Err(message);
         }
         if v["data"].is_string() {
-            result.extend(decode(&v["data"])?)
+            result.extend(decode(&v["data"])?);
+            if result.len() > DEFAULT_MAX_BYTES as usize {
+                return Err("合成音频过大".into());
+            }
         }
     }
     Ok(result)
@@ -187,6 +249,14 @@ fn remote(cfg: &Value, trusted: &Value, text: &str) -> Result<Vec<u8>, String> {
         if engine == "gptsovits" { 60 } else { 45 },
     )?;
     if !(200..300).contains(&response.status) {
+        if engine == "doubao" {
+            if let Some(message) = serde_json::from_slice::<Value>(&response.body)
+                .ok()
+                .and_then(|v| doubao_error(&v))
+            {
+                return Err(message);
+            }
+        }
         return Err(format!("{engine} TTS 请求失败 (HTTP {})", response.status));
     }
     match engine {

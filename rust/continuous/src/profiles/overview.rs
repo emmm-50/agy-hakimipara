@@ -121,7 +121,7 @@ pub(super) fn read(db: &Connection, input: &Value, key: &str, user: &str) -> Res
         });
         let logs = affection::logs(db, key, scope_user, 40)?;
         return Ok(
-            json!({"ok":true,"stages":&*affection::STAGES,"stageCounts":counts,"profiles":profiles,"recentLogs":logs["logs"]}),
+            json!({"ok":true,"config":input["affectionConfig"],"stages":affection_stages(),"stageCounts":counts,"profiles":profiles,"recentLogs":logs["logs"]}),
         );
     }
     let total: i64 = db.query_row(

@@ -117,7 +117,7 @@ impl Drop for Console {
 const JSON: &str = "application/json; charset=utf-8";
 fn respond(req: Request, (code, data): api::Reply, mime: &str) {
     let mut response = Response::from_data(data.into_bytes()).with_status_code(code);
-    for (name,value) in [("Content-Type",mime),("Cache-Control","no-store"),("Referrer-Policy","no-referrer"),("X-Content-Type-Options","nosniff"),("X-Frame-Options","DENY"),("Content-Security-Policy","default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")]{
+    for (name,value) in [("Content-Type",mime),("Cache-Control","no-store"),("Referrer-Policy","no-referrer"),("X-Content-Type-Options","nosniff"),("X-Frame-Options","DENY"),("Content-Security-Policy","default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")]{
         response=response.with_header(Header::from_bytes(name,value).unwrap());
     }
     let _ = req.respond(response);
@@ -183,6 +183,34 @@ impl Endpoint {
             }
         }
         let query_token = query.as_object_mut().unwrap().remove("token");
+        // A full page refresh cannot set the API header. Only a direct navigation
+        // in this tab may retry the original URL, once, with its temporary token.
+        if method == "GET"
+            && matches!(path, "/" | "/index.html" | "/console.html")
+            && query_token.is_none()
+            && header(req, "x-console-token").is_none()
+            && header(req, "sec-fetch-dest") == Some("document")
+            && matches!(header(req, "sec-fetch-site"), Some("same-origin" | "none"))
+        {
+            return (
+                (
+                    401,
+                    r#"<!doctype html><meta charset="utf-8"><title>控制台授权</title>
+请使用当前独立运行时提供的控制台地址重新打开。
+<script>
+try {
+  const token=sessionStorage.getItem('consoleToken');
+  if(token){
+    sessionStorage.removeItem('consoleToken');
+    location.replace(location.pathname+'?token='+encodeURIComponent(token)+location.hash);
+  }
+} catch {}
+</script>"#
+                        .into(),
+                ),
+                "text/html; charset=utf-8",
+            );
+        }
         let supplied = query_token
             .as_ref()
             .and_then(Value::as_str)

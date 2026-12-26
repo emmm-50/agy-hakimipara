@@ -176,6 +176,42 @@ fn tool_reply(name: &str, raw: &str) -> Value {
                 summary.push_str(&format!(" sticker={id}"));
             }
         }
+        if let Some(ids) = fields
+            .get("messageIds")
+            .and_then(|v| serde_json::from_str::<Vec<Value>>(v.get()).ok())
+        {
+            let ids = ids
+                .iter()
+                .map(|id| {
+                    id.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| id.to_string())
+                })
+                .filter(|id| {
+                    !id.is_empty()
+                        && id
+                            .trim_start_matches('-')
+                            .bytes()
+                            .all(|b| b.is_ascii_digit())
+                })
+                .collect::<Vec<_>>();
+            if !ids.is_empty() {
+                summary.push_str(&format!(" ids={}", ids.join(",")));
+            }
+        }
+        if let Some(aff) = fields
+            .get("affection")
+            .and_then(|v| serde_json::from_str::<Value>(v.get()).ok())
+        {
+            if let Some(score) = aff["afterScore"].as_f64() {
+                summary.push_str(&format!(" aff={score}"));
+                if let Some(label) = aff["stage"].as_str().filter(|v| !v.is_empty()) {
+                    summary.push_str(&format!("({label})"))
+                }
+            } else if aff["ok"] == false {
+                summary.push_str(" aff=skipped");
+            }
+        }
         if let Some(v) = fields.get("markReadSkipped") {
             summary.push_str(&format!(" markReadSkipped={}", v.get().trim_matches('"')));
         }

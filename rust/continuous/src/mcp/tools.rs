@@ -5,6 +5,21 @@ use serde_json::{json, Value};
 
 const TOOLS: &[(&str, &str, &str)] = &[
     (
+        "qq_adjust_affection",
+        "canAdjustAffection",
+        "调整本会话成员的好感度，群聊默认最近发言人。发文字时可用 qq_send_message 一并调整。",
+    ),
+    (
+        "qq_send_burst",
+        "canSendBurst",
+        "向当前群分条发消息，按顺序等待回执。",
+    ),
+    (
+        "qq_memory_clear",
+        "canRemoveMemory",
+        "清空当前会话指定类别的轻量记忆。省略类别则清空三类轻量记忆。",
+    ),
+    (
         "qq_slang_query",
         "canReadSlang",
         "查询本会话和全局已确认的黑话。",
@@ -188,6 +203,9 @@ pub(super) fn allowed(name: &str, permissions: &Value) -> bool {
         tool == name
             && permissions[flag] == true
             && match name {
+                "qq_send_burst" => {
+                    permissions["canAliasGroup"] == true && permissions["canSendMessage"] == true
+                }
                 "qq_reply" => {
                     permissions["canAliasGroup"] == true && permissions["canReply"] != false
                 }
@@ -213,6 +231,12 @@ pub(super) fn list(permissions: &Value) -> Value {
         .filter(|(name, _, _)| allowed(name, permissions))
         .map(|(name, _, description)| {
             let mut schema = schema(name);
+            if *name == "qq_send_message" && permissions["canAdjustAffection"] != true {
+                schema["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|k, _| !k.starts_with("affection"));
+            }
             if *name == "qq_send_message" && permissions["canSendSticker"] != true {
                 schema["properties"]
                     .as_object_mut()
@@ -238,6 +262,15 @@ fn schema(name: &str) -> Value {
     let seq = json!({"type":"integer","minimum":0,"maximum":9007199254740991_i64});
     let category = json!({"enum":["activeTopic","pendingThought","memberImpression"]});
     let (mut fields, required): (Value, &[&str]) = match name {
+        "qq_adjust_affection" => (
+            json!({"delta":{"type":"number","minimum":-10,"maximum":10},"reason":{"type":"string","minLength":1,"maxLength":100},"target":{"type":"string","maxLength":48},"isFriendlyBanter":boolean}),
+            &["delta", "reason"],
+        ),
+        "qq_memory_clear" => (json!({"category":category}), &[]),
+        "qq_send_burst" => (
+            json!({"groupId":id,"messages":{"anyOf":[string,{"type":"array","minItems":1,"items":string}]}}),
+            &["groupId", "messages"],
+        ),
         "qq_slang_query" => (json!({"q":string}), &[]),
         "qq_slang_submit" => (json!({"content":string,"context":string}), &["content"]),
         "qq_shared_memory_list" => (json!({"keyword":string}), &[]),
@@ -301,7 +334,7 @@ fn schema(name: &str) -> Value {
         ),
         "qq_send_message" => (
             json!({"messages":{"anyOf":[string,{"type":"array","minItems":1,"items":string}]},
-            "throughSeq":id,"replyToMessageId":id,"atUserId":id,"stickerId":string}),
+            "throughSeq":id,"replyToMessageId":id,"atUserId":id,"stickerId":string,"affectionDelta":{"type":"number","minimum":-10,"maximum":10},"affectionReason":{"type":"string","maxLength":100},"affectionTarget":{"type":"string","maxLength":48},"affectionFriendlyBanter":boolean}),
             &["messages"],
         ),
         "qq_wait_for_messages" => (

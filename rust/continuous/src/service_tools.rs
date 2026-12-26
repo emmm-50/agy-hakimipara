@@ -12,6 +12,7 @@ macro_rules! registry {($(($name:literal,$flag:literal,$route:literal,$fields:li
 pub const ALL:&[Spec]=&[$(Spec{name:$name,flag:$flag,route:$route,fields:$fields,description:$desc}),*];
 }}
 registry! {
+ ("qq_status","canReadAccountStatus","status","","查询已绑定消息端的机器人登录与在线状态。"),
  ("qq_get_message_video","canReadVideo","video","messageId:i! mode","读取本会话可见短视频的九宫格抽帧预览，mode 为 grid。"),
  ("qq_get_message_audio","canReadAudio","audio","messageId:i!","读取本会话可见的语音与转写。"),
  ("qq_speak","canSendVoice","speak","text! throughSeq:n","朗读短句。只有 verified 为真才表示已回读到语音段。"),
@@ -57,7 +58,9 @@ impl Spec {
             p[k] = match t {
                 "i" => json!({"type":["string","integer"]}),
                 "b" => json!({"type":"boolean"}),
-                "n" => json!({"type":"integer","minimum":0}),
+                "n" => {
+                    json!({"type":"integer","minimum":if self.route=="speak" && k=="throughSeq"{1}else{0}})
+                }
                 "a" => json!({"type":"array","maxItems":3,"items":{"type":["string","integer"]}}),
                 _ => json!({"type":"string"}),
             };
@@ -96,7 +99,7 @@ impl Spec {
                     (!req || !s.trim().is_empty()) && s.len() <= 16384 && !s.contains('\0')
                 }),
             };
-            if !ok {
+            if !ok || self.route == "speak" && k == "throughSeq" && v == 0 {
                 return Err(invalid);
             }
             if k != "imagePath" && v.as_str().is_some_and(hakimi_continuous::sensitive_text) {

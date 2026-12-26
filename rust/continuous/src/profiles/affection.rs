@@ -44,7 +44,7 @@ pub(super) fn adjust(
     input: &Value,
     user: &str,
     mut p: Value,
-    background: bool,
+    source: &str,
 ) -> Result<Value> {
     let key = text(&input["key"]);
     let ts = now(input);
@@ -52,7 +52,7 @@ pub(super) fn adjust(
     let day = shifted.div_euclid(86_400_000);
     let date = chrono::DateTime::from_timestamp_millis(shifted)
         .map(|dt| dt.format("%Y-%m-%d").to_string());
-    let manual = input["op"] == "setMemberAffection" && !background;
+    let manual = input["op"] == "setMemberAffection" && source == "llm";
     let before = p["affinity"].as_f64().unwrap_or(0.);
     let mut result = json!({"ok":true,"groupId":gid(key),"userId":user,"nickname":p["nickname"],"beforeScore":before});
     let reason = clean(&input["reason"], 120);
@@ -120,7 +120,7 @@ pub(super) fn adjust(
         result["beforeStage"] = stage(before).clone();
         result["afterStage"] = stage(calc.after_score).clone();
         (
-            if background { "llm_bg" } else { "llm" },
+            source,
             calc.raw_delta,
             calc.applied_delta,
             calc.after_score,
@@ -191,6 +191,124 @@ pub(crate) fn confirmed(db: &Connection, input: &Value) -> Result<()> {
     if db.execute("INSERT INTO affection_eval_v1 VALUES(?1,?2) ON CONFLICT(scope) DO UPDATE SET ts=excluded.ts
         WHERE affection_eval_v1.ts<?3",params![key,ts,ts.saturating_sub(30_000)])?==0{return Ok(());}
     let req = json!({"key":key,"now":ts,"affectionConfig":cfg,"delta":eval["delta"],"isFriendlyBanter":eval["isFriendlyBanter"],"reason":eval["reason"]});
-    adjust(db, &req, &user, p, true)?;
+    adjust(db, &req, &user, p, "llm_bg")?;
     Ok(())
+}
+
+// Resolve only against the caller's permitted message windows. A miss for
+// an explicit selector must not silently transfer its delta to another user.
+pub(crate) fn tool_target(input: &Value, key: &str) -> Option<(String, String)> {
+    if let Some(user) = key.strip_prefix("private:") {
+        return Some((user.into(), String::new()));
+    }
+    let st = &input["st"];
+    let unread = input["canReadUnread"] == true;
+    let mut visible = if input["canReadRecent"] == true {
+        crate::session_tools::visible_recent(st, unread)
+    } else {
+        Vec::new()
+    };
+    if unread {
+        visible.extend(st["unread"].as_array().into_iter().flatten())
+    }
+    visible.retain(|m| {
+        m["isSelf"] != true
+            && m["recalled"] != true
+            && m["isRecalled"] != true
+            && ["key", "scope", "sessionKey"]
+                .iter()
+                .all(|&k| m.get(k).is_none_or(|v| v == key))
+            && m.get("groupId").is_none_or(|g| uid(g) == gid(key))
+            && !uid(&m["userId"]).is_empty()
+    });
+    let selector = |v: &Value| match v {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    let target = selector(&input["target"]);
+    let at = selector(&input["atUserId"]);
+    let reply = selector(&input["replyToMessageId"]);
+    let latest = |m: &&&Value| m["seq"].as_i64().unwrap_or(0);
+    let m = if !target.is_empty() {
+        if target.bytes().all(|b| b.is_ascii_digit()) {
+            visible
+                .iter()
+                .filter(|m| uid(&m["userId"]) == target)
+                .max_by_key(latest)?
+        } else {
+            let mut same = visible.iter().filter(|m| text(&m["sender"]) == target);
+            let hit = same.next()?;
+            if same.any(|other| uid(&other["userId"]) != uid(&hit["userId"])) {
+                return None;
+            }
+            hit
+        }
+    } else if !at.is_empty() {
+        visible
+            .iter()
+            .filter(|m| uid(&m["userId"]) == at)
+            .max_by_key(latest)?
+    } else if !reply.is_empty() {
+        visible
+            .iter()
+            .find(|m| selector(&m["messageId"]) == reply)
+            .or_else(|| visible.iter().find(|m| selector(&m["seq"]) == reply))?
+    } else {
+        visible.iter().max_by_key(latest)?
+    };
+    Some((uid(&m["userId"]), sanitize_display_name(m.get("sender"))))
+}
+
+pub(crate) fn tool_delta(db: &Connection, input: &Value, source: &str) -> Result<Value> {
+    let key = text(&input["key"]);
+    if !matches!(source, "llm_tool" | "llm_turn")
+        || input["canAdjustAffection"] != true
+        || input["sessionAllowed"] == false
+        || input["enabled"] == false
+        || crate::incoming::paused(input)
+        || crate::sessions::canonical(key).as_deref() != Some(key)
+    {
+        return Ok(json!({"ok":false,"error":"tool_denied"}));
+    }
+    let Some(delta) = input["delta"].as_f64().filter(|d| d.is_finite()) else {
+        return Ok(json!({"ok":false,"error":"invalid_delta"}));
+    };
+    if source == "llm_turn" && delta.abs() < 0.05 {
+        return Ok(json!({"ok":true,"skipped":true,"appliedDelta":0}));
+    }
+    let Some((user, nickname)) = tool_target(input, key) else {
+        return Ok(json!({"ok":false,"error":"target_not_visible"}));
+    };
+    let reason = match text(&input["reason"]) {
+        "" if source == "llm_tool" => "对话互动好感调整",
+        "" => "对话互动好感动态评估",
+        reason if crate::sensitive_text(reason) => {
+            return Ok(json!({"ok":false,"error":"content_blocked"}))
+        }
+        reason => reason,
+    };
+    init(db)?;
+    let mut profile=load(db,key,&user)?.unwrap_or_else(||json!({"tags":[],"affinity":0,"affinityLocked":false,"nickname":"","summary":"","affinityNote":""}));
+    if !nickname.is_empty() && !crate::sensitive_text(&nickname) {
+        profile["nickname"] = nickname.into()
+    }
+    let ts = now(input);
+    let req = json!({"key":key,"now":ts,"delta":delta,"affectionConfig":input["affectionConfig"],
+        "isFriendlyBanter":input["isFriendlyBanter"]==true,"reason":clip(reason,100)});
+    let result = adjust(db, &req, &user, profile, source)?;
+    let ok = result["ok"] == true || result["locked"] == true || result["skipped"] == true;
+    if ok {
+        // A confirmed tool/turn evaluation suppresses the background pass.
+        db.execute("INSERT INTO affection_eval_v1(scope,ts) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET ts=MAX(ts,excluded.ts)",params![key,ts])?;
+    }
+    let mut out = json!({"ok":ok,"locked":result["locked"]==true,"skipped":result["skipped"]==true,
+        "appliedDelta":result.get("appliedDelta").cloned().unwrap_or_else(||json!(0)),
+        "stage":text(&result["stage"]["label"]),"damped":result["damped"]==true,"damperNote":text(&result["damperNote"])});
+    for k in ["beforeScore", "afterScore", "error"] {
+        if let Some(value) = result.get(k) {
+            out[k] = value.clone()
+        }
+    }
+    Ok(out)
 }

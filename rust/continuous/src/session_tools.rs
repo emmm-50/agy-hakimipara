@@ -19,7 +19,8 @@ fn permission(op: &str) -> Option<&'static str> {
         "socialState" => "canReadStatus",
         "getMemory" => "canReadMemory",
         "updateMemory" => "canUpdateMemory",
-        "removeMemory" => "canRemoveMemory",
+        "removeMemory" | "clearMemory" => "canRemoveMemory",
+        "adjustAffection" => "canAdjustAffection",
         "appendMemory" => "canAppendMemory",
         _ => return None,
     })
