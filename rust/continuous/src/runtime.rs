@@ -23,6 +23,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, &'static str>;
 type Response = SyncSender<Result<String>>;
+pub(crate) const DEFAULT_MODEL: &str = "gemini-4-hydrogen-low";
 pub(crate) fn root() -> PathBuf {
     hakimi_continuous::data_root().join("r")
 }
@@ -223,7 +224,7 @@ impl<'a> Runtime<'a> {
             init["config"]["model"] = cfg["model"]
                 .get("model")
                 .cloned()
-                .unwrap_or(json!("gemini-3.8-flash-medium"));
+                .unwrap_or(json!(DEFAULT_MODEL));
             if let Some(level) = cfg["model"].get("effort") {
                 init["config"]["effort"] = level.clone();
             }
@@ -233,7 +234,7 @@ impl<'a> Runtime<'a> {
         let config = init["config"].clone();
         host.dispatch(init, db)?;
         let dir = Workspace::create()?;
-        let pool = if cfg["model"].is_object() {
+        let mut pool = if cfg["model"].is_object() {
             Some(model::Pool::new(
                 &opts,
                 &cfg["model"],
@@ -243,6 +244,9 @@ impl<'a> Runtime<'a> {
         } else {
             None
         };
+        if let Some(pool) = &mut pool {
+            pool.restore(&mut host)?;
+        }
         let admin = if cfg["adminMcp"] == true {
             Some(Admin::start(&dir.0, handle.clone())?)
         } else {
@@ -315,6 +319,11 @@ impl<'a> Runtime<'a> {
         }
     }
     fn effects(&mut self, out: &HostOutput, now: i64) {
+        if let Some(pool) = &mut self.pool {
+            for key in &out.retired {
+                pool.forget(key)
+            }
+        }
         for e in &out.effects {
             let id = e.value["turnId"].as_str().unwrap_or_default();
             let key = e.value["key"].as_str().unwrap_or_default();
@@ -547,6 +556,15 @@ impl<'a> Runtime<'a> {
                 return output(&json!({"ok":false,"error":error}).to_string());
             }
         };
+        if matches!(op.as_str(), "complete" | "confirm") && !external {
+            if let (Some(key), Some(pool)) = (key.as_deref(), self.pool.as_ref()) {
+                if serde_json::from_str::<Value>(&out.result)
+                    .is_ok_and(|v| v["status"] == "finished")
+                {
+                    pool.remember(&self.host, key)?;
+                }
+            }
+        }
         if voice_settings {
             self.services.project_voice(&mut out.result);
         }

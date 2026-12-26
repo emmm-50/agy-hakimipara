@@ -128,14 +128,7 @@ pub(crate) fn local(
         Err("image_not_found") if relative.starts_with(brain) => {
             let owner = conversation
                 .as_deref()
-                .filter(|s| {
-                    !s.is_empty()
-                        && *s != "."
-                        && *s != ".."
-                        && s.len() <= 160
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                })
+                .filter(|s| hakimi_continuous::valid_conversation_id(s))
                 .ok_or("image_unavailable")?;
             let file = relative
                 .file_name()

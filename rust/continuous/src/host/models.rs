@@ -88,7 +88,46 @@ impl Models {
                 let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
                 rows.collect()
             };
-            for (key, name, level) in load().map_err(|_| "settings_store_failed")? {
+            let mut rows = load().map_err(|_| "settings_store_failed")?;
+            if let Some(seeds) = cfg["initialSessionModels"].as_object() {
+                // Restore once. Subsequent "inherit" and overrides take precedence.
+                let tx = db
+                    .unchecked_transaction()
+                    .map_err(|_| "settings_store_failed")?;
+                tx.execute_batch("CREATE TABLE IF NOT EXISTS console_models_seeded_v1(id INTEGER PRIMARY KEY CHECK(id=1))").map_err(|_|"settings_store_failed")?;
+                if tx
+                    .execute(
+                        "INSERT OR IGNORE INTO console_models_seeded_v1 VALUES(1)",
+                        [],
+                    )
+                    .map_err(|_| "settings_store_failed")?
+                    == 1
+                {
+                    for (scope, entry) in seeds {
+                        let mut req = super::input::request(cfg, scope, "console", 0);
+                        if crate::sessions::canonical(scope).as_deref() != Some(scope)
+                            || !crate::session_policy::apply(&mut req, &mut None)
+                        {
+                            continue;
+                        }
+                        let (Some(name), Some(level)) =
+                            (entry["model"].as_str(), entry["reasoningEffort"].as_str())
+                        else {
+                            continue;
+                        };
+                        if this.validate(name, level).is_ok() {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO console_models_v1 VALUES(?,?,?)",
+                                [scope.as_str(), name, level],
+                            )
+                            .map_err(|_| "settings_store_failed")?;
+                        }
+                    }
+                }
+                tx.commit().map_err(|_| "settings_store_failed")?;
+                rows = load().map_err(|_| "settings_store_failed")?;
+            }
+            for (key, name, level) in rows {
                 if !key.is_empty() {
                     let mut req = super::input::request(cfg, &key, "console", 0);
                     if !crate::session_policy::apply(&mut req, &mut None) {

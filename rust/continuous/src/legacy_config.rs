@@ -265,7 +265,7 @@ pub fn load(source: &Path) -> Result<Value, String> {
     if review_preset {
         config["permissions"]["canWake"] = false.into();
     }
-    let startup = settings::startup(&mut raw, &mut v2, &mut config, &batch.profile);
+    let mut startup = settings::startup(&mut raw, &mut v2, &mut config, &batch.profile);
     settings::social(&mut v2, &mut config, &mut report);
     settings::roles(&batch, &mut config, &mut report)?;
     for (style, key, cap) in [
@@ -319,6 +319,11 @@ pub fn load(source: &Path) -> Result<Value, String> {
             config[key] = Value::Array(clean)
         }
     }
+    let choices = batch.model_selections(&config)?;
+    let model_count = choices.as_object().map_or(0, |v| v.len());
+    if model_count > 0 {
+        startup["modelSelections"] = choices;
+    }
     let skipped = classify(&mut raw, &mut v2, report.unsupported);
     report.unsupported = skipped["unsupported"].as_u64().unwrap_or(0) as usize;
     config["legacyImport"] = json!({
@@ -330,6 +335,9 @@ pub fn load(source: &Path) -> Result<Value, String> {
     "sensitiveSkipped":report.sensitive,"unsupportedSkipped":report.unsupported,
     "startup":startup
     });
+    if model_count > 0 {
+        config["legacyImport"]["modelSelectionCount"] = model_count.into();
+    }
     Ok(json!({"op":"init","config":config,"runtime":{"synthetic":true}}))
 }
 

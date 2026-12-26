@@ -249,3 +249,5 @@ pub fn data_root() -> std::path::PathBuf {
     }
     dir.join("hakimi-data")
 }
+
+pub use host::valid_conversation_id;

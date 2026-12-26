@@ -22,6 +22,8 @@ pub struct Output {
     pub tool_data: Option<Value>,
     pub effects: Vec<Effect>,
     pub pending: bool,
+    // Internal cache invalidation only, never serialized in a client result.
+    pub retired: Vec<String>,
     pub console_status: Option<Value>,
     next: Option<i64>,
     timer: bool,
@@ -113,6 +115,7 @@ pub struct Host {
     instructions: HashMap<String, Value>,
     feedback: feedback::Feedback,
     prepared: HashMap<String, u64>,
+    model_source: Option<String>,
     settings: crate::console::Settings,
     activity: crate::console::Activity,
     config: Value,
@@ -135,6 +138,7 @@ impl Host {
             instructions: Default::default(),
             feedback: Default::default(),
             prepared: Default::default(),
+            model_source: None,
             models: Default::default(),
             settings: Default::default(),
             activity: Default::default(),
@@ -845,20 +849,7 @@ impl Host {
                 out.due(self.now + 1);
                 prepare["_instruction"] = job;
             }
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let mut signature = DefaultHasher::new();
-            self.models
-                .selection(&key)
-                .map(Value::to_string)
-                .hash(&mut signature);
-            for field in [
-                &prepare["sessionRole"],
-                &prepare["contextRequest"]["roleCard"],
-                &prepare["contextRequest"]["initialPrompt"],
-            ] {
-                field.to_string().hash(&mut signature);
-            }
-            let version = signature.finish();
+            let version = self.context_version(&key, &prepare);
             if self.prepared.get(&key) != Some(&version) {
                 prepare["_newContext"] = true.into();
             }
@@ -891,6 +882,82 @@ impl Host {
 }
 
 impl Host {
+    fn context_version(&self, key: &str, prepare: &Value) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut signature = DefaultHasher::new();
+        self.model_source.hash(&mut signature);
+        self.config["policy"]["selfUserId"]
+            .as_str()
+            .hash(&mut signature);
+        self.config["agentPreset"].as_str().hash(&mut signature);
+        self.models
+            .selection(key)
+            .map(Value::to_string)
+            .hash(&mut signature);
+        for field in [
+            &prepare["sessionRole"],
+            &prepare["contextRequest"]["roleCard"],
+            &prepare["contextRequest"]["initialPrompt"],
+        ] {
+            field.to_string().hash(&mut signature);
+        }
+        signature.finish()
+    }
+    /// Private model bindings are never part of the session projection, MCP
+    /// arguments, migration format or console. The CLI runner owns this API.
+    pub fn restore_model_contexts(&mut self, source: String) -> Result<HashMap<String, String>> {
+        let db = self
+            .sessions
+            .persistent_db()
+            .ok_or("persistent_sessions_required")?;
+        let mut stmt=db.prepare("SELECT r.scope,r.signature,r.conversation FROM model_resume_v1 r JOIN session_state_v1 s ON s.scope=r.scope").map_err(|_|"model_context_store_failed")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| "model_context_store_failed")?;
+        let mut contexts = HashMap::new();
+        self.model_source = Some(source);
+        for row in rows {
+            let (key, version, conv) = row.map_err(|_| "model_context_store_failed")?;
+            if crate::sessions::canonical(&key).as_deref() != Some(&key) || !self.allowed(&key) {
+                continue;
+            }
+            if !valid_conversation_id(&conv)
+                || version as u64 != self.context_version(&key, &self.request(&key, "prepare"))
+            {
+                continue;
+            }
+            self.prepared.insert(key.clone(), version as u64);
+            contexts.insert(key, conv);
+        }
+        Ok(contexts)
+    }
+    pub fn remember_model_context(&self, key: &str, conversation: &str) -> Result<()> {
+        if self.model_source.is_none()
+            || !self.allowed(key)
+            || !valid_conversation_id(conversation)
+            || self.sessions.flight(key).is_some()
+        {
+            return Ok(());
+        }
+        let Some(version) = self.prepared.get(key) else {
+            return Ok(());
+        };
+        self.sessions
+            .persistent_db()
+            .ok_or("persistent_sessions_required")?
+            .execute(
+                "INSERT OR REPLACE INTO model_resume_v1 VALUES(?,?,?)",
+                rusqlite::params![key, *version as i64, conversation],
+            )
+            .map_err(|_| "model_context_store_failed")?;
+        Ok(())
+    }
     pub fn active(&self) -> bool {
         self.commands.active() || self.keys.iter().any(|k| self.sessions.flight(k).is_some())
     }
@@ -947,4 +1014,14 @@ impl Host {
         self.next = Some(self.next.unwrap_or(i64::MAX).min(now + 60000));
         Ok(out)
     }
+}
+
+pub fn valid_conversation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 160
+        && !matches!(id, "." | "..")
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }

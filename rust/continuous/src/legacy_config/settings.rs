@@ -173,7 +173,7 @@ fn platform(old: &mut Value) -> Value {
 }
 pub(super) fn startup(raw: &mut Value, v2: &mut Value, out: &mut Value, profile: &str) -> Value {
     let agy = &mut raw["agy"];
-    let mut model = json!({"mode":"stream","model":"gemini-4-hydrogen-low","effort":"low"});
+    let mut model = json!({"mode":"stream","model":crate::runtime::DEFAULT_MODEL,"effort":"low"});
     if agy["model"].as_str().is_some_and(|s| {
         s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
             && s.len() <= 128
@@ -183,14 +183,12 @@ pub(super) fn startup(raw: &mut Value, v2: &mut Value, out: &mut Value, profile:
             && !sensitive(s)
     }) {
         model["model"] = take(agy, "model");
-        out["model"] = model["model"].clone();
     }
     if matches!(
         agy["effort"].as_str(),
         Some("low" | "medium" | "high" | "xhigh" | "none" | "max")
     ) {
         model["effort"] = take(agy, "effort");
-        out["effort"] = model["effort"].clone()
     }
     copy(agy, out, "maxConcurrentTurns", Kind::Integer);
     copy(
@@ -199,6 +197,24 @@ pub(super) fn startup(raw: &mut Value, v2: &mut Value, out: &mut Value, profile:
         "turnTimeoutMs warmIdleTtlMs maxWarmProcesses maxThinkingMs maxThinkingChars",
         Kind::Integer,
     );
+    // Match bridge.js when a legacy config carries an invalidly low limit.
+    for (key, min, max, default, disable) in [
+        ("maxThinkingMs", 10000, 300000, 75000, true),
+        ("maxThinkingChars", 500, 50000, 5500, true),
+        ("warmIdleTtlMs", 60000, 86400000, 7200000, false),
+        ("turnTimeoutMs", 10000, u64::MAX, 600000, false),
+    ] {
+        if let Some(n) = model[key].as_u64() {
+            model[key] = if n == 0 && disable {
+                0
+            } else if n < min {
+                default
+            } else {
+                n.min(max)
+            }
+            .into();
+        }
+    }
     // backendMode selects the CLI, not its stdin protocol.
     out["model"] = model["model"].clone();
     out["effort"] = model["effort"].clone();

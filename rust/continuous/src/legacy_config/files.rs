@@ -1,5 +1,5 @@
 //! Read only explicitly supported files from one import batch. No current
-//! directory fallback, link following, chat database or legacy session reads.
+//! directory fallback, link following, chat database reads or live session restoration.
 use super::*;
 use nix::{
     errno::Errno,
@@ -55,6 +55,71 @@ fn parse(raw: &str) -> Result<Value, String> {
         .filter(Value::is_object)
         .ok_or_else(|| "invalid_legacy_json".into())
 }
+fn bound_session(scope: &str, sid: &str) -> bool {
+    let Some((kind, n)) = scope.split_once(':') else {
+        return false;
+    };
+    let prefix = format!("qqb-{}-{n}", if kind == "group" { "g" } else { "p" });
+    sid == prefix
+        || sid
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_prefix('-'))
+            .is_some_and(|suffix| {
+                suffix.len() == 32
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+}
+
+fn model_selection(record: &Value, fallback: &str) -> Option<Value> {
+    let model = record["model"].as_str()?.trim();
+    if !model
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        || model.len() > 128
+        || model.contains("..")
+        || !model
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        || sensitive(model)
+        || sensitive_name(model)
+        || ["qqb-", "sk-", "ghp_", "github_pat_", "aiza", "eyj", "ya29."]
+            .iter()
+            .any(|prefix| {
+                model
+                    .get(..prefix.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+            })
+        || !model.bytes().any(|b| b.is_ascii_alphabetic())
+        || model.len() >= 32 && model.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return None;
+    }
+    // AGY ignores the separate effort argument for a model with an effort suffix.
+    let name = model.to_ascii_lowercase();
+    let embedded = name
+        .rsplit_once('-')
+        .map(|(_, level)| level)
+        .filter(|level| matches!(*level, "low" | "medium" | "high" | "xhigh" | "max"));
+    let level = if let Some(level) = embedded {
+        level.to_string()
+    } else {
+        let raw = match &record["effort"] {
+            Value::Null => fallback,
+            Value::String(s) => s.as_str(),
+            _ => return None,
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "off" | "default" => "none".to_owned(),
+            e @ ("low" | "medium" | "high" | "xhigh") => e.to_owned(),
+            _ => return None,
+        }
+    };
+    Some(json!({"model":model,"reasoningEffort":level}))
+}
+
 pub(super) struct Batch {
     dir: OwnedFd,
     state: Option<OwnedFd>,
@@ -99,6 +164,108 @@ impl Batch {
             }
         }
         Ok(json!({}))
+    }
+    // A global selectModel also stamped modelExplicit on live sessions. These
+    // are candidates for review only, never durable per-chat overrides.
+    pub(super) fn model_selections(&self, config: &Value) -> Result<Value, String> {
+        let Some(dir) = &self.state else {
+            return Ok(json!({}));
+        };
+        let Some(mapping) = read(dir, "sessions.json", 8 << 20)? else {
+            return Ok(json!({}));
+        };
+        let Some(agy) = read(dir, "agy-sessions.json", 8 << 20)? else {
+            return Ok(json!({}));
+        };
+        let mapping = parse(&mapping)?;
+        let agy = parse(&agy)?;
+        let p = &config["policy"];
+        let (Some(sessions), Some(records), Some(mode)) = (
+            mapping["sessions"].as_object(),
+            agy["sessions"].as_object(),
+            p["mode"].as_str(),
+        ) else {
+            return Ok(json!({}));
+        };
+        if p["enabled"] != true
+            || !matches!(mode, "chat" | "reserved" | "reserved2" | "closed-agent")
+        {
+            return Ok(json!({}));
+        }
+        let closed = mode == "closed-agent";
+        let state = if closed {
+            self.state("mode.json")?
+        } else {
+            Value::Null
+        };
+        let preset = if closed {
+            state["closedAgentPreset"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("standard")
+        } else {
+            config["agentPreset"].as_str().unwrap_or("")
+        };
+        if !matches!(preset, "qq-chat" | "qq-chat-v2" | "standard") {
+            return Ok(json!({}));
+        }
+        let Some(default) = model_selection(config, "low") else {
+            return Ok(json!({}));
+        };
+        let fallback = config["effort"].as_str().unwrap_or("low");
+        let mut unique = std::collections::HashSet::new();
+        let mut duplicate = std::collections::HashSet::new();
+        for sid in sessions.values().filter_map(Value::as_str) {
+            if !unique.insert(sid) {
+                duplicate.insert(sid);
+            }
+        }
+        let mut candidates = std::collections::BTreeMap::new();
+        for (key, entry) in sessions {
+            let Some(sid) = entry.as_str() else { continue };
+            if duplicate.contains(sid)
+                || !bound_session(key, sid)
+                || policy::scope(key, p).as_deref() != Some(key.as_str())
+            {
+                continue;
+            }
+            let Some(record) = records.get(sid) else {
+                continue;
+            };
+            if record["modelExplicit"] != true
+                || (!record["agentPreset"].is_null() && record["agentPreset"] != preset)
+            {
+                continue;
+            }
+            let Some(signature) = mapping["sessionPolicies"][key.as_str()]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            else {
+                continue;
+            };
+            if signature.as_array().map(Vec::len) != Some(3)
+                || signature[0] != mode
+                || signature[1] != preset
+            {
+                continue;
+            }
+            if closed {
+                let owner = signature[2]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| signature[2].as_u64().map(|n| n.to_string()));
+                if owner.is_none() || owner.as_deref() != p["ownerQQ"].as_str() {
+                    continue;
+                }
+            } else if !signature[2].is_null() {
+                continue;
+            }
+            if let Some(value) = model_selection(record, fallback).filter(|v| v != &default) {
+                candidates.insert(key, value);
+            }
+        }
+        Ok(json!(candidates))
     }
     pub fn vocabulary(&self, style: bool) -> Result<Vec<Value>, String> {
         let Some(state) = self.state.as_ref() else {

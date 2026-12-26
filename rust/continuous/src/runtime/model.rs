@@ -47,12 +47,7 @@ fn conversation(v: &Value) -> Option<String> {
         .find_map(|row| {
             row["conversation_id"]
                 .as_str()
-                .filter(|s| {
-                    !s.is_empty()
-                        && s.len() <= 160
-                        && s.bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-                })
+                .filter(|s| hakimi_continuous::valid_conversation_id(s))
                 .map(str::to_owned)
         })
 }
@@ -254,7 +249,7 @@ pub(super) struct Pool {
 }
 impl Pool {
     pub fn new(opt: &Options, cfg: &Value, dir: &Path, handle: Handle) -> Result<Self> {
-        let model = cfg["model"].as_str().unwrap_or("gemini-3.8-flash-medium");
+        let model = cfg["model"].as_str().unwrap_or(super::DEFAULT_MODEL);
         if model.is_empty()
             || model.starts_with('-')
             || model.len() > 128
@@ -329,6 +324,26 @@ impl Pool {
             counter: 0,
             handle,
         })
+    }
+    pub(super) fn restore(&mut self, host: &mut super::Host) -> Result<()> {
+        if self.persistent_home {
+            let source = self
+                .binary
+                .canonicalize()
+                .map_err(|_| "invalid_model_binary")?;
+            let profile = crate::standalone::active().map_err(|_| "invalid_profile")?;
+            self.conversations =
+                host.restore_model_contexts(format!("{}:{}", profile, source.display()))?;
+        }
+        Ok(())
+    }
+    pub(super) fn remember(&self, host: &super::Host, key: &str) -> Result<()> {
+        if self.persistent_home {
+            if let Some(conv) = self.conversations.get(key) {
+                host.remember_model_context(key, conv)?;
+            }
+        }
+        Ok(())
     }
     pub(super) fn binary(&self) -> &Path {
         &self.binary

@@ -577,6 +577,16 @@ impl Sessions {
         let Ok(tx) = tx else {
             return reject("history_failed");
         };
+        // Consume a restart binding before dispatching work. A crash or an
+        // interrupted turn may not revive an older, no longer valid context.
+        if input["op"] == "prepare"
+            && owner.is_some_and(|db| {
+                db.execute("DELETE FROM model_resume_v1 WHERE scope=?1", [&key])
+                    .is_err()
+            })
+        {
+            return reject("history_failed");
+        }
         let mut exists = true;
         let mut escapes = if let Some(saved) = self.states.get(&key) {
             if input.get("st").is_some() {

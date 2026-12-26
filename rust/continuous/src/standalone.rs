@@ -75,7 +75,7 @@ fn name(raw: &str) -> Result<&str> {
 fn settings(id: &str) -> PathBuf {
     data_root().join("profiles").join(format!("{id}.json"))
 }
-fn active() -> Result<String> {
+pub(crate) fn active() -> Result<String> {
     let v = read(&data_root().join("active.json"))?;
     Ok(name(v["profile"].as_str().unwrap_or_default())?.to_owned())
 }
@@ -150,6 +150,27 @@ fn resolved(id: &str) -> Result<Value> {
         if cfg["runtime"].get(part).is_some_and(|v| !v.is_object()) {
             return Err(fail("invalid_profile_transport"));
         }
+    }
+    // Opt in only from a trusted local profile. A narrower operator-supplied
+    // catalog always wins over labels recovered from a legacy snapshot.
+    if cfg["restoreSessionModels"] == true {
+        let selections = cfg["config"]["legacyImport"]["startup"]["modelSelections"].clone();
+        let entries = selections
+            .as_object()
+            .ok_or_else(|| fail("legacy_model_choices_missing"))?;
+        for (field, prop) in [
+            ("allowedModels", "model"),
+            ("allowedEfforts", "reasoningEffort"),
+        ] {
+            if cfg["config"].get(field).is_none() {
+                let values = entries
+                    .values()
+                    .filter_map(|v| v[prop].as_str())
+                    .collect::<std::collections::BTreeSet<_>>();
+                cfg["config"][field] = json!(values);
+            }
+        }
+        cfg["config"]["initialSessionModels"] = selections;
     }
     if cfg["runtime"]["synthetic"] != true
         && (cfg["runtime"]["synthetic"] != false

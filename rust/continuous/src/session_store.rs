@@ -13,6 +13,11 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
     ) WITHOUT ROWID",
         [],
     )?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS model_resume_v1 (
+        scope TEXT PRIMARY KEY, signature INTEGER NOT NULL, conversation TEXT NOT NULL
+    ) WITHOUT ROWID",
+    )?;
     Ok(())
 }
 
@@ -400,6 +405,7 @@ pub(crate) fn apply_wake(st: &mut Value, wake: &Value) {
 
 pub(crate) fn remove(db: &Connection, key: &str) -> Result<()> {
     check_key(key)?;
+    db.execute("DELETE FROM model_resume_v1 WHERE scope=?1", [key])?;
     db.execute("DELETE FROM session_state_v1 WHERE scope=?1", [key])?;
     Ok(())
 }

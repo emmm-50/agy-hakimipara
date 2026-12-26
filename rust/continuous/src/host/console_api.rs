@@ -295,6 +295,7 @@ impl Host {
             self.sessions
                 .reset_scopes(&keys)
                 .map_err(|_| "history_failed")?;
+            out.retired.extend(keys.iter().cloned());
             for event in cancelled {
                 out.effect(
                     event,
@@ -460,6 +461,7 @@ impl Host {
             let prior = self.sessions.flight(&key).map(|f| f.id().to_owned());
             let mut reply = self.call(projected, db)?;
             if reply.value["reset"] == true && path == "/api/session/reset" {
+                out.retired.push(key.clone());
                 self.instructions.remove(&key);
                 self.prepared.remove(&key);
                 self.keys.retain(|k| k != &key);
