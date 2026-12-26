@@ -378,3 +378,33 @@ JSONL
 子进程验证复用仓库原有的冷启动及常驻离线 CLI 夹具，涵盖续聊、同键复用、跨键隔离、用量累计差分、超时和取消。回环验收覆盖三种消息模式、HTTP、模型及管理 MCP、SSE、权限变化和回执。没有启动真实 AGY、接入真实 QQ 或切换生产后端。本轮没有验证真实账号登录、外部站点扩展、语音或图像生成、任意插件及全站设置迁移。版本 `f5f1559` 的离线路径对照和合成回环结果见 [2026-12-26 实测报告](../perf/2026-12-26.md)，附 [A/B/C 数据](../perf/2026-12-26-abc.csv) 和 [运行时回环数据](../perf/2026-12-26-runtime.csv)。
 
 日常功能版 `ac0aef4` 的四类负载和本机回环见 [同口径复测](../perf/2026-12-26-final.md)，附 [A/B/C 数据](../perf/2026-12-26-final-abc.csv) 和 [运行时回环数据](../perf/2026-12-26-final-runtime.csv)。两轮均使用合成消息和离线模型夹具。
+
+## 自用网页、语音与图片服务
+
+仅由 `--runtime` 的首行 `runtime.services` 启用。省略时不创建目录、不注册这些工具、不发起网络请求。仍使用合成环境，模型和消息端继续按前文显式配置。下例只允许本地语音库、试听和形象图管理，不配置模型和消息端。写入归属为本副本的 `.local-rust/services/demo/`。
+
+```jsonl
+{"op":"init","config":{"policy":{"selfUserId":"20001","allow":{"private":["40001"]}},"permissions":{"canUseConsole":true,"canManageVoice":true,"canManageImages":true}},"runtime":{"synthetic":true,"services":{"enabled":true,"profile":"demo","voice":{"tts":{"engine":"system"}}}}}
+{"op":"console","request":{"method":"POST","path":"/api/voice/tts/preview","body":{"text":"这是本地试听。","config":{"engine":"system"}}}}
+```
+
+请求由后台工作线程执行。HTTP 和两类 MCP 会等待结果，直接走 JSONL 时读取 `service_result` 事件，按顺序逐条发送请求。试听返回 `audioBase64`，仅供操作者使用。系统语音通过独立的 eSpeak NG 子进程合成 WAV，不使用扬声器。采样、时长探测和转码使用系统 ffprobe、ffmpeg。
+
+| 功能 | 模型工具 | config.permissions | 启动限制 |
+|---|---|---|---|
+| 查网页、搜图 | web_search、web_image_search | canSearchWeb | online |
+| 取网页 | web_fetch | canFetchWeb | online |
+| 发送公网图片 | qq_send_web_image | canSendWebImage | online |
+| 朗读、查库、发库内语音 | qq_speak、qq_list_voices、qq_send_voice | canSendVoice | 朗读用 voice.tts.enabled，库工具用 voice.enabled |
+| 听可见消息 | qq_get_message_audio | canReadAudio | 可见的近期或未读消息，下载还需 online 和 voice.online |
+| 读取、发送形象图 | qq_get_self_image、qq_send_self_image | canGetSelfImage、canSendSelfImage | 默认用副本内置图 |
+| 发送已生成的图片 | qq_send_generated_image | canSendGeneratedImage | 仅当前模型会话的隔离工作区及其生成目录 |
+| 生图和改图后发送 | qq_codex_generate_image | canGenerateImage | online、imagegen.enabled 和显式 imagegen.codexBin，引用图另需 canReadImages |
+
+表中启动限制均相对 `runtime.services`。profile 只接受 1 到 64 位 ASCII 字母、数字、下划线和连字符。服务开关和路径只在启动时指定。模型权限还受当前会话、回合开始时的授权和工具开关共同限制。发消息还需 `canSendMessage`、`config.send.auditAllowed`、可用的隔离消息端和发送额度。消息端拒绝或回执不明都不能报成功。语音 `verified` 仅在回读到对应消息的 record 段时为真。收听返回 MCP 音频块和可取得的转写，未解码的 SILK 只能使用转写。文字兜底只用于允许降级的合成失败或平台明确拒绝，不会在投递状态未知时重发。
+
+管理端使用相同的控制台鉴权。另授予 `canManageVoice` 可列出 profile 下的 audio/、试发或 dryRun、保存和试听 TTS。已有的 `/api/voice/list`、`/api/voice/send`、`/api/voice/tts/config`、`/api/voice/tts/preview` 和功能面板中的 TTS 开关共用同一份设置。语音配置落在权限 0600 的 tts.json，API 返回脱敏配置。另授予 `canManageImages` 可通过 GET/POST /api/self-image 获取或替换形象图，POST /api/self-image/delete 恢复内置图。模型拿不到管理接口。
+
+`online` 缺省关闭。网页工具只取公网 IPv4 的 80、443、8080、8443 端口，每次跳转重新解析检查。搜索支持 Bing 和配置的 DeepSeek，`web.provider` 可选 bing、deepseek 或 auto，不从环境或用户目录找密钥。MCP 将站外文本标为不可信并限长。在线语音另需 `voice.online`，回环合成地址要与可信启动值一致，Edge 需要单独可用的 edge-tts 程序。生图以只读参数启动受信任的命令行程序，使用 profile 内独立的 imagegen-codex 目录，校验会话来源、文件稳定性、尺寸和 PNG 结构再发送。该目录不继承真实登录。不要在合成环境填入真实凭据。
+
+本次自用范围排除 B 站、抖音、跑团、求真和通用插件加载。保留既有内置表情的查询、读取和发送。默认 Node 路径及原前端资源不变。

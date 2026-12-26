@@ -1,14 +1,23 @@
 //! No inherited proxy, cookie jar or redirects. Pin the checked address for
 //! the connection while preserving the original TLS host and certificate.
-use curl::easy::{Easy, List};
 use std::{
     cell::RefCell,
-    net::{Ipv4Addr, ToSocketAddrs},
+    io::Read,
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::Duration,
+};
+use ureq::{
+    config::{Config, IpFamily},
+    http::{Request, Uri},
+    unversioned::{
+        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+        transport::{DefaultConnector, NextTimeout},
+    },
+    Agent,
 };
 thread_local! {static STOP:RefCell<Option<Arc<AtomicBool>>>=const {RefCell::new(None)};}
 pub fn set_cancel(flag: Arc<AtomicBool>) {
@@ -40,6 +49,33 @@ fn public(ip: Ipv4Addr) -> bool {
                 | [198, 18 | 19, ..]
         )
 }
+#[derive(Debug)]
+struct Destination {
+    local: bool,
+}
+impl Resolver for Destination {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addrs = DefaultResolver::default().resolve(uri, config, timeout)?;
+        if cancelled()
+            || addrs.iter().any(|addr| match addr {
+                SocketAddr::V4(v) if self.local => {
+                    *v.ip() != Ipv4Addr::LOCALHOST || v.port() < 1024 || v.port() == 3120
+                }
+                SocketAddr::V4(v) => !public(*v.ip()),
+                _ => true,
+            })
+        {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(addrs)
+    }
+}
+
 pub fn public_request(
     url: &str,
     method: &str,
@@ -86,9 +122,8 @@ fn transfer(
         Some((h, p)) => (h, p.parse::<u16>().map_err(|_| bad)?),
         None => (authority, default),
     };
-    let ip = if provider && host == "127.0.0.1" && port >= 1024 && port != 3120 {
-        Ipv4Addr::LOCALHOST
-    } else {
+    let local = provider && host == "127.0.0.1" && port >= 1024 && port != 3120;
+    if !local {
         if (provider && port != default || !provider && !matches!(port, 80 | 443 | 8080 | 8443))
             || (provider && scheme != "https")
             || !host.contains('.')
@@ -101,19 +136,10 @@ fn transfer(
         {
             return Err(bad.into());
         }
-        let mut addrs = (host, port)
-            .to_socket_addrs()
-            .map_err(|_| "service_dns_failed")?
-            .filter_map(|a| match a.ip() {
-                std::net::IpAddr::V4(ip) => Some(ip),
-                _ => None,
-            });
-        let first = addrs.next().ok_or("service_dns_failed")?;
-        if !public(first) || addrs.any(|a| !public(a)) {
+        if host.parse::<Ipv4Addr>().is_ok_and(|ip| !public(ip)) {
             return Err("non_public_address".into());
         }
-        first
-    };
+    }
     if !matches!(method, "GET" | "POST" | "HEAD")
         || headers.iter().any(|(k, v)| {
             k.is_empty()
@@ -127,75 +153,58 @@ fn transfer(
     {
         return Err("invalid_service_request".into());
     }
-    let mut result = Response {
-        status: 0,
-        headers: vec![],
-        body: vec![],
-    };
-    let mut header_size = 0;
-    let mut overflow = false;
-    let mut h = Easy::new();
-    let run = (|| -> Result<u32, curl::Error> {
-        h.url(url)?;
-        h.proxy("")?;
-        h.follow_location(false)?;
-        h.connect_timeout(Duration::from_secs(8))?;
-        h.timeout(Duration::from_secs(timeout_secs.clamp(1, 180)))?;
-        h.accept_encoding("")?;
-        let mut destination = List::new();
-        destination.append(&format!("::{ip}:{port}"))?;
-        h.connect_to(destination)?;
-        let mut list = List::new();
-        for (k, v) in headers {
-            list.append(&format!("{k}: {v}"))?;
-        }
-        h.http_headers(list)?;
-        if method == "POST" {
-            h.post(true)?;
-            h.post_fields_copy(body)?
-        } else if method == "HEAD" {
-            h.nobody(true)?
-        }
-        h.progress(true)?;
-        {
-            let mut t = h.transfer();
-            t.progress_function(|_, _, _, _| !cancelled())?;
-            t.header_function(|line| {
-                header_size += line.len();
-                if header_size > 65536 {
-                    return false;
-                }
-                if line.starts_with(b"HTTP/") {
-                    result.headers.clear()
-                } else if let Some((k, v)) = String::from_utf8_lossy(line).split_once(':') {
-                    result
-                        .headers
-                        .push((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
-                }
-                true
-            })?;
-            t.write_function(|chunk| {
-                if result.body.len() + chunk.len() > limit.min(64 * 1024 * 1024) {
-                    overflow = true;
-                    return Ok(0);
-                }
-                result.body.extend_from_slice(chunk);
-                Ok(chunk.len())
-            })?;
-            t.perform()?;
-        }
-        h.response_code()
-    })();
-    result.status = run.map_err(|e| {
+    let config = Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .ip_family(IpFamily::Ipv4Only)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(timeout_secs.clamp(1, 180))))
+        .timeout_resolve(Some(Duration::from_secs(5)))
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .build();
+    let agent = Agent::with_parts(config, DefaultConnector::default(), Destination { local });
+    let mut req = Request::builder().uri(url).method(method);
+    for (k, v) in headers {
+        req = req.header(*k, *v)
+    }
+    let mut response = if method == "POST" {
+        agent.run(req.body(body).map_err(|_| "invalid_service_request")?)
+    } else {
+        agent.run(req.body(()).map_err(|_| "invalid_service_request")?)
+    }
+    .map_err(|e| match e {
+        _ if cancelled() => "cancelled",
+        ureq::Error::Timeout(_) => "service_timeout",
+        ureq::Error::HostNotFound => "service_address_unavailable",
+        _ => "service_transport_failed",
+    })?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| Some((k.as_str().into(), v.to_str().ok()?.into())))
+        .collect();
+    let mut reader = response.body_mut().as_reader();
+    let mut chunk = [0; 16384];
+    let mut bytes = Vec::new();
+    loop {
         if cancelled() {
-            "cancelled"
-        } else if overflow || header_size > 65536 {
-            "service_response_too_large"
-        } else if e.is_operation_timedout() {
-            "service_timeout"
-        } else {
-            "service_transport_failed"
+            return Err("cancelled".into());
         }
-    })? as u16;
-    Ok(result)
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|_| "service_transport_failed")?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len() + n > limit.min(64 * 1024 * 1024) {
+            return Err("service_response_too_large".into());
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    Ok(Response {
+        status,
+        headers,
+        body: bytes,
+    })
 }
