@@ -54,7 +54,7 @@ impl Platform {
     }
 }
 
-fn fetch(owner: &Shared, cancel: &Cancel, action: &str, params: Value) -> Result<Value> {
+pub(super) fn fetch(owner: &Shared, cancel: &Cancel, action: &str, params: Value) -> Result<Value> {
     match request(owner, cancel, action, params) {
         Receipt::Accepted(mut data) => {
             if let Some(token) = owner
@@ -75,13 +75,13 @@ fn fetch(owner: &Shared, cancel: &Cancel, action: &str, params: Value) -> Result
     }
 }
 
-fn number(v: &Value) -> Option<i64> {
+pub(super) fn number(v: &Value) -> Option<i64> {
     v.as_i64()
         .or_else(|| v.as_str()?.parse().ok())
         .filter(|n| *n != 0 && n.unsigned_abs() <= 9_007_199_254_740_991)
 }
 
-fn clean(raw: &str, max: usize) -> String {
+pub(super) fn clean(raw: &str, max: usize) -> String {
     if sensitive_text(raw)
         || raw.contains("://")
         || raw.contains("data:image/")
@@ -429,10 +429,10 @@ pub(super) fn read(owner: &Shared, cancel: &Cancel, plan: &Value) -> Result<Valu
 }
 
 #[derive(Clone)]
-pub(crate) struct MediaReader(Arc<Shared>);
+pub(crate) struct MediaReader(pub(super) Arc<Shared>, pub(super) Value);
 impl Platform {
     pub(crate) fn reader(&self) -> MediaReader {
-        MediaReader(self.shared.clone())
+        MediaReader(self.shared.clone(), self.info["mode"].clone())
     }
 }
 impl MediaReader {

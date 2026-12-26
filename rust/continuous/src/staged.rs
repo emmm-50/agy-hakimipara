@@ -282,6 +282,8 @@ fn prepare(
         "canSearchWeb",
         "canFetchWeb",
         "canReadAudio",
+        "canReadSlang",
+        "canSubmitSlang",
         "canReadVideo",
         "canReportFeedback",
         "canUseReminders",

@@ -75,29 +75,33 @@ fn image_path(raw: &str) -> Result<PathBuf> {
         .map_err(|_| "invalid_image_uri")
 }
 
-pub(crate) fn local(home: &Path, body: &Value) -> Result<Value> {
+pub(crate) fn local((home, identity): &(PathBuf, PathBuf), body: &Value) -> Result<Value> {
     let path = image_path(body["imagePath"].as_str().unwrap_or("").trim())?;
-    let relative = if path.is_absolute() {
-        path.strip_prefix(home)
-            .map_err(|_| "image_path_denied")?
-            .to_owned()
-    } else if path.starts_with("cat-workspace") || path.starts_with(".gemini/antigravity-cli/brain")
-    {
-        path
+    // The scratch workspace expires with the worker, while the optional
+    // persistent brain always belongs to this profile and conversation.
+    let workspace = Path::new("cat-workspace");
+    let brain = Path::new(".gemini/antigravity-cli/brain");
+    let (base, relative) = if path.is_absolute() {
+        if path.starts_with(home.join(workspace)) {
+            (home, path.strip_prefix(home).unwrap().to_owned())
+        } else if path.starts_with(identity.join(brain)) {
+            (identity, path.strip_prefix(identity).unwrap().to_owned())
+        } else {
+            return Err("image_path_denied");
+        }
+    } else if path.starts_with(brain) {
+        (identity, path)
+    } else if path.starts_with(workspace) {
+        (home, path)
     } else {
-        Path::new("cat-workspace").join(path)
+        (home, workspace.join(path))
     };
-    if !relative.starts_with("cat-workspace")
-        && !relative.starts_with(".gemini/antigravity-cli/brain")
-    {
-        return Err("image_path_denied");
-    }
     let ext = relative
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let bytes = read(home, &relative)?;
+    let bytes = read(base, &relative)?;
     let mime = mime(&bytes)?;
     if !matches!(
         (ext.as_str(), mime),

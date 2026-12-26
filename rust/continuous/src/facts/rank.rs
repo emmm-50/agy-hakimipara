@@ -2,7 +2,7 @@ use super::text;
 use hakimi_bm25::{
     fusion::{fuse_rrf_and_mmr, memory_decay, Candidate},
     rank_by_bm25,
-    semantic::{cosine_similarity, local_features},
+    semantic::cosine_similarity,
     tokenize_multilingual, Options,
 };
 use rusqlite::{Connection, Result};
@@ -58,28 +58,14 @@ fn transient(s: &str) -> bool {
         .any(|w| s.contains(*w))
 }
 
-fn vector(s: &str) -> Vec<f64> {
-    let mut v = local_features(
-        &s.to_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
-        256,
-    );
-    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if norm > 0. {
-        for x in &mut v {
-            *x = (*x / norm * 1e6).round() / 1e6;
-        }
-    }
-    v
-}
+use crate::memory_care::vector;
 
 struct Fact {
     row: Value,
     decay: f64,
     own: bool,
     lexical: bool,
+    embedding: Option<Vec<f64>>,
 }
 
 impl Fact {
@@ -151,7 +137,10 @@ fn ranked(rows: &[Fact], query: &str, limit: usize, opts: &Value) -> Vec<usize> 
         if !r.own && !hits.contains(&i) {
             continue;
         }
-        scores[i] = cosine_similarity(&q, &vector(r.content()));
+        scores[i] = match &r.embedding {
+            Some(v) => cosine_similarity(&q, v),
+            None => cosine_similarity(&q, &vector(r.content())),
+        };
         if scores[i] > 0.05 && !pool.contains(&i) {
             pool.push(i);
         }
@@ -205,6 +194,11 @@ pub(super) fn recall(
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
     let local = opts["localVector"] == true && !query.is_empty();
+    let payload = if local && db.table_exists(None, "session_vectors_v1")? {
+        "(SELECT payload FROM session_vectors_v1 v WHERE v.id=session_facts_v1.id AND v.scope=?1 AND length(v.payload)=2048)"
+    } else {
+        "NULL"
+    };
     for keyword in [true, false] {
         if keyword && words.is_empty() {
             continue;
@@ -221,7 +215,7 @@ pub(super) fn recall(
         };
         let count = if !keyword && local { 150 } else { 60 };
         let mut stmt = db.prepare(&format!(
-            "SELECT id,owner_uid,kind,category,content,importance,hits,created_at,updated_at
+            "SELECT id,owner_uid,kind,category,content,importance,hits,created_at,updated_at,{payload}
             FROM session_facts_v1 WHERE scope=?1 AND archived=0 AND ({condition})
             ORDER BY importance DESC,updated_at DESC LIMIT {count}"
         ))?;
@@ -265,6 +259,9 @@ pub(super) fn recall(
                 decay,
                 own,
                 lexical: index <= 60,
+                embedding: r
+                    .get::<_, Option<Vec<u8>>>(9)?
+                    .and_then(crate::memory_care::cached_vector),
             });
         }
     }

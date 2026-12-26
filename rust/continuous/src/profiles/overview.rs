@@ -36,6 +36,7 @@ fn detail(db: &Connection, input: &Value, key: &str, user: &str) -> Result<Value
         return Ok(json!({"ok":false,"error":"missing_target"}));
     }
     let mut out = json!({"ok":true,"profile":load(db,key,user)?,"affectionLogs":affection::logs(db,key,user,30)?["logs"]});
+    out["relations"] = crate::memory_care::relations(db, key, user)?;
     if input["canRecallFacts"] == true {
         crate::facts::init(db)?;
         let name = if key.starts_with("private:") {

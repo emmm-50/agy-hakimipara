@@ -1,12 +1,14 @@
 mod guard;
 mod http_console;
 mod imagegen;
+mod legacy_config;
 mod mcp;
 mod platform;
 mod realtime;
 mod runtime;
 mod service_http;
 mod service_tools;
+mod standalone;
 mod voice;
 mod web;
 use std::io::{self, BufRead, Write};
@@ -15,6 +17,9 @@ use std::panic;
 fn main() -> io::Result<()> {
     // A panic message may contain private text. Report only the per-line error.
     panic::set_hook(Box::new(|_| {}));
+    if let Some(result) = standalone::command() {
+        return result;
+    }
     let mut args = std::env::args_os().skip(1);
     let mut sessions = None;
     let mut runtime_mode = false;
@@ -25,6 +30,10 @@ fn main() -> io::Result<()> {
     let mut realtime = false;
     let invalid = || io::Error::other("invalid arguments");
     while let Some(arg) = args.next() {
+        if arg == "--managed" && !opts.managed {
+            opts.managed = true;
+            continue;
+        }
         if arg == "--voice-system" && std::env::args_os().len() == 2 {
             return voice::system_worker();
         }
@@ -40,7 +49,10 @@ fn main() -> io::Result<()> {
             };
         } else if arg == "--model-bin" && opts.binary.is_none() {
             opts.binary = Some(args.next().ok_or_else(invalid)?.into());
-        } else if arg == "--model-script" && opts.script.is_none() {
+        } else if arg == "--model-script"
+            && cfg!(feature = "node-fixtures")
+            && opts.script.is_none()
+        {
             opts.script = Some(args.next().ok_or_else(invalid)?.into());
         } else if arg == "--onebot-auth-file" && opts.auth.is_none() {
             opts.auth = Some(args.next().ok_or_else(invalid)?.into());

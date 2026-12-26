@@ -43,7 +43,7 @@ fn html() -> Option<String> {
         .replace("${getBridgePort()}", "0")
         .replace("${extAppsIife}", &iife);
     let mut page = assets::PAGE.replacen("<head>", &format!("<head>\n{adapter}"), 1);
-    for (path, script) in assets::VIEWS {
+    for (path, script) in assets::VIEWS.iter() {
         let tag = format!(r#"<script src="{path}"></script>"#);
         page = page.replacen(
             &tag,
@@ -92,6 +92,7 @@ pub(super) fn read(params: &Value) -> Option<Value> {
 }
 pub(super) fn list() -> Value {
     let mut list = json!({"tools":[
+        {"name":"onebot_status","description":"只读查看本网关连接和账号状态","inputSchema":{"type":"object","additionalProperties":false,"properties":{}}},
         {"name":"open_qq_cat_console","title":"QQ 控制台","description":"打开本地控制台",
         "inputSchema":{"type":"object","properties":{"page":{"type":"string"}},"additionalProperties":false},
         "_meta":{"ui":{"resourceUri":URIS[1],"visibility":["model","app"]},
@@ -107,6 +108,18 @@ pub(super) fn list() -> Value {
     list
 }
 pub(super) fn call(handle: &Handle, name: &str, args: &Value) -> Option<Value> {
+    if name == "onebot_status" {
+        let (_, data) = api::dispatch(handle, "GET", "/api/status", json!({}), json!({}));
+        let v: Value = serde_json::from_str(&data).ok()?;
+        let value = if v["ok"] == true {
+            json!({"reachable":v["onebot"]["connected"]==true,"online":v["onebot"]["accountOnline"],"mode":v["onebot"]["mode"],"health":v["onebot"]})
+        } else {
+            v
+        };
+        return Some(
+            json!({"isError":value.get("error").is_some(),"content":[{"type":"text","text":value.to_string()}]}),
+        );
+    }
     if name.starts_with("desktop_hakimi_memory_") {
         return memory::call(handle, name, args);
     }

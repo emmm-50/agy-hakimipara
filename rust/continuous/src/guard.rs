@@ -140,3 +140,53 @@ pub(crate) fn run(path: &Path) -> io::Result<()> {
         .unwrap_or_else(|| json!({"decision":"deny","reason":"当前会话未授权该工具。"}));
     writeln!(io::stdout().lock(), "{decision}")
 }
+
+/// Desktop sessions have no implicit authority over a bot conversation.
+/// The model workspace has its own per-turn hook and private socket.
+pub(crate) fn client() -> io::Result<()> {
+    let mut raw = Vec::new();
+    io::stdin().take(LIMIT + 1).read_to_end(&mut raw)?;
+    let v: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let workspace = |p: &Value| {
+        p.as_str().is_some_and(|p| {
+            p.replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+                .ends_with("/cat-workspace")
+        })
+    };
+    let cat = workspace(&v["cwd"])
+        || v["workspacePaths"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(workspace))
+        || v["lastUserInput"]
+            .as_str()
+            .is_some_and(|s| s.trim_start().starts_with("<!-- qq-cat-sandbox -->"));
+    if cat {
+        let path = v["cwd"].as_str().map(Path::new).filter(|p| {
+            p.ends_with("cat-workspace")
+                && p.starts_with(crate::runtime::root())
+                && p.canonicalize().ok().as_deref() == Some(*p)
+        });
+        let decision = path
+            .and_then(|ws| {
+                let file = ws.join(".agents/plugins/qq-cat-runtime/mcp_config.json");
+                let config: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+                let endpoint = Path::new(config["mcpServers"]["onebot"]["args"][1].as_str()?);
+                if !endpoint.starts_with(ws.parent()?.parent()?) {
+                    return None;
+                }
+                allowed(endpoint, &v)
+            })
+            .unwrap_or_else(|| json!({"decision":"deny","reason":"未绑定当前隔离会话。"}));
+        return writeln!(io::stdout().lock(), "{decision}");
+    }
+    let decision = match v["toolCall"]["name"].as_str() {
+        Some(
+            "read_file" | "view_file" | "list_dir" | "find_by_name" | "grep_search"
+            | "ask_question" | "update_focus" | "update_steps",
+        ) => "allow",
+        _ => "ask",
+    };
+    writeln!(io::stdout().lock(), "{}", json!({"decision":decision}))
+}

@@ -5,6 +5,16 @@ use serde_json::{json, Value};
 
 const TOOLS: &[(&str, &str, &str)] = &[
     (
+        "qq_slang_query",
+        "canReadSlang",
+        "查询本会话和全局已确认的黑话。",
+    ),
+    (
+        "qq_slang_submit",
+        "canSubmitSlang",
+        "提交本会话词条供审核。",
+    ),
+    (
         "qq_shared_memory_list",
         "canReadSharedMemory",
         "按关键词查共享记忆，主人私聊可见私密层，群聊仅可见公开层。",
@@ -228,6 +238,8 @@ fn schema(name: &str) -> Value {
     let seq = json!({"type":"integer","minimum":0,"maximum":9007199254740991_i64});
     let category = json!({"enum":["activeTopic","pendingThought","memberImpression"]});
     let (mut fields, required): (Value, &[&str]) = match name {
+        "qq_slang_query" => (json!({"q":string}), &[]),
+        "qq_slang_submit" => (json!({"content":string,"context":string}), &["content"]),
         "qq_shared_memory_list" => (json!({"keyword":string}), &[]),
         "qq_shared_memory_add" => (
             json!({"content":{"type":"string","minLength":1,"maxLength":360},

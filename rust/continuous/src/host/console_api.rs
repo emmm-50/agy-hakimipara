@@ -22,7 +22,7 @@ impl Host {
             || self.config["policy"]["socialV2"]["paused"] == true)
             .into();
     }
-    fn console_input(&self, key: &str, req: &Value) -> Result<Value> {
+    pub(super) fn console_input(&self, key: &str, req: &Value) -> Result<Value> {
         let mut input = self.request(key, "console");
         if key.is_empty() {
             for (flag, name) in [
@@ -72,7 +72,9 @@ impl Host {
                 let Some(v) = group.get(name).filter(|v| !v.is_null() && **v != "") else {
                     continue;
                 };
-                let candidate = if name == "groupId" {
+                let candidate = if name == "groupId" && v == "private" {
+                    format!("private:{}", crate::js::js_to_string(&group["userId"]))
+                } else if name == "groupId" {
                     format!("group:{}", crate::js::js_to_string(v))
                 } else {
                     v.as_str().ok_or("invalid_key")?.into()
@@ -108,7 +110,41 @@ impl Host {
                 }
             }
         }
-        let (method, path, _) = console::params(&input)?;
+        let (method, path, args) = console::params(&input)?;
+        if super::care::handles(path) {
+            let store = self
+                .sessions
+                .persistent_db()
+                .or(db)
+                .ok_or("history_disabled")?;
+            return Ok(self
+                .care(store, &cmd, &input, method, path, args)?
+                .to_string());
+        }
+        if path == "/api/slang"
+            || path.starts_with("/api/slang/")
+            || path == "/api/group-styles"
+            || path.starts_with("/api/group-styles/")
+        {
+            let store = self
+                .sessions
+                .persistent_db()
+                .or(db)
+                .ok_or("history_disabled")?;
+            let mut result = crate::lexicon::handle(store, &input, path, method, args)
+                .map_err(|_| "lexicon_store_failed")?;
+            if key.is_empty() && path == "/api/group-styles" && result["ok"] == true {
+                result["groups"] = self
+                    .overview_keys(&cmd)
+                    .iter()
+                    .filter_map(|k| {
+                        k.strip_prefix("group:")
+                            .map(|id| json!({"key":k,"id":id,"label":k,"displayName":id}))
+                    })
+                    .collect();
+            }
+            return Ok(result.to_string());
+        }
         let read = method == "GET";
         let post = method == "POST";
         let path = path.to_owned();

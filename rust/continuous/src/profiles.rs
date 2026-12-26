@@ -27,7 +27,7 @@ pub(crate) fn permission(op: &str) -> Option<&'static str> {
     })
 }
 
-fn init(db: &Connection) -> Result<()> {
+pub(crate) fn init(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS profile_details_v1(
         scope TEXT NOT NULL,user_id TEXT NOT NULL,details TEXT NOT NULL,
         PRIMARY KEY(scope,user_id)) WITHOUT ROWID;

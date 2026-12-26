@@ -124,7 +124,12 @@ fn project(v: &Value) -> Option<Value> {
 }
 
 pub(super) enum Line {
-    Record(Value, Option<String>),
+    Record {
+        payload: Option<Value>,
+        conversation: Option<String>,
+        thinking_chars: usize,
+        reset_thinking: bool,
+    },
     Closed,
     Failed(&'static str),
 }
@@ -144,12 +149,42 @@ fn read(stdout: impl std::io::Read, handle: Handle, serial: u64) {
             }
         }
         let Ok(v) = serde_json::from_slice::<Value>(&data) else {
+            data.fill(0);
             continue;
         };
-        if let Some(row) = project(&v) {
-            if !handle.emit(Event::Model(serial, Line::Record(row, conversation(&v)))) {
-                return;
-            }
+        // Guard every step_update, even types excluded from CLI replay.
+        // Only the UTF-16 count and the reset signal cross the reader boundary.
+        let (thinking_chars, reset_thinking) = if v["event"] == "step_update" {
+            let step = &v["step_update"];
+            let chars = step["thinking_delta"]
+                .as_str()
+                .map_or(0, |s| s.encode_utf16().count());
+            let reset = step["text_delta"].as_str().is_some_and(|s| !s.is_empty())
+                || step["step_type"] == "tool"
+                    && step["state"].as_str().is_some_and(|state| {
+                        ["ACTIVE", "DONE", "ERROR"]
+                            .iter()
+                            .any(|v| state.eq_ignore_ascii_case(v))
+                    });
+            (chars, reset)
+        } else {
+            (0, false)
+        };
+        let payload = project(&v);
+        let conversation = conversation(&v);
+        drop(v);
+        data.fill(0);
+        if payload.is_none() && thinking_chars == 0 && !reset_thinking {
+            continue;
+        }
+        let line = Line::Record {
+            payload,
+            conversation,
+            thinking_chars,
+            reset_thinking,
+        };
+        if !handle.emit(Event::Model(serial, line)) {
+            return;
         }
     }
     handle.emit(Event::Model(serial, Line::Closed));
@@ -161,6 +196,8 @@ struct Worker {
     turn: Option<String>,
     deadline: Instant,
     wall: Instant,
+    thinking_until: Option<Instant>,
+    thinking_chars: usize,
     writer: Option<SyncSender<String>>,
     bridge: Option<Bridge>,
     previous: Value,
@@ -168,6 +205,17 @@ struct Worker {
     closed: bool,
     error: std::sync::Arc<std::sync::Mutex<&'static str>>,
 }
+impl Worker {
+    fn reset_thinking(&mut self) {
+        self.thinking_until = None;
+        self.thinking_chars = 0;
+    }
+    fn next_deadline(&self) -> Instant {
+        self.thinking_until
+            .map_or(self.deadline, |d| self.deadline.min(d))
+    }
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         if let Some(b) = &self.bridge {
@@ -185,6 +233,7 @@ impl Drop for Worker {
 pub(super) struct Pool {
     binary: PathBuf,
     script: Option<PathBuf>,
+    persistent_home: bool,
     dir: PathBuf,
     workers: HashMap<String, Worker>,
     conversations: HashMap<String, String>,
@@ -195,6 +244,8 @@ pub(super) struct Pool {
     stream: bool,
     mcp: bool,
     timeout: Duration,
+    max_thinking: Duration,
+    max_thinking_chars: usize,
     wall: Duration,
     idle: Duration,
     max_idle: usize,
@@ -243,6 +294,7 @@ impl Pool {
         Ok(Self {
             binary: opt.binary.clone().ok_or("missing_model_binary")?,
             script: opt.script.clone(),
+            persistent_home: opt.managed && cfg["persistentHome"] == true,
             dir: dir.into(),
             workers: HashMap::new(),
             conversations: HashMap::new(),
@@ -253,6 +305,13 @@ impl Pool {
             stream: mode == "stream",
             mcp: cfg["mcp"] != false,
             timeout,
+            max_thinking: Duration::from_millis(
+                cfg["maxThinkingMs"].as_u64().unwrap_or(75_000).min(300_000),
+            ),
+            max_thinking_chars: cfg["maxThinkingChars"]
+                .as_u64()
+                .unwrap_or(5_500)
+                .min(50_000) as usize,
             wall,
             idle: Duration::from_millis(
                 cfg["warmIdleTtlMs"]
@@ -271,8 +330,23 @@ impl Pool {
             handle,
         })
     }
-    pub(super) fn home(&self, key: &str) -> Option<PathBuf> {
-        self.homes.get(key).cloned()
+    pub(super) fn binary(&self) -> &Path {
+        &self.binary
+    }
+    pub(super) fn set_stream(&mut self, stream: bool) {
+        if stream != self.stream {
+            self.workers.clear();
+            self.stream = stream
+        }
+    }
+    pub(super) fn home(&self, key: &str) -> Option<(PathBuf, PathBuf)> {
+        let work = self.homes.get(key)?.clone();
+        let identity = if self.persistent_home {
+            crate::standalone::credential_home(key).ok()?
+        } else {
+            work.clone()
+        };
+        Some((work, identity))
     }
     pub fn connected(&self) -> bool {
         self.workers.values().any(|w| !w.closed)
@@ -288,6 +362,11 @@ impl Pool {
             .entry(key.to_owned())
             .or_insert_with(|| self.dir.join(format!("h{serial:x}")))
             .clone();
+        let identity = if self.persistent_home {
+            crate::standalone::credential_home(key).map_err(|_| "invalid_model_home")?
+        } else {
+            home.clone()
+        };
         let workspace = home.join("cat-workspace");
         fs::DirBuilder::new()
             .recursive(true)
@@ -316,19 +395,22 @@ impl Pool {
             .env("PATH", "/usr/bin:/bin")
             .env("TZ", "Asia/Shanghai")
             .env("LANG", "C.UTF-8")
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
+            .env("HOME", &identity)
+            .env("USERPROFILE", &identity)
             .env("TMPDIR", &home)
-            .env("AGY_HOME", &home)
-            .env("BOT_AGY_HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("AGY_HOME", &identity)
+            .env("BOT_AGY_HOME", &identity)
+            .env("XDG_CONFIG_HOME", identity.join(".config"))
+            .env("XDG_DATA_HOME", identity.join(".local/share"))
             .env("QQ_BRIDGE_SELF_KEY", key)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(script) = &self.script {
             cmd.arg(script);
+        }
+        if self.persistent_home {
+            cmd.arg("--no-server");
         }
         if self.stream {
             cmd.args(["--input-format", "stream-json"]);
@@ -356,6 +438,8 @@ impl Pool {
             turn: Some(id.into()),
             deadline: Instant::now() + self.timeout,
             wall: Instant::now() + self.wall,
+            thinking_until: None,
+            thinking_chars: 0,
             writer: None,
             bridge,
             previous: Value::Null,
@@ -454,6 +538,7 @@ impl Pool {
         if let Some(b) = &w.bridge {
             b.bind(key, id, permissions);
         }
+        w.reset_thinking();
         w.turn = Some(id.into());
         w.deadline = Instant::now() + self.timeout;
         w.wall = Instant::now() + self.wall;
@@ -489,9 +574,10 @@ impl Pool {
             .values()
             .map(|w| {
                 if w.closed {
-                    w.deadline.min(Instant::now() + Duration::from_millis(10))
+                    w.next_deadline()
+                        .min(Instant::now() + Duration::from_millis(10))
                 } else {
-                    w.deadline
+                    w.next_deadline()
                 }
             })
             .min()
@@ -511,7 +597,7 @@ impl Pool {
             .collect();
         let now = Instant::now();
         self.workers.retain(|_, w| {
-            if w.deadline > now {
+            if w.next_deadline() > now {
                 return true;
             }
             if let Some(id) = &w.turn {
@@ -538,9 +624,36 @@ impl Pool {
         let id = w.turn.clone()?;
         let model = self.selections.get(&key)?.0.clone();
         let mut done = false;
+        let now = Instant::now();
+        // A queued result or reset cannot revive an already expired step.
+        if w.thinking_until.is_some_and(|d| now >= d) {
+            self.workers.remove(&key);
+            return Some(json!({"op":"fail","turnId":id,"kind":"failed"}));
+        }
         let event = match line {
-            Line::Record(mut record, conversation) => {
-                w.deadline = (Instant::now() + self.timeout).min(w.wall);
+            Line::Record {
+                payload,
+                conversation,
+                thinking_chars,
+                reset_thinking,
+            } => {
+                w.deadline = (now + self.timeout).min(w.wall);
+                if thinking_chars > 0 {
+                    if w.thinking_chars == 0 && !self.max_thinking.is_zero() {
+                        w.thinking_until = Some(now + self.max_thinking);
+                    }
+                    w.thinking_chars = w.thinking_chars.saturating_add(thinking_chars);
+                    // The old client checks the limit before handling text or a
+                    // tool transition from the very same update.
+                    if self.max_thinking_chars > 0 && w.thinking_chars >= self.max_thinking_chars {
+                        self.workers.remove(&key);
+                        return Some(json!({"op":"fail","turnId":id,"kind":"failed"}));
+                    }
+                }
+                if reset_thinking {
+                    w.reset_thinking()
+                }
+                let mut record = payload?;
                 if let Some(conv) = conversation {
                     self.conversations.insert(key.clone(), conv);
                 }
@@ -608,6 +721,7 @@ impl Pool {
                 b.clear();
             }
             w.turn = None;
+            w.reset_thinking();
             w.deadline = Instant::now() + self.idle;
             if !self.stream {
                 self.workers.remove(&key);

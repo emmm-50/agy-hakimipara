@@ -1,4 +1,5 @@
 //! Explicit local transports, one serialized owner of all application state.
+mod management;
 mod model;
 mod overview;
 mod resolve;
@@ -27,13 +28,14 @@ pub(crate) fn root() -> PathBuf {
 }
 #[derive(Default)]
 pub struct Options {
+    pub managed: bool,
     pub binary: Option<PathBuf>,
     pub script: Option<PathBuf>,
     pub auth: Option<PathBuf>,
 }
 impl Options {
     pub fn empty(&self) -> bool {
-        self.binary.is_none() && self.script.is_none() && self.auth.is_none()
+        !self.managed && self.binary.is_none() && self.script.is_none() && self.auth.is_none()
     }
     fn validate(&self) -> Result<()> {
         if let Some(bin) = &self.binary {
@@ -41,6 +43,7 @@ impl Options {
                 return Err("invalid_model_binary");
             }
         }
+        #[cfg(feature = "node-fixtures")]
         if let Some(script) = &self.script {
             if self.binary.as_deref() != Some(Path::new("/home/c/.local/node-v22/bin/node"))
                 || !local_file(script)
@@ -90,6 +93,7 @@ enum Event {
     Internal(Value),
     Eof,
     Invalid,
+    Gateway(u64, Value),
     Platform(Value),
     Rpc(Value, Response),
     Service(u64, Value),
@@ -124,6 +128,13 @@ struct Query {
 }
 struct Runtime<'a> {
     host: Host,
+    management_pending: HashMap<String, Response>,
+    handle: Handle,
+    managed: bool,
+    synthetic: bool,
+    gateway_cfg: Value,
+    gateway_live: Value,
+    gateway_epoch: u64,
     services: services::Services,
     db: Option<&'a Connection>,
     config: Value,
@@ -147,8 +158,14 @@ impl<'a> Runtime<'a> {
         now: i64,
     ) -> Result<Self> {
         opts.validate()?;
-        if init["op"] != "init" || init.get("now").is_some() || init["runtime"]["synthetic"] != true
-        {
+        let synthetic = init["runtime"]["synthetic"] == true;
+        let explicit_profile = opts.managed
+            && init["runtime"]["synthetic"] == false
+            && init["config"]["policy"]["selfUserId"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|id| id > 0);
+        if init["op"] != "init" || init.get("now").is_some() || !(synthetic || explicit_profile) {
             return Err("synthetic_init_required");
         }
         let mut cfg = init.as_object_mut().unwrap().remove("runtime").unwrap();
@@ -170,6 +187,9 @@ impl<'a> Runtime<'a> {
                     "timeoutMs",
                     "turnTimeoutMs",
                     "warmIdleTtlMs",
+                    "maxThinkingMs",
+                    "maxThinkingChars",
+                    "persistentHome",
                     "maxWarmProcesses",
                     "mcp",
                 ][..],
@@ -233,10 +253,15 @@ impl<'a> Runtime<'a> {
         } else {
             None
         };
+        let callback = handle.clone();
         let platform = if cfg["onebot"].is_object() {
-            Some(Platform::start(&cfg["onebot"], move |v| {
-                handle.emit(Event::Platform(v));
-            })?)
+            Some(Platform::start(
+                &cfg["onebot"],
+                &config["policy"]["selfUserId"],
+                move |v| {
+                    callback.emit(Event::Gateway(0, v));
+                },
+            )?)
         } else {
             None
         };
@@ -245,6 +270,13 @@ impl<'a> Runtime<'a> {
             "adminMcp":admin.as_ref().map(|v|json!({"path":v.path()}))}).to_string())?;
         Ok(Self {
             host,
+            handle,
+            managed: opts.managed,
+            synthetic,
+            management_pending: HashMap::new(),
+            gateway_cfg: cfg["onebot"].clone(),
+            gateway_live: cfg["onebot"].clone(),
+            gateway_epoch: 0,
             services,
             db,
             config,
@@ -265,6 +297,9 @@ impl<'a> Runtime<'a> {
         }
     }
     fn stop(&mut self, id: &str) {
+        if let Some(tx) = self.management_pending.remove(id) {
+            let _ = tx.try_send(Err("delivery_unknown"));
+        }
         self.services.cancel(id);
         self.finish_rpc(id, Err("turn_cancelled"));
         if let Some(p) = &self.platform {
@@ -332,6 +367,12 @@ impl<'a> Runtime<'a> {
         }
     }
     fn event(&mut self, event: Event, now: i64) -> Result<()> {
+        if let Event::Gateway(epoch, value) = event {
+            if epoch != self.gateway_epoch {
+                return Ok(());
+            }
+            return self.event(Event::Platform(value), now);
+        }
         let mut resolved = None;
         let (mut req, mut rpc, external) = match event {
             Event::Platform(mut v) if v["op"] == "platformQuery" => {
@@ -342,6 +383,7 @@ impl<'a> Runtime<'a> {
                 (q.request, Some(q.tx), false)
             }
             Event::Service(id, data) => return self.service_done(id, data, now),
+            Event::Input(_) if self.managed => return Err("managed_input_disabled"),
             Event::Input(v) => (v, None, true),
             Event::Rpc(v, tx) => (v, Some(tx), false),
             Event::Platform(v) | Event::Internal(v) => (v, None, false),
@@ -351,6 +393,7 @@ impl<'a> Runtime<'a> {
                 };
                 (v, None, false)
             }
+            Event::Gateway(..) => unreachable!(),
             Event::Invalid => return output(r#"{"ok":false,"error":"invalid_json"}"#),
             Event::Eof => return Ok(()),
         };
@@ -403,6 +446,31 @@ impl<'a> Runtime<'a> {
                 return Ok(());
             }
             return output(r#"{"ok":false,"error":"tool_pending"}"#);
+        }
+        if op == "console"
+            && req["request"]["path"] == "/api/restart"
+            && req["request"]["method"] == "POST"
+        {
+            let result =
+                if !self.managed || !self.host.service_console("canManageRuntime", "", false) {
+                    Err("console_denied")
+                } else if self.host.active() || self.services.working() {
+                    Err("session_busy")
+                } else {
+                    crate::standalone::restart();
+                    Ok(
+                        json!({"ok":true,"message":"已请求重启本副本，请重新获取控制台入口。"})
+                            .to_string(),
+                    )
+                };
+            if let Some(tx) = rpc {
+                let _ = tx.try_send(result);
+                return Ok(());
+            }
+            return output(&result.unwrap_or_else(|e| json!({"ok":false,"error":e}).to_string()));
+        }
+        if let Some(result) = self.manage(&req, &mut rpc, now) {
+            return result;
         }
         if services::handles(&req) {
             return self.service_request(req, rpc, now);
@@ -462,6 +530,9 @@ impl<'a> Runtime<'a> {
             Ok(out) => out,
             Err(error) => {
                 if !external && matches!(op.as_str(), "confirmSend" | "confirm") {
+                    if let Some(tx) = self.management_pending.remove(&id) {
+                        let _ = tx.try_send(Err("delivery_unknown"));
+                    }
                     self.services.cancel(&id)
                 }
                 if let Some(tx) = rpc {
@@ -482,7 +553,7 @@ impl<'a> Runtime<'a> {
             p.commit_inline(inline, &out.result);
         }
         if let (Some(request), Some(mut status)) = (view, out.console_status.take()) {
-            let config = json!({"permissions":self.config["permissions"],"policy":self.config["policy"],"__overviewKeys":self.host.overview_keys(&request)});
+            let config = json!({"synthetic":self.synthetic,"agentPreset":self.config["agentPreset"],"permissions":self.config["permissions"],"policy":self.config["policy"],"__overviewKeys":self.host.overview_keys(&request)});
             if status["ok"] == true {
                 match overview::project(
                     &request,
@@ -541,6 +612,17 @@ impl<'a> Runtime<'a> {
             }
         }
         if !external && matches!(op.as_str(), "confirmSend" | "confirm") {
+            if let Some(tx) = self.management_pending.remove(&id) {
+                let sent: Value = serde_json::from_str(&out.result).unwrap_or_default();
+                let result = if sent["sent"] == true {
+                    Ok(json!({"ok":true,"message_id":voice["messageId"]}).to_string())
+                } else if sent["deliveryUnknown"] == true {
+                    Err("delivery_unknown")
+                } else {
+                    Err("send_failed")
+                };
+                let _ = tx.try_send(result);
+            }
             self.service_receipt(&id, &out.result, voice, now)?;
         }
         if self.services.working()

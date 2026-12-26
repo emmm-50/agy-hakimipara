@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+node-fixtures = []
+
 [dependencies]
 hakimi-bm25 = { path = ".." }
 serde_json = { version = "1", features = ["preserve_order","raw_value"] }

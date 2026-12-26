@@ -36,10 +36,12 @@ pub(crate) fn params(input: &Value) -> Result<(&str, &str, &Value), &'static str
                     return Err("scope_mismatch");
                 }
             }
-            if obj
-                .get("groupId")
-                .is_some_and(|v| key.strip_prefix("group:") != Some(&crate::js::js_to_string(v)))
-            {
+            if obj.get("groupId").is_some_and(|v| {
+                key.strip_prefix("group:") != Some(&crate::js::js_to_string(v))
+                    && !(v == "private"
+                        && key.strip_prefix("private:")
+                            == Some(&crate::js::js_to_string(&obj["userId"])))
+            }) {
                 return Err("scope_mismatch");
             }
         }

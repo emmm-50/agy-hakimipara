@@ -36,35 +36,100 @@ pub(super) struct Call {
     pub reply: mpsc::SyncSender<Receipt>,
 }
 
-fn http(owner: &Shared, base: &str, action: &str, params: &Value, timeout: Duration) -> Receipt {
-    let config = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(timeout.min(Duration::from_secs(3))))
-        .build();
-    let agent = ureq::Agent::new_with_config(config);
-    let mut req = agent.post(format!("{base}/{action}"));
-    if let Some(auth) = &owner.auth {
-        req = req.header("Authorization", auth.as_str());
+// A login response is identity evidence only for a completed call. An
+// asynchronous acknowledgement cannot authorize a following operation.
+pub(super) fn login_verified(expected: u64, reply: &Value) -> bool {
+    (reply["status"] == "ok" || reply["retcode"] == 0)
+        && reply.get("status").is_none_or(|s| s == "ok")
+        && reply.get("retcode").is_none_or(|code| code == 0)
+        && account_id(&reply["data"]["user_id"]) == Some(expected)
+        && reply["data"]
+            .get("self_id")
+            .is_none_or(|id| account_id(id) == Some(expected))
+}
+
+fn http_call(
+    owner: &Shared,
+    agent: &ureq::Agent,
+    base: &str,
+    action: &str,
+    params: &Value,
+    timeout: Duration,
+) -> Option<Value> {
+    if timeout.is_zero() || owner.stopped() {
+        return None;
     }
-    let Ok(mut response) = req
+    let mut req = agent
+        .post(format!("{base}/{action}"))
+        .config()
+        .timeout_global(Some(timeout))
+        .build();
+    if let Some(auth) = &owner.auth {
+        req = req.header("Authorization", auth.as_str())
+    }
+    let mut response = req
         .header("Content-Type", "application/json")
         .send(params.to_string().as_bytes())
-    else {
-        return Receipt::Unknown;
-    };
-    if !response.status().is_success() {
-        return Receipt::Unknown;
+        .ok()?;
+    if !response.status().is_success() || !owner.header_matches(response.headers()) {
+        return None;
     }
-    let Ok(bytes) = response
+    let bytes = response
         .body_mut()
         .with_config()
         .limit(2 * 1024 * 1024)
         .read_to_vec()
-    else {
+        .ok()?;
+    let frame = serde_json::from_slice(&bytes).ok()?;
+    owner.matches_account(&frame).then_some(frame)
+}
+
+// HTTP has no registered session. Verify each fallback on the same bound
+// origin and agent, without recursively selecting a WS peer or resetting
+// the timeout. A failed check has issued no action, so must not trigger an
+// alternate delivery attempt (e.g. sending a failed forward as plain text).
+pub(super) fn http(
+    owner: &Shared,
+    cancel: &Cancel,
+    base: &str,
+    action: &str,
+    params: &Value,
+    timeout: Duration,
+) -> Receipt {
+    let cfg = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .build();
+    let agent = ureq::Agent::new_with_config(cfg);
+    let deadline = Instant::now() + timeout.min(Duration::from_secs(3));
+    let call = |name: &str, args: &Value| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || cancel.load(Ordering::Acquire) || owner.stopped() {
+            return None;
+        }
+        let limit = if name == "get_login_info" {
+            remaining.min(Duration::from_millis(1800))
+        } else {
+            remaining
+        };
+        http_call(owner, &agent, base, name, args, limit)
+    };
+    if let Some(expected) = owner.expected_id.filter(|_| action != "get_login_info") {
+        if !call("get_login_info", &json!({})).is_some_and(|v| login_verified(expected, &v)) {
+            return Receipt::Unavailable;
+        }
+    }
+    let Some(frame) = call(action, params) else {
         return Receipt::Unknown;
     };
-    serde_json::from_slice(&bytes).map_or(Receipt::Unknown, |v| receipt(&v))
+    if action == "get_login_info"
+        && owner
+            .expected_id
+            .is_some_and(|id| !login_verified(id, &frame))
+    {
+        return Receipt::Unavailable;
+    }
+    receipt(&frame)
 }
 
 pub(super) fn request(owner: &Shared, cancel: &Cancel, action: &str, params: Value) -> Receipt {
@@ -88,7 +153,7 @@ pub(super) fn request(owner: &Shared, cancel: &Cancel, action: &str, params: Val
         .and_then(|p| p.last_key_value().map(|(_, tx)| tx.clone()));
     let Some(peer) = peer else {
         return owner.http.as_ref().map_or(Receipt::Unavailable, |base| {
-            http(owner, base, action, &params, timeout)
+            http(owner, cancel, base, action, &params, timeout)
         });
     };
     let (reply, rx) = mpsc::sync_channel(1);

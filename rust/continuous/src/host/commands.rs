@@ -19,6 +19,9 @@ pub(super) struct Commands {
     seen: VecDeque<String>,
 }
 impl Commands {
+    pub fn active(&self) -> bool {
+        !self.pending.is_empty()
+    }
     pub fn busy(&self, key: &str) -> bool {
         self.pending.values().any(|p| p.key == key)
     }

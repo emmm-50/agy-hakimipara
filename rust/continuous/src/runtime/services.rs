@@ -280,7 +280,7 @@ fn run(
     cfg: &Value,
     online: bool,
     reader: Option<MediaReader>,
-    home: Option<PathBuf>,
+    home: Option<(PathBuf, PathBuf)>,
     stop: Stop,
 ) -> Answer {
     let cancel = service_http::cancelled;

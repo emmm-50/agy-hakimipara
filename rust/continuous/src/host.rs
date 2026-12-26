@@ -1,6 +1,7 @@
 //! Offline owner of the trusted envelope and fair session dispatch. No real
 //! transport, background timer, credential, or CLI process is involved.
 mod access;
+mod care;
 mod commands;
 mod console_api;
 mod feedback;
@@ -391,6 +392,10 @@ impl Host {
                 self.access = access;
                 self.settings = settings;
                 self.limit = self.settings.limit().unwrap_or(limit);
+                if let Some(store) = self.sessions.persistent_db().or(db) {
+                    crate::lexicon::seed(store, &v["config"])
+                        .map_err(|_| "lexicon_store_failed")?;
+                }
                 self.config = v["config"].take();
                 self.alarm = None;
                 self.due.clear();
@@ -410,6 +415,21 @@ impl Host {
                 req["_hostEnqueue"] = (op == "message").into();
                 let previous = self.sessions.flight(&key).map(|f| f.id().to_owned());
                 let r = self.call(req, db)?;
+                if r.value["stored"] == true
+                    && key.starts_with("group:")
+                    && self.config["permissions"]["canManageSlang"] == true
+                {
+                    if let Some(store) = self.sessions.persistent_db().or(db) {
+                        let mut input = self.request(&key, "prepare");
+                        if crate::session_policy::apply(&mut input, &mut None)
+                            && crate::lexicon::auto_extract(store, &input).is_err()
+                        {
+                            out.simple(
+                                json!({"type":"error","key":key,"error":"slang_extract_failed"}),
+                            );
+                        }
+                    }
+                }
                 self.access.record(&key, &r.value["dispatch"]);
                 if let Some(id) = previous.filter(|_| self.sessions.flight(&key).is_none()) {
                     out.effect(json!({"type":"cancelled","key":key,"turnId":id}), &r);
@@ -466,6 +486,13 @@ impl Host {
         req["turnId"] = id.clone().into();
         match op {
             "toolCall" => {
+                if matches!(
+                    v["tool"]["name"].as_str(),
+                    Some("qq_slang_query" | "qq_slang_submit")
+                ) {
+                    out.result = self.slang_tool(&key, &v, db)?.to_string();
+                    return Ok(());
+                }
                 req.as_object_mut()
                     .unwrap()
                     .retain(|k, _| crate::tool_bridge::host_field(k));
@@ -810,6 +837,9 @@ impl Host {
             }
             self.due.remove(&key);
             let mut prepare = self.request(&key, "prepare");
+            if let Some(store) = self.sessions.persistent_db().or(db) {
+                crate::lexicon::inject(store, &mut prepare).map_err(|_| "lexicon_store_failed")?;
+            }
             if let Some(job) = self.instructions.remove(&key) {
                 self.alarm = None;
                 out.due(self.now + 1);
@@ -861,6 +891,9 @@ impl Host {
 }
 
 impl Host {
+    pub fn active(&self) -> bool {
+        self.commands.active() || self.keys.iter().any(|k| self.sessions.flight(k).is_some())
+    }
     pub fn image_limit(&self) -> usize {
         self.access
             .image_limit(&self.config["policy"]["botPermissions"])

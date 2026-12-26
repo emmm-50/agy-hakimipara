@@ -2,6 +2,7 @@
 pub(crate) mod api;
 pub(crate) mod assets;
 mod live;
+mod portable;
 use crate::runtime::Handle;
 use serde_json::{json, Value};
 use std::{
@@ -197,7 +198,7 @@ impl Endpoint {
             return fail(401, "unauthorized");
         }
         if method == "GET" && matches!(path, "/" | "/index.html" | "/console.html") {
-            return ((200, assets::PAGE.into()), "text/html; charset=utf-8");
+            return ((200, (*assets::PAGE).into()), "text/html; charset=utf-8");
         }
         let body = match method.as_str() {
             "GET" => json!({}),

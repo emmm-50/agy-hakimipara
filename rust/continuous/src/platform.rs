@@ -1,5 +1,6 @@
 //! Opt-in OneBot v11 transport for isolated loopback peers. Only host-owned
 //! effects are accepted. No arbitrary action endpoint, proxy or credential discovery.
+pub(crate) mod admin;
 mod cq;
 mod delivery;
 mod health;
@@ -26,6 +27,7 @@ const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const POLL: Duration = Duration::from_millis(25);
 
 struct Shared {
+    expected_id: Option<u64>,
     stop: AtomicBool,
     emit: Box<Emit>,
     peers: Mutex<BTreeMap<u64, mpsc::SyncSender<delivery::Call>>>,
@@ -37,7 +39,36 @@ struct Shared {
     inline: Mutex<inline::Store>,
     silence_ms: u64,
 }
+fn account_id(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| {
+            let raw = value.as_str()?;
+            if raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            raw.parse().ok()
+        })
+        .filter(|id| *id > 0)
+}
+
 impl Shared {
+    fn header_matches(&self, headers: &tungstenite::http::HeaderMap) -> bool {
+        self.expected_id.is_none_or(|expected| {
+            headers
+                .get_all("x-self-id")
+                .iter()
+                .all(|h| h.to_str().ok().and_then(|v| v.parse::<u64>().ok()) == Some(expected))
+        })
+    }
+
+    fn matches_account(&self, frame: &Value) -> bool {
+        self.expected_id.is_none_or(|expected| {
+            frame
+                .get("self_id")
+                .is_none_or(|v| account_id(v) == Some(expected))
+        })
+    }
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -105,6 +136,7 @@ pub(crate) struct Platform {
 impl Platform {
     pub(crate) fn start(
         config: &Value,
+        self_id: &Value,
         emit: impl Fn(Value) + Send + Sync + 'static,
     ) -> Result<Self> {
         let cfg = config.as_object().ok_or("invalid_platform_config")?;
@@ -184,7 +216,12 @@ impl Platform {
             .map(|a| a.port())
             .or_else(|| ws.as_ref().map(|(a, _)| a.port()));
         let info = json!({"mode":mode,"host":"127.0.0.1","port":port,"reversePath":base});
+        let expected_id = account_id(self_id);
+        if expected_id.is_none() && self_id != "" {
+            return Err("invalid_self_id");
+        }
         let shared = Arc::new(Shared {
+            expected_id,
             stop: AtomicBool::new(false),
             emit: Box::new(emit),
             peers: Mutex::new(BTreeMap::new()),

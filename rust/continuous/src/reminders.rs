@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, Result};
 use serde_json::{json, Value};
 
 const TABLE: &str = "console_reminders_v1";
-fn init(db: &Connection) -> Result<()> {
+pub(crate) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS console_reminders_v1(
         scope TEXT NOT NULL, id TEXT NOT NULL UNIQUE,item TEXT NOT NULL, PRIMARY KEY(scope,id)

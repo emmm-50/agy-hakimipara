@@ -76,7 +76,9 @@ pub(super) fn project(
                 .map(Platform::public_config)
                 .unwrap_or_else(|| unavailable("platform_not_configured"))
         }
-        "/api/presets" => *status = unavailable("presets_unavailable"),
+        "/api/presets" => {
+            *status = json!({"ok":true,"presets":[{"id":"qq-chat-v2","trust":"system"},{"id":"qq-chat","trust":"system"},{"id":"standard","trust":"system"}],"current":config["agentPreset"]})
+        }
         "/api/pending" => *status = unavailable("pending_approvals_unavailable"),
         _ => return Ok(false),
     }
@@ -97,7 +99,7 @@ fn diagnostics(
     let paused = status["socialV2Paused"] == true;
     let broad = config["policy"]["allowAllWhenEmpty"] == true;
     let mut result = json!({
-        "ok":true,"readOnly":true,"synthetic":true,"passive":true,
+        "ok":true,"readOnly":true,"synthetic":config["synthetic"],"passive":true,
         "onlineUpdates":false,"modelConfigured":pool.is_some(),"modelRunning":running,
         "platform":{"configured":platform.is_some(),"connected":health["connected"],
             "accountOnline":health["accountOnline"],"good":health["good"],"degraded":health["degraded"]},

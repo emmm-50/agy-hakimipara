@@ -50,11 +50,11 @@ fn dial(owner: &Shared, addr: SocketAddrV4, url: &str) -> Option<Ws> {
             .headers_mut()
             .insert("Authorization", auth.parse().ok()?);
     }
-    let (ws, _) = finish(
+    let (ws, response) = finish(
         owner,
         tungstenite::client::client_with_config(request, stream, limits()),
     )?;
-    Some(ws)
+    owner.header_matches(response.headers()).then_some(ws)
 }
 
 pub(super) fn forward(owner: Arc<Shared>, addr: SocketAddrV4, url: &str) {
@@ -106,6 +106,9 @@ fn incoming(owner: &Shared, stream: TcpStream, base: &str) {
         if !matches!(suffix, "" | "/universal" | "/event" | "/api") {
             return Err(fail(404));
         }
+        if !owner.header_matches(headers) {
+            return Err(fail(403));
+        }
         let role = headers
             .get("x-client-role")
             .and_then(|s| s.to_str().ok())
@@ -155,10 +158,62 @@ pub(super) fn reverse(owner: Arc<Shared>, listener: TcpListener, base: String) {
     }
 }
 
-fn dispatch(owner: &Shared, events: bool, pending: &mut HashMap<String, Call>, bytes: &[u8]) {
-    let Ok(mut frame) = serde_json::from_slice::<Value>(bytes) else {
-        return;
-    };
+fn transient(e: &tungstenite::Error) -> bool {
+    matches!(e,tungstenite::Error::Io(err) if matches!(err.kind(),ErrorKind::WouldBlock|ErrorKind::TimedOut|ErrorKind::Interrupted))
+}
+
+// Before publishing a command sender, prove the account on this exact
+// socket. Never use delivery::request here: it could select an older peer
+// or HTTP. Some gateways send events immediately after the handshake.
+fn verify_socket(owner: &Shared, ws: &mut Ws, events: bool, expected: u64) -> Option<Vec<Value>> {
+    let deadline = Instant::now() + owner.timeout.min(Duration::from_millis(1800));
+    let echo = format!("ob-login-{}-{}", std::process::id(), owner.next());
+    ws.send(Message::text(
+        json!({"action":"get_login_info","params":{},"echo":echo}).to_string(),
+    ))
+    .ok()?;
+    let mut queued = Vec::new();
+    let mut remaining = 2usize * 1024 * 1024;
+    while !owner.stopped() && Instant::now() < deadline {
+        let msg = match ws.read() {
+            Ok(Message::Close(_)) => return None,
+            Ok(msg) if msg.is_text() || msg.is_binary() => msg,
+            Ok(_) => continue,
+            Err(e) if transient(&e) => continue,
+            Err(_) => return None,
+        };
+        let bytes = msg.into_data();
+        let Ok(frame) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if !owner.matches_account(&frame) {
+            return None;
+        }
+        if frame["post_type"].is_string() {
+            if events {
+                if queued.len() >= 32 {
+                    return None;
+                }
+                remaining = remaining.checked_sub(bytes.len())?;
+                queued.push(frame);
+            }
+        } else if frame["echo"] == echo {
+            return (Instant::now() < deadline && delivery::login_verified(expected, &frame))
+                .then_some(queued);
+        }
+    }
+    None
+}
+
+fn dispatch(
+    owner: &Shared,
+    events: bool,
+    pending: &mut HashMap<String, Call>,
+    mut frame: Value,
+) -> bool {
+    if !owner.matches_account(&frame) {
+        return false;
+    }
     if let Some(kind) = frame["post_type"].as_str() {
         if events {
             owner.health.lock().unwrap().observe(&frame);
@@ -169,10 +224,19 @@ fn dispatch(owner: &Shared, events: bool, pending: &mut HashMap<String, Call>, b
             (owner.emit)(json!({"op":op,"event":frame}));
         }
     } else if let Some(call) = frame["echo"].as_str().and_then(|echo| pending.remove(echo)) {
+        if call.packet["action"] == "get_login_info"
+            && owner
+                .expected_id
+                .is_some_and(|id| !delivery::login_verified(id, &frame))
+        {
+            let _ = call.reply.try_send(delivery::Receipt::Unavailable);
+            return false;
+        }
         if Instant::now() < call.deadline && !call.cancel.load(Ordering::Acquire) {
             let _ = call.reply.try_send(delivery::receipt(&frame));
         }
     }
+    true
 }
 
 // One socket owner, one pending set. A new connection cannot inherit or
@@ -187,6 +251,19 @@ fn serve(owner: &Shared, mut ws: Ws, api: bool, events: bool) {
     {
         return;
     }
+    let queued = if let Some(expected) = owner.expected_id.filter(|_| api) {
+        let Some(frames) = verify_socket(owner, &mut ws, events, expected) else {
+            owner.health.lock().unwrap().failed();
+            let _ = ws.close(None);
+            return;
+        };
+        frames
+    } else {
+        Vec::new()
+    };
+    if owner.stopped() {
+        return;
+    }
     let (tx, rx) = mpsc::sync_channel::<Call>(32);
     let id = owner.next();
     if api {
@@ -194,6 +271,10 @@ fn serve(owner: &Shared, mut ws: Ws, api: bool, events: bool) {
     }
     owner.health.lock().unwrap().opened();
     let mut pending = HashMap::<String, Call>::new();
+    for frame in queued {
+        // verify_socket has already checked the account on each event.
+        dispatch(owner, events, &mut pending, frame);
+    }
     let mut ping = Instant::now();
     let mut last = ping;
     'read: while !owner.stopped() {
@@ -225,17 +306,18 @@ fn serve(owner: &Shared, mut ws: Ws, api: bool, events: bool) {
             Ok(msg) => {
                 last = Instant::now();
                 if msg.is_text() || msg.is_binary() {
-                    dispatch(owner, events, &mut pending, &msg.into_data());
+                    if let Ok(frame) = serde_json::from_slice(&msg.into_data()) {
+                        // On an API connection a contradictory identity also
+                        // invalidates the sender. Event-only channels have no
+                        // such sender, so keep ignoring mismatched events.
+                        if !dispatch(owner, events, &mut pending, frame) && api {
+                            owner.health.lock().unwrap().failed();
+                            break;
+                        }
+                    }
                 }
             }
-            Err(tungstenite::Error::Io(e))
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                ()
-            }
+            Err(e) if transient(&e) => (),
             Err(_) => break,
         }
     }

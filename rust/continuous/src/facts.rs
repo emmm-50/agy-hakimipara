@@ -114,7 +114,9 @@ fn add(db: &Connection, input: &Value, appended: bool) -> Result<Value> {
     };
     db.execute("INSERT INTO session_facts_v1(scope,owner_uid,kind,category,content,importance,created_at,updated_at)
         VALUES(?,?,?,?,?,?,?,?)",params![scope,owner,label(kind,"fact",24),label(category,"其他",16),content,importance,now,now])?;
-    Ok(json!({"ok":true,"id":db.last_insert_rowid(),"merged":false}))
+    let id = db.last_insert_rowid();
+    crate::memory_care::fact_changed(db, scope, id, now)?;
+    Ok(json!({"ok":true,"id":id,"merged":false}))
 }
 
 pub(crate) fn append(db: &Connection, input: &Value) -> Result<()> {

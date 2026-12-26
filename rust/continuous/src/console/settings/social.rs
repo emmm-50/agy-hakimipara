@@ -15,6 +15,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("markRead", "canMarkRead"),
     ("getImages", "canReadImages"),
     ("getAudio", "canReadAudio"),
+    ("slangQuery", "canReadSlang"),
+    ("slangSubmit", "canSubmitSlang"),
     ("getVideo", "canReadVideo"),
     ("getSelfImage", "canGetSelfImage"),
     ("sendSelfImage", "canSendSelfImage"),
@@ -94,8 +96,6 @@ fn defaults() -> Value {
         "collectSticker",
         "sendBurst",
         "setStickerRemark",
-        "slangQuery",
-        "slangSubmit",
         "stickerNote",
         "trpgDice",
     ] {
