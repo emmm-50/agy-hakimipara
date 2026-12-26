@@ -4,7 +4,7 @@
 
 ## 独立副本
 
-本机发行目录为 `.local-rust/deploy/a6444b5/`，默认空配置，未安装、未运行。只用该目录内的 `hakimi-continuous` 操作这份副本。下文的命令示例均在发行目录执行。若移动目录，应在新位置重新执行 `./hakimi-continuous --export-plugin`，它会按当前位置生成桌面插件清单、MCP 和守卫路径及许可文件，不写入任何客户端目录。首次打包时将程序单独复制到新的私有目录，不要覆盖旧插件。
+本机发行目录为 `.local-rust/deploy/66de03a/`，默认空配置，未安装、未运行。只用该目录内的 `hakimi-continuous` 操作这份副本。下文的命令示例均在发行目录执行。若移动目录，应在新位置重新执行 `./hakimi-continuous --export-plugin`，它会按当前位置生成桌面插件清单、MCP 和守卫路径及许可文件，不写入任何客户端目录。首次打包时将程序单独复制到新的私有目录，不要覆盖旧插件。
 
 ```sh
 ./hakimi-continuous --init
@@ -44,7 +44,15 @@
 
 仅在另行授权的环境配置传输。私有配置内的 `runtime.model` 或 `runtime.onebot` 可以显式选择 `"imported"`，使用已清洗的旧参数，也可直接提供对象。模型必须另设顶层 `modelBin` 绝对路径。顶层 `persistentHome=true` 时，`--model-home private:40001` 这类命令可为当前配置和指定会话准备独立模型目录，不继承日常登录。网关只支持本机回环，反向监听默认分配临时端口。启用顶层 `useAuthFile` 时从数据根目录 `tmp/<批次名>.auth` 读取 0600 的独立认证文件。账号绑定、发送审核、工具权限和 `runtime.services.online` 分开检查。直接 JSONL 的 `--runtime` 仍要求合成模式。托管配置的非合成模式另要求有效自号，不允许后续从标准输入注入业务事件。
 
-本次仅用合成数据和临时回环验证。[迁移、重启与性能记录](../perf/2026-12-26-standalone.md) 说明了实测范围和仍需外部环境验证的部分。
+### 模型选择和会话续接
+
+如需比较旧版模型设置，批次的 `state/sessions.json` 和 `state/agy-sessions.json` 须同时存在。程序核对会话映射、策略、预设和白名单，只保留显式选中且不同于全局默认的模型与档位。候选数在导入报告的 `modelSelectionCount` 中显示，候选值位于私有配置的 `config.legacyImport.startup.modelSelections`。不导入旧 CLI 会话标识或工作目录。
+
+旧版的全局切换也可能标记为显式选择，因此默认不套用候选。操作者可在停用的私有配置顶层设置 `restoreSessionModels=true`，下次加载该配置时会初始化一次，已有的会话选择优先。若设置了 `config.allowedModels` 或 `config.allowedEfforts`，超出相应范围的候选会跳过。否则用候选标签补充目录。切回继承后重启仍保留继承。
+
+仅当托管的模型显式开启独立持久目录时，Rust 才保存已结束回合的本地续接标识。标识受当前配置、账号、模型程序、角色和初始提示约束。下一回合开始时先撤掉旧续接记录，避免异常中止后错误续接。重置会清理对应的进程与绑定。普通临时运行不跨进程恢复模型上下文。
+
+本次仅用合成数据和临时回环验证。[日常功能复核](../perf/2026-12-26-parity.md) 记录了当前发行版的修复与验收。[迁移、重启与性能记录](../perf/2026-12-26-standalone.md) 说明了实测范围和仍需外部环境验证的部分。
 
 ## 当前入口与边界
 
@@ -283,13 +291,16 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 | qq_get_recent_messages | getRecent |
 | qq_mark_read | markRead |
 | qq_set_wake_config | setWakeConfig |
-| qq_send_message | sendMessage |
+| qq_send_message | sendMessage，可选随成功回执调整好感度 |
+| qq_send_burst | sendMessage，校验当前群和分条权限 |
+| qq_adjust_affection | adjustAffection，仅作用于当前会话可见成员 |
 | qq_wait_for_messages | waitForMessages |
 | qq_get_my_recent_messages | getMyRecent |
 | qq_get_message_detail | getMessageDetail |
 | qq_memory_append | appendMemory |
 | qq_memory_query | getMemory |
 | qq_memory_remove | removeMemory |
+| qq_memory_clear | clearMemory，仅清理指定类别或本会话的三类轻量记忆 |
 | qq_get_active_members | getActiveMembers |
 | qq_get_prompt | getPrompt |
 | qq_get_message_images | getImages |
@@ -436,6 +447,7 @@ JSONL
 
 | 功能 | 模型工具 | config.permissions | 启动限制 |
 |---|---|---|---|
+| 查询机器人登录状态 | qq_status | canReadAccountStatus | 已绑定的本机平台端 |
 | 查网页、搜图 | web_search、web_image_search | canSearchWeb | online |
 | 取网页 | web_fetch | canFetchWeb | online |
 | 发送公网图片 | qq_send_web_image | canSendWebImage | online |
