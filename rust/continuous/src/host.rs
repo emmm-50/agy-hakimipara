@@ -159,7 +159,7 @@ impl Host {
         value: Value,
         db: Option<&Connection>,
     ) -> std::result::Result<Output, &'static str> {
-        let out = self.handle(value, db)?;
+        let out = self.handle(value, db, false)?;
         self.next = out.next;
         Ok(out)
     }
@@ -301,7 +301,26 @@ impl Host {
         let mut req = self.request(key, "tick");
         crate::session_policy::apply(&mut req, &mut None) && !crate::incoming::paused(&req)
     }
-    fn handle(&mut self, mut v: Value, db: Option<&Connection>) -> Result<Output> {
+    /// Reuse the normal send budget, quote validation and read cursor, but
+    /// report the named media tool only once when the platform responds.
+    pub fn reserve_media(
+        &mut self,
+        id: &str,
+        args: Value,
+        now: i64,
+        db: Option<&Connection>,
+    ) -> Result<Output> {
+        let request = json!({"op":"toolCall","turnId":id,"now":now,"tool":{"name":"qq_send_message","arguments":args}});
+        let out = self.handle(request, db, true)?;
+        self.next = out.next;
+        Ok(out)
+    }
+    fn handle(
+        &mut self,
+        mut v: Value,
+        db: Option<&Connection>,
+        media_reservation: bool,
+    ) -> Result<Output> {
         let (op, now) = input::validate(&v)?;
         if now < self.now {
             return Err("clock_reversed");
@@ -420,7 +439,7 @@ impl Host {
                     return Ok(out);
                 }
             }
-            _ => self.external(&op, v, db, &mut out)?,
+            _ => self.external(&op, v, db, &mut out, media_reservation)?,
         }
         self.pump(db, &mut out)?;
         Ok(out)
@@ -431,6 +450,7 @@ impl Host {
         mut v: Value,
         db: Option<&Connection>,
         out: &mut Output,
+        media_reservation: bool,
     ) -> Result<()> {
         let id = v["turnId"].as_str().ok_or("invalid_turn")?.to_owned();
         if op == "confirm" && id.starts_with("local-") {
@@ -533,7 +553,13 @@ impl Host {
             "cancel" => (),
             _ => return Err("invalid_operation"),
         }
-        let mut r = self.call(req, db)?;
+        let mut r = if media_reservation {
+            self.sessions
+                .exchange(req, db, true)
+                .map_err(|_| "processing_failed")?
+        } else {
+            self.call(req, db)?
+        };
         if self.sessions.flight(&key).is_none() {
             if matches!(op, "cancel" | "fail") {
                 self.prepared.remove(&key);

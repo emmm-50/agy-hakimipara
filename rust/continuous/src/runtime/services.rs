@@ -759,19 +759,23 @@ impl Runtime<'_> {
                     args[k] = v.clone()
                 }
             }
-            self.host.dispatch(json!({"op":"toolCall","turnId":c.turn,"now":now,"tool":{"name":"qq_send_message","arguments":args}}),self.db)
+            self.host.reserve_media(&c.turn, args, now, self.db)
         } else {
             self.host.service_send(&c.key, "voice", &text, now)
         };
         let mut out = match result {
             Ok(out) => out,
-            Err(e) => return reply(tx, error(e)),
+            Err(e) => {
+                self.host.record_service(&c.key, &c.name, now, false);
+                return reply(tx, error(e));
+            }
         };
         let Some(effect) = out.effects.iter_mut().find(|e| {
             matches!(s(&e.value["type"]), "send" | "toolSend")
                 && e.value["key"] == c.key
                 && (c.turn.is_empty() || e.value["turnId"] == c.turn)
         }) else {
+            self.host.record_service(&c.key, &c.name, now, false);
             self.effects(&out, now);
             return reply(
                 tx,
