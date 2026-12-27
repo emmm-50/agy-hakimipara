@@ -49,7 +49,7 @@ fn allowed(path: &Path, payload: &Value) -> Option<Value> {
     ])?;
     let params = args(raw)?;
     // AGY may delegate drawing or call the image tool directly. Never pass
-    // through generic subagent options or caller-supplied reference paths.
+    // through generic subagent options or arbitrary file paths.
     let (tool, parameters, server) = if matches!(name, "invoke_subagent" | "generate_image") {
         let fields = params.as_object()?;
         if !params["Prompt"]
@@ -71,7 +71,7 @@ fn allowed(path: &Path, payload: &Value) -> Option<Value> {
                         && s.chars()
                             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
                 }),
-                "ImagePaths" => v.as_array().is_some_and(Vec::is_empty),
+                "ImagePaths" => crate::imagegen::refs::allowed(v),
                 _ => false,
             })
         };

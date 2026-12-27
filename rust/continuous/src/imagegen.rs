@@ -4,6 +4,7 @@ mod assets;
 mod format;
 pub(crate) use format::mime;
 mod process;
+pub(crate) mod refs;
 pub(crate) use assets::{avatar, local};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};

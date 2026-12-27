@@ -400,7 +400,8 @@ impl Pool {
         } else {
             None
         };
-        install_protocol(&workspace, bridge.as_ref()).map_err(|_| "workspace_failed")?;
+        install_protocol(&workspace, bridge.as_ref(), permissions)
+            .map_err(|_| "workspace_failed")?;
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&workspace)
             .env_clear()
@@ -747,7 +748,11 @@ impl Pool {
 // Only compile in the fork's own operating rules and static manifest. The
 // launch command and socket come from the current executable and private
 // runtime directory. There is no user-controlled hook or fallback to Node.
-fn install_protocol(workspace: &Path, bridge: Option<&Bridge>) -> std::io::Result<()> {
+fn install_protocol(
+    workspace: &Path,
+    bridge: Option<&Bridge>,
+    permissions: &Value,
+) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let write = |path: PathBuf, data: &str| -> std::io::Result<()> {
         if path.try_exists()? {
@@ -773,8 +778,11 @@ fn install_protocol(workspace: &Path, bridge: Option<&Bridge>) -> std::io::Resul
             return Err(std::io::Error::other("invalid_workspace"));
         }
     }
-    let rules = include_str!("../../../../cat-workspace/AGENTS.md")
+    let mut rules = include_str!("../../../../cat-workspace/AGENTS.md")
         .replace("工具带当前 key、token，", "工具由宿主绑定当前会话，");
+    if bridge.is_some() {
+        crate::imagegen::refs::append_rules(&mut rules, permissions);
+    }
     write(workspace.join("AGENTS.md"), &rules)?;
     write(
         plugin.join("plugin.json"),
