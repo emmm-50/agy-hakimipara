@@ -1,6 +1,8 @@
 //! Explicit local transports, one serialized owner of all application state.
+mod catalog;
 mod management;
 mod model;
+pub(crate) use model::Backend;
 mod overview;
 mod resolve;
 mod services;
@@ -23,6 +25,9 @@ use std::{
 };
 type Result<T> = std::result::Result<T, &'static str>;
 type Response = SyncSender<Result<String>>;
+pub(crate) fn validate_backend(cfg: &Value) -> Result<&'static str> {
+    Ok(model::Backend::parse(cfg)?.name())
+}
 pub(crate) const DEFAULT_MODEL: &str = "gemini-4-hydrogen-low";
 // Only local proxy endpoints set by the operator's service. Never forward
 // credentials, proxy URLs with userinfo, shell variables or a home directory.
@@ -101,6 +106,12 @@ enum Event {
     Platform(Value),
     Rpc(Value, Response),
     Service(u64, Value),
+    Catalog(
+        crate::standalone::engines::Source,
+        Result<catalog::Listing>,
+        Value,
+        Response,
+    ),
     Model(u64, model::Line),
 }
 #[derive(Clone)]
@@ -135,6 +146,8 @@ struct Runtime<'a> {
     management_pending: HashMap<String, Response>,
     handle: Handle,
     managed: bool,
+    engines: crate::standalone::engines::Menu,
+    catalog_busy: bool,
     synthetic: bool,
     gateway_cfg: Value,
     gateway_live: Value,
@@ -185,6 +198,7 @@ impl<'a> Runtime<'a> {
             (
                 "model",
                 &[
+                    "backend",
                     "mode",
                     "model",
                     "effort",
@@ -224,13 +238,15 @@ impl<'a> Runtime<'a> {
         }
         init["now"] = now.into();
         if cfg["model"].is_object() {
-            init["config"]["model"] = cfg["model"]
-                .get("model")
-                .cloned()
-                .unwrap_or(json!(DEFAULT_MODEL));
-            if let Some(level) = cfg["model"].get("effort") {
-                init["config"]["effort"] = level.clone();
-            }
+            model::Backend::parse(&cfg["model"])?.apply(&mut init["config"], &cfg["model"])?;
+        }
+        let engines = if opts.managed {
+            crate::standalone::engines::Menu::load().map_err(|_| "invalid_profile")?
+        } else {
+            crate::standalone::engines::Menu::read_only(&cfg["model"])
+        };
+        if opts.managed && init["config"]["fixedBackendModel"] != true {
+            init["config"]["agyCatalog"] = engines.agy().clone();
         }
         let services = services::Services::open(cfg["services"].take(), handle.clone())?;
         services.restrict(&mut init["config"]);
@@ -290,6 +306,8 @@ impl<'a> Runtime<'a> {
             host,
             handle,
             managed: opts.managed,
+            engines,
+            catalog_busy: false,
             synthetic,
             management_pending: HashMap::new(),
             gateway_cfg: cfg["onebot"].clone(),
@@ -365,10 +383,16 @@ impl<'a> Runtime<'a> {
                 }
                 Some("model") => {
                     if let Some(m) = &mut self.pool {
-                        if m.start(e, &self.host.model_permissions(key)).is_err() {
+                        if let Err(error) = m.start(e, &self.host.model_permissions(key)) {
                             m.cancel(id);
+                            let kind = match error {
+                                "missing_dsh_key"
+                                | "invalid_dsh_key"
+                                | "unexpected_codex_config" => "upstream",
+                                _ => "failed",
+                            };
                             self.queue.push_back(Event::Internal(
-                                json!({"op":"fail","kind":"failed","turnId":id}),
+                                json!({"op":"fail","kind":kind,"turnId":id}),
                             ));
                         }
                     }
@@ -405,6 +429,9 @@ impl<'a> Runtime<'a> {
                 resolved = Some((q.plan, v["result"].take()));
                 (q.request, Some(q.tx), false)
             }
+            Event::Catalog(src, result, req, tx) => {
+                return self.catalog_done(src, result, req, tx, now)
+            }
             Event::Service(id, data) => return self.service_done(id, data, now),
             Event::Input(_) if self.managed => return Err("managed_input_disabled"),
             Event::Input(v) => (v, None, true),
@@ -425,9 +452,9 @@ impl<'a> Runtime<'a> {
         if op == "configure" {
             self.services.restrict(&mut req["config"]);
             if let Some(pool) = &self.pool {
-                let info = pool.info();
-                req["config"]["model"] = info["model"].clone();
-                req["config"]["effort"] = info["effort"].clone();
+                if let Err(error) = pool.backend().apply(&mut req["config"], &pool.info()) {
+                    return output(&json!({"ok":false,"error":error}).to_string());
+                }
             }
         }
         let configure = (op == "configure").then(|| req["config"].clone());
@@ -492,6 +519,40 @@ impl<'a> Runtime<'a> {
                 return Ok(());
             }
             return output(&result.unwrap_or_else(|e| json!({"ok":false,"error":e}).to_string()));
+        }
+        if op == "console"
+            && req["request"]["method"] == "GET"
+            && matches!(
+                req["request"]["path"].as_str(),
+                Some("/api/engine/model" | "/api/agy/config")
+            )
+            && req["request"]["query"].get("refresh").is_some()
+        {
+            let request = &req["request"];
+            let query = &request["query"];
+            let backend = match (request["path"].as_str(), query["refresh"].as_str()) {
+                (Some("/api/engine/model"), Some("1" | "true"))
+                    if self
+                        .pool
+                        .as_ref()
+                        .is_some_and(|p| p.backend() == Backend::Agy) =>
+                {
+                    Some("agy")
+                }
+                (Some("/api/agy/config"), Some(b @ ("codex" | "dsh" | "agy"))) => Some(b),
+                _ => None,
+            };
+            let Some(tx) = rpc.take() else {
+                return output(r#"{"ok":false,"error":"invalid_catalog_request"}"#);
+            };
+            if let Some(name) = backend.filter(|_| {
+                query.as_object().is_some_and(|v| v.len() == 1) && request["body"] == json!({})
+            }) {
+                self.refresh_catalog(name, req.clone(), tx);
+            } else {
+                let _ = tx.try_send(Err("invalid_catalog_request"));
+            }
+            return Ok(());
         }
         if let Some(result) = self.manage(&req, &mut rpc, now) {
             return result;

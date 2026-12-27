@@ -1,6 +1,10 @@
-//! One stream-json process per conversation, never reused across keys.
+//! The instance selects one CLI protocol. Workers and tool grants never cross keys.
+mod backend;
+mod codex;
+pub(super) mod dsh;
 use super::{Event, Handle, Options, Result};
 use crate::mcp::Bridge;
+pub(crate) use backend::Backend;
 use hakimi_continuous::HostEffect;
 use nix::{
     sys::signal::{killpg, Signal},
@@ -129,7 +133,8 @@ pub(super) enum Line {
     Failed(&'static str),
 }
 
-fn read(stdout: impl std::io::Read, handle: Handle, serial: u64) {
+fn read(stdout: impl std::io::Read, handle: Handle, serial: u64, backend: Backend) {
+    let mut decoder = dsh::Decoder::default();
     let mut reader = BufReader::new(stdout);
     let mut data = Vec::new();
     loop {
@@ -144,9 +149,22 @@ fn read(stdout: impl std::io::Read, handle: Handle, serial: u64) {
             }
         }
         let Ok(v) = serde_json::from_slice::<Value>(&data) else {
+            if backend == Backend::Dsh {
+                handle.emit(Event::Model(serial, Line::Failed("failed")));
+                return;
+            }
             data.fill(0);
             continue;
         };
+        if backend == Backend::Dsh {
+            if let Some(line) = decoder.push(&v) {
+                if !handle.emit(Event::Model(serial, line)) {
+                    return;
+                }
+            }
+            data.fill(0);
+            continue;
+        }
         // Guard every step_update, even types excluded from CLI replay.
         // Only the UTF-16 count and the reset signal cross the reader boundary.
         let (thinking_chars, reset_thinking) = if v["event"] == "step_update" {
@@ -226,6 +244,7 @@ impl Drop for Worker {
 }
 
 pub(super) struct Pool {
+    backend: Backend,
     binary: PathBuf,
     persistent_home: bool,
     dir: PathBuf,
@@ -248,6 +267,7 @@ pub(super) struct Pool {
 }
 impl Pool {
     pub fn new(opt: &Options, cfg: &Value, dir: &Path, handle: Handle) -> Result<Self> {
+        let backend = Backend::parse(cfg)?;
         let model = cfg["model"].as_str().unwrap_or(super::DEFAULT_MODEL);
         if model.is_empty()
             || model.starts_with('-')
@@ -258,13 +278,16 @@ impl Pool {
         {
             return Err("invalid_model");
         }
-        let mode = cfg["mode"].as_str().unwrap_or("stream");
+        let mode = cfg["mode"].as_str().unwrap_or(backend.mode());
         if !matches!(mode, "stream" | "print") {
             return Err("invalid_model_mode");
         }
         let effort = cfg["effort"]
             .as_str()
             .filter(|e| {
+                if backend != Backend::Agy {
+                    return *e != "none";
+                }
                 matches!(*e, "low" | "medium" | "high" | "xhigh")
                     && !matches!(
                         model.rsplit('-').next(),
@@ -286,6 +309,7 @@ impl Pool {
             Duration::from_secs(2700)
         };
         Ok(Self {
+            backend,
             binary: opt.binary.clone().ok_or("missing_model_binary")?,
             persistent_home: opt.managed && cfg["persistentHome"] == true,
             dir: dir.into(),
@@ -330,8 +354,11 @@ impl Pool {
                 .canonicalize()
                 .map_err(|_| "invalid_model_binary")?;
             let profile = crate::standalone::active().map_err(|_| "invalid_profile")?;
-            self.conversations =
-                host.restore_model_contexts(format!("{}:{}", profile, source.display()))?;
+            let mut scope = format!("{}:{}", profile, source.display());
+            if self.backend != Backend::Agy {
+                scope = format!("{}:{}:{}", self.backend.name(), self.mcp, scope);
+            }
+            self.conversations = host.restore_model_contexts(scope)?;
         }
         Ok(())
     }
@@ -343,6 +370,9 @@ impl Pool {
         }
         Ok(())
     }
+    pub(super) fn backend(&self) -> Backend {
+        self.backend
+    }
     pub(super) fn binary(&self) -> &Path {
         &self.binary
     }
@@ -353,6 +383,10 @@ impl Pool {
         }
     }
     pub(super) fn home(&self, key: &str) -> Option<(PathBuf, PathBuf, Option<String>)> {
+        // AGY local image lookup expects an AGY conversation and home.
+        if self.backend != Backend::Agy {
+            return None;
+        }
         let work = self.homes.get(key)?.clone();
         let identity = if self.persistent_home {
             crate::standalone::credential_home(key).ok()?
@@ -365,7 +399,7 @@ impl Pool {
         self.workers.values().any(|w| !w.closed)
     }
     pub fn info(&self) -> Value {
-        json!({"mode":if self.stream{"stream"}else{"print"},"mcp":self.mcp,"model":self.model,"maxWarmProcesses":self.max_idle,"effort":self.effort})
+        json!({"backend":self.backend.name(),"mode":if self.stream{"stream"}else{"print"},"mcp":self.mcp,"model":self.model,"maxWarmProcesses":self.max_idle,"effort":self.effort})
     }
     fn spawn(&mut self, key: &str, id: &str, text: &str, permissions: &Value) -> Result<Worker> {
         self.counter += 1;
@@ -375,17 +409,27 @@ impl Pool {
             .entry(key.to_owned())
             .or_insert_with(|| self.dir.join(format!("h{serial:x}")))
             .clone();
+        let backend = self.backend;
         let identity = if self.persistent_home {
-            crate::standalone::credential_home(key).map_err(|_| "invalid_model_home")?
+            let root = crate::standalone::credential_home(key).map_err(|_| "invalid_model_home")?;
+            if backend == Backend::Agy {
+                root
+            } else {
+                let path = root.join(backend.name());
+                crate::standalone::private_dir(&path).map_err(|_| "invalid_model_home")?;
+                path
+            }
         } else {
             home.clone()
         };
-        let workspace = home.join("cat-workspace");
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&workspace)
-            .map_err(|_| "workspace_failed")?;
+        crate::standalone::private_dir(&home).map_err(|_| "workspace_failed")?;
+        let workspace = if backend == Backend::Agy {
+            &home
+        } else {
+            &identity
+        }
+        .join("cat-workspace");
+        crate::standalone::private_dir(&workspace).map_err(|_| "workspace_failed")?;
         let bridge = if self.mcp {
             // The conversation home survives an idle eviction; the old RPC
             // endpoint never does. Each child gets its own socket directory.
@@ -400,7 +444,7 @@ impl Pool {
         } else {
             None
         };
-        install_protocol(&workspace, bridge.as_ref(), permissions)
+        install_protocol(&workspace, bridge.as_ref(), backend, permissions)
             .map_err(|_| "workspace_failed")?;
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&workspace)
@@ -412,8 +456,6 @@ impl Pool {
             .env("HOME", &identity)
             .env("USERPROFILE", &identity)
             .env("TMPDIR", &home)
-            .env("AGY_HOME", &identity)
-            .env("BOT_AGY_HOME", &identity)
             .env("XDG_CONFIG_HOME", identity.join(".config"))
             .env("XDG_DATA_HOME", identity.join(".local/share"))
             .env("QQ_BRIDGE_SELF_KEY", key)
@@ -422,29 +464,48 @@ impl Pool {
             .stderr(Stdio::piped());
         if self.persistent_home {
             super::local_proxy(&mut cmd);
-            cmd.arg("--no-server");
-        }
-        if self.stream {
-            cmd.args(["--input-format", "stream-json"]);
         }
         let (model, effort) = &self.selections[key];
-        cmd.args(["--output-format", "stream-json", "--model", model]);
-        if let Some(effort) = effort {
-            cmd.args(["--effort", effort]);
-        }
-        if let Some(conv) = self.conversations.get(key) {
-            cmd.args(["--conversation", conv]);
-        }
-        if self.mcp && permissions["canAskAstra"] == true {
-            // Non-interactive AGY still checks MCP permissions after PreToolUse.
-            cmd.args([
-                "--settings",
-                r#"{"permissions":{"allow":["mcp(qq-cat-runtime_onebot/qq_ask_astra)"]}}"#,
-            ]);
-        }
-        cmd.arg("--disable-slash-commands");
-        if !self.stream {
-            cmd.arg(format!("--print={text}"));
+        let resume = self.conversations.get(key).map(String::as_str);
+        let socket = bridge.as_ref().map(Bridge::path);
+        match backend {
+            Backend::Agy => {
+                cmd.env("AGY_HOME", &identity)
+                    .env("BOT_AGY_HOME", &identity);
+                if self.persistent_home {
+                    cmd.arg("--no-server");
+                }
+                if self.stream {
+                    cmd.args(["--input-format", "stream-json"]);
+                }
+                cmd.args(["--output-format", "stream-json", "--model", model]);
+                if let Some(effort) = effort {
+                    cmd.args(["--effort", effort]);
+                }
+                if let Some(conv) = resume {
+                    cmd.args(["--conversation", conv]);
+                }
+                if self.mcp && permissions["canAskAstra"] == true {
+                    // Non-interactive AGY still checks MCP permissions after PreToolUse.
+                    cmd.args([
+                        "--settings",
+                        r#"{"permissions":{"allow":["mcp(qq-cat-runtime_onebot/qq_ask_astra)"]}}"#,
+                    ]);
+                }
+                cmd.arg("--disable-slash-commands");
+                if !self.stream {
+                    cmd.arg(format!("--print={text}"));
+                }
+            }
+            Backend::Codex => codex::configure(&mut cmd, &identity, socket)?,
+            Backend::Dsh => dsh::configure(
+                &mut cmd,
+                &identity,
+                model,
+                effort.as_deref(),
+                resume,
+                socket.map(|path| (path, permissions)),
+            )?,
         }
         let mut child = cmd.spawn().map_err(|_| "model_spawn_failed")?;
         let mut stdin = child.stdin.take().unwrap();
@@ -467,9 +528,49 @@ impl Pool {
             error: error.clone(),
         };
         let handle = self.handle.clone();
-        std::thread::Builder::new()
-            .spawn(move || read(stdout, handle, serial))
-            .map_err(|_| "model_reader_failed")?;
+        if backend == Backend::Codex {
+            let (tx, rx) = sync_channel(1);
+            worker.writer = Some(tx);
+            let session = codex::Session {
+                workspace,
+                model: model.clone(),
+                effort: effort.clone(),
+                resume: resume.map(str::to_owned),
+                prompts: rx,
+            };
+            std::thread::Builder::new()
+                .spawn(move || {
+                    if let Err(reason) = session.run(stdin, stdout, &handle, serial) {
+                        handle.emit(Event::Model(serial, Line::Failed(reason)));
+                    }
+                })
+                .map_err(|_| "model_reader_failed")?;
+        } else {
+            std::thread::Builder::new()
+                .spawn(move || read(stdout, handle, serial, backend))
+                .map_err(|_| "model_reader_failed")?;
+            if self.stream || backend == Backend::Dsh {
+                let (tx, rx) = sync_channel::<String>(1);
+                worker.writer = Some(tx);
+                let handle = self.handle.clone();
+                std::thread::Builder::new()
+                    .spawn(move || {
+                        while let Ok(line) = rx.recv() {
+                            if writeln!(stdin, "{line}")
+                                .and_then(|_| stdin.flush())
+                                .is_err()
+                            {
+                                handle.emit(Event::Model(serial, Line::Failed("failed")));
+                                break;
+                            }
+                            if backend == Backend::Dsh {
+                                break;
+                            }
+                        }
+                    })
+                    .map_err(|_| "model_writer_failed")?;
+            }
+        }
         std::thread::Builder::new()
             .spawn(move || {
                 use std::io::Read;
@@ -486,24 +587,6 @@ impl Pool {
                 }
             })
             .map_err(|_| "model_reader_failed")?;
-        if self.stream {
-            let (tx, rx) = sync_channel::<String>(1);
-            worker.writer = Some(tx);
-            let handle = self.handle.clone();
-            std::thread::Builder::new()
-                .spawn(move || {
-                    while let Ok(line) = rx.recv() {
-                        if writeln!(stdin, "{line}")
-                            .and_then(|_| stdin.flush())
-                            .is_err()
-                        {
-                            handle.emit(Event::Model(serial, Line::Failed("failed")));
-                            break;
-                        }
-                    }
-                })
-                .map_err(|_| "model_writer_failed")?;
-        }
         Ok(worker)
     }
     pub fn start(&mut self, e: &HostEffect, permissions: &Value) -> Result<()> {
@@ -522,7 +605,11 @@ impl Pool {
                 .filter(|s| *s != "none")
                 .map(str::to_owned)
         };
-        let selection = (name.to_owned(), level);
+        let selection = if self.backend == Backend::Agy {
+            (name.to_owned(), level)
+        } else {
+            (self.model.clone(), self.effort.clone())
+        };
         if e.reset
             || self
                 .selections
@@ -532,7 +619,7 @@ impl Pool {
             self.forget(key);
         }
         self.selections.insert(key.into(), selection);
-        let text = e.prompt(self.stream);
+        let text = e.prompt(self.backend == Backend::Agy && self.stream);
         if self.workers.get_mut(key).is_some_and(|w| {
             w.turn.is_some() || w.closed || !matches!(w.process.try_wait(), Ok(None))
         }) {
@@ -563,7 +650,11 @@ impl Pool {
         w.wall = Instant::now() + self.wall;
         *w.error.lock().unwrap() = "failed";
         if let Some(tx) = &w.writer {
-            let payload = format!(r#"{{"event":"user","message":{{"content":{}}}}}"#, text);
+            let payload = if self.backend == Backend::Agy {
+                format!(r#"{{"event":"user","message":{{"content":{}}}}}"#, text)
+            } else {
+                text
+            };
             tx.try_send(payload).map_err(|_| "model_write_failed")?;
         }
         Ok(())
@@ -645,7 +736,7 @@ impl Pool {
         let mut done = false;
         let now = Instant::now();
         // A queued result or reset cannot revive an already expired step.
-        if w.thinking_until.is_some_and(|d| now >= d) {
+        if now >= w.next_deadline() {
             self.workers.remove(&key);
             return Some(json!({"op":"fail","turnId":id,"kind":"failed"}));
         }
@@ -674,6 +765,12 @@ impl Pool {
                 }
                 let mut record = payload?;
                 if let Some(conv) = conversation {
+                    if self.backend == Backend::Dsh
+                        && self.conversations.get(&key).is_some_and(|id| id != &conv)
+                    {
+                        self.workers.remove(&key);
+                        return Some(json!({"op":"fail","turnId":id,"kind":"failed"}));
+                    }
                     self.conversations.insert(key.clone(), conv);
                 }
                 if let Some(kind) = record["failure"].as_str() {
@@ -688,7 +785,7 @@ impl Pool {
                     }
                     done = true;
                     let usage = &mut record["result"]["usage"];
-                    if usage.is_object() {
+                    if self.backend == Backend::Agy && usage.is_object() {
                         let current = hakimi_continuous::normalize_cli_usage(
                             usage,
                             &Value::from(model.as_str()),
@@ -758,6 +855,7 @@ impl Pool {
 fn install_protocol(
     workspace: &Path,
     bridge: Option<&Bridge>,
+    backend: Backend,
     permissions: &Value,
 ) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -775,6 +873,18 @@ fn install_protocol(
     if workspace.canonicalize()? != workspace {
         return Err(std::io::Error::other("invalid_workspace"));
     }
+    let mut rules = include_str!("../../../../cat-workspace/AGENTS.md")
+        .replace("工具带当前 key、token，", "工具由宿主绑定当前会话，");
+    if backend == Backend::Agy && bridge.is_some() {
+        crate::imagegen::refs::append_rules(&mut rules, permissions);
+        if permissions["canAskAstra"] == true {
+            rules.push_str("\n被要求找 Astra、请救兵或确实需要第二意见时，直接调用 qq_ask_astra，参数 question 只写问题与必要背景。追问沿用本会话。每轮最多一次。建议只作参考，自己接话，别转发整段聊天、账号或内部信息。未成功别假装得到答复。\n");
+        }
+    }
+    write(workspace.join("AGENTS.md"), &rules)?;
+    if backend != Backend::Agy {
+        return Ok(());
+    }
     let mut plugin = workspace.to_owned();
     for name in [".agents", "plugins", "qq-cat-runtime"] {
         plugin.push(name);
@@ -785,15 +895,6 @@ fn install_protocol(
             return Err(std::io::Error::other("invalid_workspace"));
         }
     }
-    let mut rules = include_str!("../../../../cat-workspace/AGENTS.md")
-        .replace("工具带当前 key、token，", "工具由宿主绑定当前会话，");
-    if bridge.is_some() {
-        crate::imagegen::refs::append_rules(&mut rules, permissions);
-        if permissions["canAskAstra"] == true {
-            rules.push_str("\n被要求找 Astra、请救兵或确实需要第二意见时，直接调用 qq_ask_astra，参数 question 只写问题与必要背景。追问沿用本会话。每轮最多一次。建议只作参考，自己接话，别转发整段聊天、账号或内部信息。未成功别假装得到答复。\n");
-        }
-    }
-    write(workspace.join("AGENTS.md"), &rules)?;
     write(
         plugin.join("plugin.json"),
         include_str!("../../../../cat-workspace/.agents/plugins/qq-cat-runtime/plugin.json"),

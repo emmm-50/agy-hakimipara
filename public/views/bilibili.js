@@ -540,7 +540,7 @@ document.getElementById('biliPreviewBtn')?.addEventListener('click', async funct
     this.disabled = false;
   }
 });
-refresh(); refreshRoles(); refreshSharedMemory({ fillForm: true }); refreshSqliteMemoryOverview(); refreshWhitelist(); refreshSessions(); refreshPending(); refreshPresets(); loadSocialForm(); loadV2Config(); refreshV2Activity(); loadV2ToolLog(); loadV2SessionOptions(); refreshSocialStatus(); refreshSlang(); loadSlangConfig(); loadSecurity(); refreshSimPrompt(); refreshDshModel(); refreshUsage(); refreshUsageChart(); refreshUsageRecent();
+refresh(); refreshRoles(); refreshSharedMemory({ fillForm: true }); refreshSqliteMemoryOverview(); refreshWhitelist(); refreshSessions(); refreshPending(); refreshPresets(); loadSocialForm(); loadV2Config(); refreshV2Activity(); loadV2ToolLog(); loadV2SessionOptions(); refreshSocialStatus(); refreshSlang(); loadSlangConfig(); loadSecurity(); refreshSimPrompt(); refreshUsage(); refreshUsageChart(); refreshUsageRecent();
 setInterval(runPeriodicConsolePoll, 4000);
 // 用量看板只在本页可见且面板处于前台时轮询，防止隐藏 iframe 耗尽 Electron 连接池
 setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') return; refreshUsage(); refreshUsageChart(); refreshUsageRecent(); }, 4000);

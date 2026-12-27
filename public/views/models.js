@@ -30,20 +30,224 @@ function updateLiveActiveBadge(count) {
   }
 }
 
-function applyBackendBranding(status) {
-  const isAgy = (status?.backend || currentBackend) === 'agy-cli';
-  const useClientLs = isAgy && status?.agy?.backend === 'client-ls';
-  const brandSub = document.getElementById('brandSubtitle');
-  const bottomSub = document.getElementById('sidebarBottomSub');
-  const metricLabel = document.getElementById('metricDshLabel');
-  const dshTitle = document.getElementById('engineSectionTitle');
-  if (brandSub) brandSub.textContent = useClientLs ? '内置引擎' : 'AGY 引擎';
-  if (bottomSub) bottomSub.innerHTML = '<span class="local-dot"></span>' + (useClientLs ? 'QQ ↔ 客户端内置引擎' : 'QQ ↔ AGY 独立引擎');
-  if (metricLabel) metricLabel.textContent = useClientLs ? 'Antigravity 内置引擎' : 'AGY 推理引擎';
-  if (dshTitle) dshTitle.textContent = '模型与思考强度';
+function engineName(backend) {
+  return { agy: 'AGY', codex: 'Codex', dsh: 'DSH' }[backend] || '推理引擎';
 }
 
+function applyBackendBranding(status) {
+  const name = engineName(status.modelBackend);
+  document.getElementById('brandSubtitle').textContent = name;
+  document.getElementById('metricDshLabel').textContent = status.modelBackend ? name + ' 推理引擎' : name;
+}
+
+function engineSummary({ backend, model, effort }) {
+  if (!backend) return '未配置';
+  if (!model) return backend === 'agy' ? 'AGY · 原有模型配置' : engineName(backend);
+  if (backend === 'agy' && /-(low|medium|high|xhigh|max)$/.test(model)) return 'AGY · ' + model;
+  const level = effort && effort !== 'none' ? effort : '跟随模型';
+  return [engineName(backend), model, level].join(' · ');
+}
+
+const engine = {
+  backend: document.getElementById('engineBackend'),
+  model: document.getElementById('engineModel'),
+  effort: document.getElementById('engineEffort'),
+  save: document.getElementById('engineSave'),
+  discard: document.getElementById('engineDiscard'),
+  restart: document.getElementById('engineRestart'),
+  reload: document.getElementById('engineReload'),
+  catalog: document.getElementById('engineCatalog'),
+  message: document.getElementById('engineMessage'),
+  agyMode: document.getElementById('obAgyBackendMode'),
+  agySave: document.getElementById('obSaveAgyBinBtn'),
+  agyPanel: document.getElementById('agyModelPanel'),
+};
+let engineConfig = null;
+
+function engineSelection() {
+  const backend = engine.backend.value;
+  return backend === 'agy' ? { backend } : { backend, model: engine.model.value, effort: engine.effort.value };
+}
+
+function sameEngine(a, b) {
+  return a.backend === b.backend && (a.backend === 'agy' ||
+    (a.model === b.model && (a.effort || 'none') === (b.effort || 'none')));
+}
+
+function syncEngineFields(source) {
+  const cfg = engineConfig;
+  const backend = engine.backend.value;
+  const choice = cfg.choices.find(item => item.backend === backend);
+  const saved = cfg.pending?.backend === backend ? cfg.pending : cfg;
+  const agy = backend === 'agy';
+  const editable = cfg.canSelect && choice?.available;
+  if (source === engine.backend) {
+    engine.model.replaceChildren(...(choice?.models || []).map(item => new Option(item.id, item.id)));
+    if (saved.backend === backend && choice?.models.some(item => item.id === saved.model)) {
+      engine.model.value = saved.model;
+    }
+  }
+  if (source !== engine.effort) {
+    const levels = choice?.models.find(item => item.id === engine.model.value)?.efforts || [];
+    const level = saved.backend === backend && saved.model === engine.model.value ? saved.effort || 'none' : 'none';
+    engine.effort.replaceChildren(...levels.map(id => new Option(id === 'none' ? '跟随模型' : id, id)));
+    if (levels.includes(level)) engine.effort.value = level;
+  }
+  document.getElementById('engineModelField').hidden = agy || !choice;
+  document.getElementById('engineEffortField').hidden = agy || !choice;
+  engine.catalog.hidden = agy || !editable || !choice?.canProbe;
+  engine.model.disabled = !editable || !choice?.models.length;
+  engine.effort.disabled = !editable || !engine.effort.options.length;
+  engine.agyPanel.hidden = !(agy && cfg.backend === 'agy');
+  if (!engine.agyPanel.hidden) requestAnimationFrame(() => syncLiquidEffortThumb({ immediate: true }));
+  const selection = engineSelection();
+  const current = sameEngine(selection, cfg);
+  const unchanged = sameEngine(selection, cfg.pending || cfg);
+  engine.save.hidden = agy && current;
+  engine.save.disabled = choice?.preview || !editable || current || unchanged || (!agy && (!selection.model || !selection.effort));
+  const notes = [];
+  if (!cfg.canSelect) notes.push('当前仅可查看全局配置。');
+  else if (current && cfg.pending) notes.push('要保留当前配置，请撤销待生效配置。');
+  else if (agy && !current) notes.push('重启桥接后恢复原有 AGY 配置，届时可在这里调整模型和思考强度。');
+  else if (!backend) notes.push('请选择要用于全部会话的后端。');
+  else if (choice?.preview) notes.push('Codex 内置模型预览。请为哈基米单独登录后刷新，当前不能保存。');
+  else if (!agy && !choice?.models.length) notes.push('暂未取得该后端的模型，请检查独立登录后刷新。');
+  else if (!agy && !unchanged) notes.push('所有会话共用同一后端。保存后需手动重启桥接才会生效。');
+  else if (!agy) notes.push(choice.cached ? '上次读取的模型库，实际可用性取决于该会话的登录和额度。' : '使用本机授权的模型清单。');
+  if (cfg.canSelect && cfg.choices.some(item => !item.available)) notes.push('未配置的后端需单独授权程序并准备登录。');
+  document.getElementById('engineNote').textContent = notes.join('');
+}
+
+function renderEngineConfig(cfg) {
+  engineConfig = cfg;
+  const target = cfg.pending || cfg;
+  document.getElementById('engineCurrent').textContent = engineSummary(cfg);
+  document.getElementById('enginePending').hidden = !cfg.pending;
+  document.getElementById('engineNext').textContent = cfg.pending ? engineSummary(cfg.pending) : '';
+  engine.discard.disabled = engine.restart.disabled = !cfg.canSelect;
+  engine.backend.replaceChildren(...cfg.choices.map(item => {
+    const suffix = item.available || item.backend === cfg.backend ? '' : '（未配置）';
+    const option = new Option(engineName(item.backend) + suffix, item.backend);
+    option.disabled = !item.available;
+    return option;
+  }));
+  if (!target.backend) engine.backend.prepend(new Option('请选择后端', ''));
+  engine.backend.value = target.backend || '';
+  engine.backend.disabled = !cfg.canSelect;
+  document.querySelector('#engineEditor .engine-fields').hidden = !cfg.canSelect;
+  engine.agyMode.value = cfg.backendMode;
+  engine.agyMode.disabled = engine.agySave.disabled = cfg.readOnly || !cfg.binaryExists;
+  document.getElementById('obAgyBinStatus').textContent = !cfg.binaryExists ? '未找到已授权的程序' : cfg.readOnly ? '只读' : '';
+  document.getElementById('engineEditor').hidden = false;
+  syncEngineFields(engine.backend);
+  if (cfg.backend !== 'agy') updateLiveModelChip(cfg.model, cfg.effort || 'none');
+}
+
+async function refreshEngineConfig(body) {
+  if (engine.reload.disabled) return;
+  engine.reload.disabled = true;
+  document.getElementById('section-engine').inert = true;
+  engine.message.className = 'meta';
+  engine.message.textContent = body ? '保存中…' : '读取中…';
+  try {
+    const cfg = await api('/api/agy/config', body ? 'POST' : 'GET', body);
+    if (!cfg?.ok || !Array.isArray(cfg.choices)) {
+      const reason = {
+        model_selection_denied: '所选配置不可用，请刷新配置后重试',
+        session_busy: '请等待当前回合结束后再试',
+        console_denied: '当前控制台没有操作权限',
+        profile_changed: '当前副本已切换，请重新打开控制台',
+        settings_store_failed: '无法写入私有配置',
+      };
+      throw new Error(reason[cfg?.error] || cfg?.error || '无法获取后端选项');
+    }
+    renderEngineConfig(cfg);
+    engine.message.textContent = !body ? '' : body.discard ? '已撤销，当前配置保持不变。'
+      : body.backendMode ? 'AGY 调用方式已保存。' : '已保存，重启桥接后生效。';
+    if (cfg.backend === 'agy') await refreshDshModel();
+    if (currentConsolePage === 'models') await loadSelectedCatalog();
+  } catch (error) {
+    engine.message.textContent = (body ? '保存失败，' : '读取失败，') + (error?.message ?? error);
+    engine.message.className = 'meta err';
+    if (!engineConfig) document.getElementById('engineCurrent').textContent = '状态未知';
+  } finally {
+    document.getElementById('section-engine').inert = false;
+    engine.reload.disabled = false;
+  }
+}
+
+async function loadSelectedCatalog(force = false) {
+  const backend = engine.backend.value;
+  const option = engineConfig?.choices.find(item => item.backend === backend);
+  if (!option?.canProbe || !engineConfig.canSelect || (!force && option.cached)) return;
+  if (backend === 'agy') {
+    if (engineConfig.backend === 'agy') await refreshDshModel(true);
+    return;
+  }
+  const panel = document.getElementById('section-engine');
+  const previous = panel.inert;
+  panel.inert = true;
+  engine.message.textContent = '正在读取 ' + engineName(backend) + ' 模型…';
+  try {
+    const result = await api('/api/agy/config?refresh=' + encodeURIComponent(backend));
+    if (!result?.ok) throw new Error(catalogError(result?.error));
+    if (result.preview) {
+      option.models = Object.entries(result.preview).map(([id, efforts]) => ({ id, efforts }));
+      option.preview = true;
+      option.cached = false;
+    } else {
+      engineConfig.choices = result.choices;
+    }
+    const old = engine.model.value;
+    const level = engine.effort.value;
+    syncEngineFields(engine.backend);
+    if (old && [...engine.model.options].some(o => o.value === old)) {
+      engine.model.value = old;
+      syncEngineFields(engine.model);
+      if ([...engine.effort.options].some(o => o.value === level)) engine.effort.value = level;
+      syncEngineFields(engine.effort);
+    }
+    engine.message.textContent = result.preview ? '' : '已读取 ' + engine.model.options.length + ' 个模型。';
+    engine.message.className = 'meta ok';
+  } catch (error) {
+    engine.message.textContent = '刷新失败，' + error.message + '。原配置未更改。';
+    engine.message.className = 'meta err';
+  } finally {
+    panel.inert = previous;
+  }
+}
+
+function catalogError(code) {
+  return ({
+    catalog_login_required: '请检查该会话的独立 Codex 登录和配置目录',
+    missing_dsh_key: '尚未配置该会话的 DSH 密钥',
+    invalid_dsh_key: '请检查 DSH 密钥文件及权限',
+    catalog_not_configured: '请先配置独立登录和模型库来源会话',
+    catalog_busy: '已有模型库正在刷新',
+    catalog_failed: '请检查登录或网络连接',
+    invalid_catalog: '返回的模型列表不可用',
+    catalog_timeout: '读取超时',
+    console_denied: '当前控制台没有刷新权限',
+  })[code] || code || '无法读取模型库';
+}
+
+engine.catalog.addEventListener('click', () => loadSelectedCatalog(true));
+for (const control of [engine.backend, engine.model, engine.effort]) {
+  control.addEventListener('change', () => {
+    engine.message.textContent = '';
+    syncEngineFields(control);
+    if (control === engine.backend) void loadSelectedCatalog();
+  });
+}
+engine.reload.addEventListener('click', () => refreshEngineConfig());
+engine.save.addEventListener('click', () => refreshEngineConfig(engineSelection()));
+engine.discard.addEventListener('click', () => refreshEngineConfig({ discard: true }));
+engine.agySave.addEventListener('click', () => refreshEngineConfig({ backendMode: engine.agyMode.value }));
+
+let portableModelReadOnly = true;
+document.getElementById('dshEffortSave').disabled = true;
 const MS_EFFORT_DEFS = [
+  { id: 'none', icon: '◎', title: '跟随模型', desc: '不指定思考强度' },
   { id: 'low',    icon: '⚡', title: '低 · Low',    desc: '直觉秒回 · 高频水群闲聊' },
   { id: 'medium', icon: '⚖️', title: '中 · Medium', desc: '均衡推荐 · 兼顾网感与速度' },
   { id: 'high',   icon: '🧠', title: '高 · High（🐢 重型慢速）',   desc: '深度思考 · 群聊较慢（适合复杂查证）' },
@@ -65,6 +269,7 @@ const MS_FAMILY_DESCRIPTIONS = {
   'gpt-oss-120b': '120B 开源大参数对话模型',
 };
 
+let msGroupVariants = false;
 let msFamilies = [];
 let msSelectedBaseId = '';
 let msSelectedEffort = 'medium';
@@ -82,14 +287,18 @@ const MS_VENDOR_LOGOS = {
 function splitModelAndEffort(rawId, rawName = '') {
   const id = String(rawId || '').trim();
   const m = id.match(/^(.*?)-(low|medium|high|xhigh|max)$/i);
-  const baseId = m ? m[1] : id;
+  const baseId = m && msGroupVariants ? m[1] : id;
   const suffixEffort = m ? m[2].toLowerCase() : '';
   // Strip trailing " (Low)" / " (Medium)" / " (High)" / " (XHigh)" / " - High" from display name!
-  let cleanName = String(rawName || baseId)
+  let cleanName = String(rawName === id ? baseId : rawName || baseId)
     .replace(/\s*[\(\[（【]\s*(?:low|medium|high|xhigh|max|低|中|高|极高|最大)\s*[\)\]）】]\s*$/i, '')
     .replace(/\s+-\s+(?:low|medium|high|xhigh|max)\s*$/i, '')
     .trim();
   if (!cleanName) cleanName = baseId;
+  if (msGroupVariants && cleanName === baseId) {
+    cleanName = baseId.replace(/(\d)-(\d)/g, '$1.$2').split('-')
+      .map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+  }
   const lowBase = baseId.toLowerCase();
   let vendor = 'other';
   let vendorIcon = '';
@@ -117,8 +326,8 @@ function buildModelFamilies(models, currentFullModel) {
   const map = new Map();
   const list = Array.isArray(models) ? models.filter((x) => x && x.id) : [];
   for (const item of list) {
-    if (String(item.id || '').trim().toLowerCase() === 'gemini-pro-orchestrator-argon') continue;
     const sp = splitModelAndEffort(item.id, item.name);
+    if (sp.suffixEffort && list.some(x => x.id === sp.baseId)) { sp.baseId = sp.id; sp.cleanName = sp.id; }
     let fam = map.get(sp.baseId);
     if (!fam) {
       fam = {
@@ -160,13 +369,7 @@ function buildModelFamilies(models, currentFullModel) {
   return [...map.values()];
 }
 
-function getStandaloneSupportedEfforts(fam) {
-  const id = String(fam?.baseId || '').toLowerCase();
-  if (id.includes('neon') || id.includes('hydrogen')) {
-    return ['low', 'medium', 'high', 'xhigh'];
-  }
-  return ['low', 'medium', 'high'];
-}
+function getStandaloneSupportedEfforts() { return msAdvertisedEfforts; }
 
 function syncResolvedModelInputs() {
   const fam = msFamilies.find((f) => f.baseId === msSelectedBaseId) || msFamilies[0];
@@ -186,7 +389,7 @@ function syncResolvedModelInputs() {
     } else {
       const allowed = getStandaloneSupportedEfforts(fam);
       if (!allowed.includes(finalEffort)) {
-        finalEffort = allowed.includes('high') && finalEffort === 'xhigh' ? 'high' : 'medium';
+        finalEffort = allowed.includes('none') ? 'none' : allowed[0];
         msSelectedEffort = finalEffort;
       }
       finalModelId = fam.standaloneId || fam.baseId;
@@ -350,9 +553,10 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
     ? ['low', 'medium', 'high', 'xhigh']
     : (isStandaloneOnly ? standaloneEfforts : famVarKeys);
 
+  activeSupportedKeys.sort((a, b) => MS_EFFORT_DEFS.findIndex(d => d.id === a) - MS_EFFORT_DEFS.findIndex(d => d.id === b));
   if (hint) {
     const nextHint = curFam
-      ? `「${curFam.cleanName}」支持独立切换 ${activeSupportedKeys.map((k) => k.toUpperCase()).join(' / ')} 思考档位`
+      ? `「${curFam.cleanName}」支持独立切换 ${activeSupportedKeys.map(k => k === 'none' ? '跟随模型' : k.toUpperCase()).join(' / ')} 思考档位`
       : '';
     if (hint.textContent !== nextHint) {
       hint.textContent = nextHint;
@@ -362,8 +566,7 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
     }
   }
 
-  // Max 档仅在模型自身真实具备 -max 变体时展示；Orchestrator (Neon) 支持 4 档，Orchestrator (Carbon) 支持 3 档
-  const effortsToRender = MS_EFFORT_DEFS.filter((def) => def.id !== 'max' || famVarKeys.includes('max'));
+  const effortsToRender = MS_EFFORT_DEFS.filter((def) => activeSupportedKeys.includes(def.id));
   track.style.setProperty('--ms-eff-cols', String(effortsToRender.length));
 
   let thumbEl = track.querySelector(':scope > .ms-lg-thumb');
@@ -683,6 +886,7 @@ function populateDshModelSelect(models, currentModel, { stagger = false } = {}) 
   window.__msCatalogLoaded = true;
   msFamilies = buildModelFamilies(models, currentModel);
   const sp = splitModelAndEffort(currentModel, currentModel);
+  if (msFamilies.some(f => f.baseId === currentModel)) sp.baseId = currentModel;
   const hasMatchedBase = Boolean(sp.baseId && msFamilies.some((f) => f.baseId === sp.baseId));
   msSelectedBaseId = hasMatchedBase ? sp.baseId : (msFamilies[0]?.baseId || '');
   if (sp.suffixEffort) {
@@ -702,37 +906,35 @@ async function refreshDshModel(force = false, opts = {}) {
   const msgEl = document.getElementById('dshEffortMsg');
   try {
     const r = await api('/api/engine/model' + (force ? '?refresh=1' : ''));
+    if (!r?.ok) throw new Error(catalogError(r?.error));
+    if (force && !r.catalogProbed) throw new Error('后端未返回动态模型库');
     if (r.backend) currentBackend = String(r.backend);
     const isAgy = currentBackend === 'agy-cli';
-    applyBackendBranding({ backend: currentBackend });
-
-    const spActive = splitModelAndEffort(r.model || '', r.model || '');
-    const activeEffort = spActive.suffixEffort || String(r.reasoningEffort || 'medium');
-    const effortDef = MS_EFFORT_DEFS.find((d) => d.id === activeEffort);
-
-    document.getElementById('dshModelText').textContent = spActive.cleanName || r.model || '-';
-    const activeEffChip = document.getElementById('msActiveEffortChip');
-    if (activeEffChip) {
-      activeEffChip.textContent = `思考：${effortDef ? effortDef.title : activeEffort}`;
+    if (engineConfig?.backend === 'agy' && r.ok) {
+      engineConfig.model = r.model;
+      engineConfig.effort = r.reasoningEffort;
+      document.getElementById('engineCurrent').textContent = engineSummary(engineConfig);
     }
-    document.getElementById('dshProviderText').textContent = r.provider || (isAgy ? 'antigravity' : '-');
 
+    msGroupVariants = !!r.catalogProbed;
+    const option = engineConfig?.choices.find(item => item.backend === 'agy');
+    if (option) option.cached = msGroupVariants;
+    document.getElementById('dshModelRefresh').hidden = !!r.readOnly || !option?.canProbe;
+    const spActive = splitModelAndEffort(r.model || '');
+    const activeEffort = spActive.suffixEffort || String(r.reasoningEffort || 'none');
     const models = Array.isArray(r.models) ? r.models : [];
-    msAdvertisedEfforts = Array.isArray(r.options) && r.options.length ? r.options : ['low', 'medium', 'high', 'xhigh'];
-    const normalizedEff = (!activeEffort || activeEffort === 'none') ? 'medium' : activeEffort;
+    msAdvertisedEfforts = (r.options || []).filter(e => e !== 'max');
+    const normalizedEff = activeEffort;
     msSelectedEffort = normalizedEff;
-    const normDef = MS_EFFORT_DEFS.find((d) => d.id === normalizedEff);
-    populateDshModelSelect(models, r.model);
-    const matchedFam = msFamilies.find((f) => f.baseId === spActive.baseId);
-    document.getElementById('dshModelText').textContent = matchedFam?.cleanName || spActive.cleanName || r.model || '-';
-    if (activeEffChip) {
-      activeEffChip.textContent = `思考：${normDef ? normDef.title : normalizedEff}`;
-    }
+    portableModelReadOnly = !!r.readOnly || !models.length;
+    document.getElementById('dshEffortSave').disabled = portableModelReadOnly;
+    populateDshModelSelect(models, models.length ? r.model : '');
     updateLiveModelChip(r.model || '', normalizedEff);
 
     const parts = [];
-    parts.push(`已聚合为 ${msFamilies.length} 款独立基座大模型（底层共 ${models.length} 个档位路由）`);
-    parts.push('切换后自动写入配置并热更新全部 QQ 会话，互不干扰客户端日常工作区');
+    parts.push(msGroupVariants ? `AGY · ${msFamilies.length} 款模型，${models.length} 个可选组合` : '当前显示启动配置');
+    if (!models.some(item => item.id === r.model)) parts.push('当前模型未列出，选择新模型并保存后才会切换');
+    parts.push(r.readOnly ? '当前为只读模式' : '保存后从下一回合生效，单独指定模型的会话保留各自配置');
     document.getElementById('dshEffortNote').textContent = parts.join('；') + '。';
     document.getElementById('dshEffortSideEffect').textContent = '';
 
@@ -744,7 +946,7 @@ async function refreshDshModel(force = false, opts = {}) {
     return r;
   } catch (error) {
     if (msgEl) {
-      msgEl.textContent = '读取失败：' + (error?.message ?? error);
+      msgEl.textContent = '读取失败，已保留原配置。' + (error?.message ?? error);
       msgEl.className = 'meta err';
     }
     return null;

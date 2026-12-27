@@ -24,6 +24,10 @@ use std::{
     thread,
 };
 
+pub(crate) fn model_tools(permissions: &Value) -> Value {
+    tools::list(permissions)
+}
+
 #[derive(Clone)]
 struct Turn {
     key: String,

@@ -29,14 +29,6 @@ pub(super) fn page(src: &'static str) -> &'static str {
         .replace("动作权限、限频、令牌","动作权限与限频")
         .replace("体检、测试、桥接、扩展","体检、测试与桥接")
         .replace("由守护窗口启动时，重启后 5 秒自动恢复；清空工作区会归档全部 QQ 会话并清空活动日志。","仅托管运行时可重启。重启后请重新取得本副本的控制台地址。")
-        .replace("AI 推理引擎（客户端内置引擎 / agy CLI 切换）","受信 CLI 调用方式")
-        .replace("⚡ 自动（优先使用客户端内置引擎 · 免装 CLI）","常驻流式进程")
-        .replace("⌨️ 仅用独立 agy CLI 命令行引擎（关掉客户端也可后台运行）","每回合独立进程")
-        .replace("检测并保存引擎设置","保存调用方式")
-        .replace("agy CLI 可执行路径（可选）","启动时指定的可执行文件")
-        .replace("留空自动探测本机 agy / agy.exe","未配置")
-        .replace("支持纯客户端内置引擎或独立 agy CLI。","仅使用启动时授权的 CLI。")
-        .replace("id=\"obAgyBinInput\"","id=\"obAgyBinInput\" readonly")
         .replace("id=\"obWsUrl\"","id=\"obWsUrl\" readonly")
         .replace("id=\"obHttpUrl\"","id=\"obHttpUrl\" readonly")
         .replace("ws://127.0.0.1:3001","未授权正向 WS")
@@ -47,12 +39,6 @@ pub(super) fn page(src: &'static str) -> &'static str {
         .replace("后台自动提取黑话（开启后会定时开后台学习会话，桌面端会弹完成通知）","按群从历史消息自动提取候选")
         .replace("语义增强（可选）","本地向量索引")
         .replace("可按需开启「沉默判官灰区模型二审」「夜间 Sleep LLM 语义归纳」与「向量 Embedding 第三召回通道」，任意异常自动无感回退纯规则。","只统计已授权会话的本地索引。");
-    section(
-        &mut html,
-        "<option value=\"client-ls\">",
-        "<option value=\"agy-cli\">",
-        "",
-    );
     section(
         &mut html,
         "<div class=\"meta\">AGY 会从群聊中自动提取",
@@ -213,10 +199,6 @@ fn onboarding(s: &mut String) {
       .replace("或点击上方「📂 从本机配置文件导入」一键读取正确令牌后再保存。","并核对启动配置。")
       .replace("现在可以重新选择框架或点击上方「📂 读取并自动填入」再保存重连。","仅可重用启动时授权的端点。")
       .replace("清空之前保存的连接方式、端口与 Access Token","清空保存的连接端点（保留启动授权）")
-      .replace("点击下方可切换纯客户端模式。","可切换流式或单回合调用。")
-      .replace("未检测到运行中的反重力客户端或独立 agy CLI；请保持客户端开启，或点击下方配置 CLI 路径。","请在启动配置中指定受信 CLI。")
-      .replace("⚠️ 未检测到 agy CLI（推荐切换为「使用客户端内置引擎 · 免装 CLI」）","未配置受信 CLI，无法切换调用方式")
-      .replace("renderAgyEngineBadge(r.agy);","renderAgyEngineBadge(r.agy); document.getElementById('obSaveAgyBinBtn').disabled = !!r.agy.readOnly || !r.agy.binaryExists;")
       .replace("autoResearch: true","autoResearch: false")
       .replace("if (typeof loadGenericChannelConfig === 'function') void loadGenericChannelConfig();","");
     section(
@@ -443,34 +425,18 @@ pub(super) fn script(name: &str, src: &'static str) -> &'static str {
                 .join("\n");
         }
         "router" => {
-            section(
-                &mut s,
-                "    connection.textContent = ready ? '推理引擎已连接'",
-                "  if (typeof syncLiveInjectWhitelist",
-                r#"
-    const connected=status.dshConnected===true;
-    const label=connected?'已连接':ready?'已配置，待连接':'未配置';
-    connection.textContent='推理引擎'+label;
-    connection.className='status-badge '+(connected?'online':'offline');
-    metricDsh.textContent=label;
-    metricDsh.className=connected?'ok':'';
-    metricDshHint.textContent=ready?'按启动配置调用受信进程':'启动时未指定推理进程';
-  }
-"#,
+            s = s.replace(
+                "refreshPending(), refreshSocialStatus(), refreshV2Activity()",
+                "refreshPending(), refreshV2Activity()",
             );
-            s=s.replace("const engVal = engineReady ?", "const engVal = !isAgy && engineReady && !status.dshConnected?'待连接':engineReady ?")
-                .replace("const engState = engineReady ?", "const engState = !isAgy && engineReady && !status.dshConnected?'warn':engineReady ?")
-                .replace("refreshPending(), refreshSocialStatus(), refreshV2Activity()", "refreshPending(), refreshV2Activity()");
             s=s.replace("if (typeof loadGenericChannelConfig === 'function') void loadGenericChannelConfig();","")
                 .replace("void refreshExtensionsPanel();","")
                 .replace("if (fold) page = fold.dataset.route;","if(fold?.closest('[data-portable-off]')) return; if (fold) page = fold.dataset.route;")
                 .replace("if (page === 'onboarding' &&", "if ((page === 'onboarding' || page === 'models') &&")
-                .replace("未检测到 agy CLI，推荐在「机器人接入」页切换为客户端内置引擎","请检查启动配置中的受信 CLI")
                 .replace("for (const entry of featureIndex) {","for(let i=featureIndex.length-1;i>=0;i--){if(featureIndex[i].target.closest('[data-portable-off]'))featureIndex.splice(i,1)}\nfor (const entry of featureIndex) {");
         }
         "sessions" => sessions(&mut s),
         "updater-shared" => whitelist(&mut s),
-        "models" => models(&mut s),
         // Common startup and theme wiring lives after the Bilibili handlers.
         "bilibili" => {
             if let Some(i) = s.find("refresh(); refreshRoles();") {
@@ -543,40 +509,7 @@ document.getElementById('voiceSendDryRun').addEventListener('change',function(){
   if(!dryRun && !await uiConfirm('确认向 '+target+' 发送选中语音？'))return;"#)
         .replace("    voiceEntries = Array.isArray(r.voices)", "    if(!r?.ok)throw new Error(r?.error||'语音库不可用');\n    voiceEntries = Array.isArray(r.voices)")
         .replace("if (r.dryRun) {", "if (r.ok && r.dryRun) {")
-        .replace("  }\n  const endpoint = editing || exists", "    roleEditorState.name=name;\n  }\n  const endpoint = editing || exists")
-        .replace("const modelSel = document.getElementById('dshModelSelect');","if(portableModelReadOnly)return; const modelSel = document.getElementById('dshModelSelect');")
-        .replace("this.disabled = false;\n  }\n});\ndocument.getElementById('silentOn')","this.disabled = portableModelReadOnly;\n  }\n});\ndocument.getElementById('silentOn')");
-}
-
-fn models(s: &mut String) {
-    // Each configured ID is distinct, even when both foo and foo-high exist.
-    section(
-        s,
-        "function getStandaloneSupportedEfforts(fam)",
-        "function syncResolvedModelInputs()",
-        r#"
-function getStandaloneSupportedEfforts(){ return msAdvertisedEfforts; }
-let portableModelReadOnly=true;
-document.getElementById('dshEffortSave').disabled=true;
-"#,
-    );
-    *s=s.replace("const MS_EFFORT_DEFS = [", "const MS_EFFORT_DEFS = [\n  {id:'none',icon:'◎',title:'跟随模型',desc:'不指定思考强度'},")
-        .replace("if (String(item.id || '').trim().toLowerCase() === 'gemini-pro-orchestrator-argon') continue;","")
-        .replace("const baseId = m ? m[1] : id;", "const baseId = id;")
-        .replace("-(low|medium|high|xhigh|max)$/i);","-(low|medium|high|xhigh|max)$/);")
-        .replace("allowed.includes('high') && finalEffort === 'xhigh' ? 'high' : 'medium'","allowed.includes('none')?'none':allowed[0]")
-        .replace("def.id !== 'max' || famVarKeys.includes('max')", "activeSupportedKeys.includes(def.id)")
-        .replace("    if (r.backend) currentBackend",r#"
-    portableModelReadOnly=!r?.ok || !!r.readOnly;
-    document.getElementById('dshEffortSave').disabled=portableModelReadOnly;
-    if(!r?.ok)throw new Error(r?.error==='model_not_configured'?'启动配置未指定模型':r?.error||'模型库不可用');
-    if (r.backend) currentBackend"#)
-        .replace("Array.isArray(r.options) && r.options.length ? r.options : ['low', 'medium', 'high', 'xhigh']","(r.options||[]).filter(e=>e!=='max')")
-        .replace("(!activeEffort || activeEffort === 'none') ? 'medium' : activeEffort", "activeEffort")
-        .replace("已聚合为 ${msFamilies.length} 款独立基座大模型（底层共 ${models.length} 个档位路由）","启动配置授权 ${models.length} 个模型")
-        .replace("parts.push('切换后自动写入配置并热更新全部 QQ 会话，互不干扰客户端日常工作区');","parts.push(r.readOnly?'当前为只读模式':'保存后从下一回合生效，单独指定模型的会话保留各自配置');")
-        .replace("款基座模型","个模型")
-        .replace("AGY 引擎","Rust 独立版").replace("QQ ↔ AGY 独立引擎","独立运行时").replace("AGY 推理引擎","受信推理引擎");
+        .replace("  }\n  const endpoint = editing || exists", "    roleEditorState.name=name;\n  }\n  const endpoint = editing || exists");
 }
 
 fn social(s: &mut String) {

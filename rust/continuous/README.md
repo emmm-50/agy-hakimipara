@@ -40,9 +40,68 @@
 
 导入只读源文件，创建 `profiles/demo.json`、`history/profile-demo.sqlite` 及相应媒体目录。必须显式选用批次。用 `--use default` 可切回空配置。重导核对映射后的设置、媒体和数据库快照，保持已有运行数据。源批次变化时另取名字。缺失已导入库或快照标记不匹配时拒绝启动。备份时应在停止后保留整个数据根目录。Rust 不直接写旧库，不提供双向同步。
 
-导入报告区分跳过项、归档项和已生效内容。无法安全绑定到会话的旧记录不会用于召回。未带入原凭据、正在进行的模型回合或旧的发送授权。缺失自号时保留授权只读查询并禁用唤醒，准备合成批次时可在源配置设置 `selfUserId`。缺失模式默认采用 reserved2，未知非私有代理预设会标记 `needsPresetReview` 并禁用自动唤醒。
+导入报告区分跳过项、归档项和已生效内容。无法安全绑定到会话的旧记录不会用于召回。未带入原凭据、正在进行的模型回合或旧的发送授权。缺失自号时保留授权只读查询并禁用唤醒，准备合成批次时可在源配置设置 `selfUserId`。缺失模式默认采用 reserved2，未知非私有代理预设会标记 `needsPresetReview` 并禁用自动唤醒。宿主对显式设为 false 的 `config.permissions.canWake` 或 `config.policy.canWake` 保留已授权的历史记录和查询，禁止新消息、通知及既有定时项自动派发。旧式离线样例未提供该字段时保持原行为。
 
 仅在另行授权的环境配置传输。私有配置内的 `runtime.model` 或 `runtime.onebot` 可以显式选择 `"imported"`，使用已清洗的旧参数，也可直接提供对象。模型必须另设顶层 `modelBin` 绝对路径。顶层 `persistentHome=true` 时，`--model-home private:40001` 这类命令可为当前配置和指定会话准备独立模型目录，不继承日常登录。网关只支持本机回环，反向监听默认分配临时端口。启用顶层 `useAuthFile` 时从数据根目录 `tmp/<批次名>.auth` 读取 0600 的独立认证文件。账号绑定、发送审核、工具权限和 `runtime.services.online` 分开检查。直接 JSONL 的 `--runtime` 仍要求合成模式。托管配置的非合成模式另要求有效自号，不允许后续从标准输入注入业务事件。
+
+### 选择整个实例的模型后端
+
+在停用的私有配置中设置顶层 `modelBin` 和 `runtime.model`。一个实例只运行一个后端，重启后生效。不按群、私聊或消息分流，不在失败时改用其他供应商。省略 `backend`、显式指定 `agy` 或使用原有 AGY 导入配置时沿用原行为。Codex 和 DSH 只使用全局指定的模型和档位，忽略以前保存的 AGY 模型选择。
+
+| `backend` | 程序和协议 | `effort` 可选值 |
+| --- | --- | --- |
+| `agy` | AGY CLI，默认 `stream`，也支持 `print` | 沿用已有配置 |
+| `codex` | Codex CLI 的 `app-server`，常驻，按线程续接 | low、medium、high、xhigh |
+| `dsh` | DeepSeek Harness 的 `headless --json`，每轮启动并按会话 ID 续接 | low、high、max |
+
+下例只列需要合并的字段。保留原配置中的 `runtime.synthetic` 和其他设置。把 `modelBin` 换成本机受信任的绝对路径。新后端必须明确指定模型，省略档位或填 `none` 由对应 CLI 决定。模式由后端确定，不必再写 `mode`。
+
+```json
+{
+  "modelBin": "/opt/bin/codex",
+  "persistentHome": true,
+  "runtime": {
+    "model": {"backend": "codex", "model": "gpt-6.3-astra", "effort": "medium", "mcp": true}
+  }
+}
+```
+
+使用 DSH 时，将程序改为支持外部 `DSH_HOME` 的 DSH 可执行入口，示例为 `/opt/dsh/dsh.sh`，再把 `runtime.model` 整体换成 `{"backend":"dsh","model":"deepseek-flash","effort":"high","mcp":true}`。启动器需自行找到适配的 Node.js。请勿使用会自行追加任务参数、写入日常任务日志的委派脚本。
+
+#### 在控制台切换（实验功能）
+
+进入「模型与引擎」，先选后端，再选模型和推理强度。托管实例需要控制台、状态读取、模型管理和运行管理权限。浏览器只能提交后端名称、模型和档位。程序路径和登录由本机管理。
+
+- 使用 AGY 时，进入模型页会在没有缓存时调用 `agy models`。点击「刷新模型库」可以重新读取。相同模型的不同档位合并展示。没有独立档位的条目跟随模型。点击「应用模型与思考程度」后从下一轮生效，会话单独设置继续保留。
+- Codex 从独立的 `CODEX_HOME` 运行 `codex debug models`。展示 CLI 返回的可见模型与适配器支持的档位。没有专用登录时，仅预览 CLI 内置目录，预览不能用于保存。模型库不保证余额或调用权限。
+- DSH 使用 `deepseek-official` 的 `GET https://api.deepseek.com/models`，限本机为该会话准备的密钥，不跟随重定向。档位按 DSH 适配器支持的范围显示。缺少密钥时提示配置。
+- 切换后端、修改 Codex 或 DSH 的全局模型，需要保存并重启桥接。待生效选择可撤销。切回 AGY 会恢复原有 AGY 全局和会话设置，随后可在模型卡片调整。
+- 每次只刷新一个目录。刷新失败保留已有选择和上次成功的列表。缓存保存在副本数据根目录的私有文件，按配置、程序、后端和来源会话区分。多群时用顶层 `modelCatalogScope` 指定白名单中的会话。只有一个群时优先用该群，没有群且只有一个私聊时用该私聊。其他会话仍分别登录，各账号实际权限可能不同。
+
+下面是为 AGY 实例添加两个备选后端的示例。只填已授权程序的真实路径，先准备好各会话的专用登录，再启用对应后端。
+
+```json
+{
+  "persistentHome": true,
+  "modelCatalogScope": "group:1001",
+  "modelBackends": {
+    "codex": {"modelBin": "/opt/bin/codex"},
+    "dsh": {"modelBin": "/opt/dsh/dsh.sh"}
+  }
+}
+```
+
+原始后端继续使用顶层 `modelBin`。可选的 `modelBackends.<后端>.models` 按模型 ID 映射到允许的档位数组，设置后将限制动态列表。AGY 还遵守 `config.allowedModels`。原始后端为 Codex 或 DSH 时，可配置 `modelBackends.agy` 的 `modelBin`、`model` 和 `mode`。
+
+全局选择保存在顶层 `modelSelection`。私有配置文件改动后需重启。要回到原始后端，可在停用副本后移除 `modelSelection`。普通 AGY 模型选择和会话覆盖沿用原有数据库。
+
+**独立登录与工具。** 托管运行需开启 `persistentHome` 并为每个授权会话单独准备凭据。用 `--model-home private:40001` 取得该会话目录，以下路径均相对于该目录。目录权限用 0700，不链接日常开发目录。后端、账号、角色、会话或初始提示变化可能使旧续接标识失效。历史与角色保留在宿主，原生线程不会跨后端传递。
+
+- Codex 在 `codex/.codex` 保存独立登录和线程。从空目录使用该会话的 `HOME`（`codex` 子目录）与 `CODEX_HOME`（`codex/.codex`）执行 `codex login`。不要在其中放 `config.toml`。适配器要求只读的专用权限配置，关闭内置命令、插件、联网搜索和生图，不批准交互请求。只有当前线程及回合成功结束且标记为 `final_answer` 的可展示正文才可直出。未标记最终阶段的模型会取消该轮。
+- DSH 从 `dsh/.dsh/api-key` 读取单行密钥，文件必须为 0600 的普通文件，拒绝链接。专用只读配置只放行该轮已有权限的 OneBot MCP 工具。DSH 的思考事件可能延后或截断，思考字数与计时只针对实际收到的事件。只有最后的回合和 `final` 都成功、会话 ID 匹配且进程正常退出才接受回复。
+- 两者都支持 `mcp:false`。启用时，工具请求仍由 Rust 按当前会话与授权复核。AGY 本地图片目录不会提供给其他后端。未登录、缺少密钥或额度不足时不会把报错发进 QQ。直接运行合成 `--runtime` 使用临时目录，不能借用托管凭据。
+
+控制台已用隔离托管副本验证模型与档位联动、保存、撤销、重启生效和 AGY 设置保留。用 Codex CLI 0.177.3 在空登录下验证了建线程、权限配置、OneBot MCP 工具发现和未登录取消。DSH 0.3.0-rc.5 仅核对命令、配置合成、事件协议和缺少密钥时的取消。未验证真实推理、跨进程续接、实际模型工具调用或 QQ 收发。
 
 ### 模型选择和会话续接
 
@@ -116,7 +175,7 @@
 
 - `plan` 给出延迟安排，`outcome` 给出收尾建议（无动作计数、唤醒配置重置、回复与耗时），不适用时可为 null。
 - `result` 沿用 `message` 的结构。当前按 reserved2 开启直出。只有轮次完成、会话键及去空白后的正文非空，且没有静默轮次、工具发送成功、显式标读或显式设置唤醒配置，才考虑直出。
-- 自动回执有两种触发条件。`result.direct.kind="silent"` 可直接确认，`"reply"` 还要求确认发送的数组非空。展示记录和非预览触发项用于计算连续已读水位，单纯引用不能跨过未展示的缺口。`result.markedCount` 和 `result.state` 是本轮计算结果，不代表服务端已写入。
+- 自动回执有两种触发条件。`result.direct.kind="silent"` 可直接确认，`"reply"` 要求整批正文均确认发送。部分成功只记录已发内容，保留未读。展示记录和非预览触发项用于计算连续已读水位，单纯引用不能跨过未展示的缺口。`result.markedCount` 和 `result.state` 是本轮计算结果，不代表服务端已写入。
 
 ## 从入队前开始回放
 
@@ -323,6 +382,12 @@ getMemory、updateMemory、removeMemory 分别要求 canReadMemory、canUpdateMe
 
 首批 11 项用合成事件通过同一 JSONL 入口验证，响应均不带内部 st。跨会话 key、工具参数内篡改权限及未知工具名均被拒绝。未映射的操作不会回退为任意会话命令。
 
+## 宿主的会话边界
+
+- `config.context.privateReadGroupMemory=true` 才会在 reserved2 私聊首轮或上下文轮换时从本机授权群读取近期摘要。需已授予读取记忆、近期和未读权限。主人可以查看明确允许的群。普通好友必须在私聊白名单内，只展示带消息 ID 的本人发言，相同昵称、相邻机器人回复或其他人的发言均不作为身份依据。会话层仍拒绝外部传入群语料。撤销权限后会更新后续上下文，不能撤回已交给模型的文字。
+- `/silent` 或 `/quiet` 不因上一条管理命令待确认而失效，忙时命令本身的提示可能不发送。静默阻止普通 AI 尚未交付的后续分段，已提交到传输层的请求仍可回收回执。恢复发言不会重启已拦截的旧批次。主人私聊与管理端操作沿用原授权。管理命令的 `message_id` 缺失或为 null 时回退到 `msg_id`。
+- 如需限制原始历史，可信启动配置 `config.maxRawEvents` 可设为正整数。手动整理或刷新记忆时，每个授权会话分别保留最近相应条数。**该设置也会裁剪已导入的历史。** 默认不设置或设为 0 都保留原记录，控制台请求体不能指定删除预算。
+
 ## 由 Rust 管理回合的离线宿主
 
 `--host` 与 `--sessions` 二选一，可搭配上述隔离库和持久化参数。普通模式每行输入的 now 由可信上层传入，必须单调不减；实时模式由宿主自行计时。可信 init 和 configure 提供完整配置，普通消息与模型只交事件或结果。不得提供真实数据和凭据。输入只应来自能区分控制命令、业务消息与模型回传的可信调用方，标准输入没有身份认证。
@@ -363,6 +428,8 @@ JSONL
 
 ### 宿主控制台和数据范围
 
+`--console` 输出的地址含访问令牌，默认只在当前标签页保存授权。若希望个人浏览器跨标签页记住授权，首次打开时在这个地址末尾加 `&remember=1`。页面加载后可收藏去掉令牌的地址。令牌会保存在当前浏览器用户资料中该站点的本地存储里，能使用这份用户资料的人也能进入控制台。清除该站点数据并关闭所有控制台标签页即可取消记住授权。
+
 可信控制请求使用 `{"op":"console","now":21000,"request":{"method":"GET","path":"/api/sessions"}}`。配置需授予 canUseConsole 与该操作的具体权限，例如 canReadStatus。单会话可在顶层指定 key，或在 request.query、request.body 中指定 key、scope 或 groupId。冲突或未获授权的范围会被拒绝。角色卡、初始提示词与会话提示覆盖默认只保留在进程内。configure 用完整可信配置替换旧配置，已开始的回合不会因此获得更大的工具权限。
 
 - 已接入的控制操作涵盖状态、会话列表、角色与提示词、用量、部分实时统计、唤醒配置、上下文轮转和单会话重置。compact 只重置上下文统计，保留短期消息。reset 删除指定键的短期会话、回执、去重与排队状态，终止旧回合，独立历史、事实和共享记忆继续保留。在线更新请求始终拒绝。
@@ -377,13 +444,13 @@ JSONL
 
 | 范围 | 入口和生效条件 |
 | --- | --- |
-| 模型 | `canManageModels` 允许在 `/api/engine/model` 选择启动型号或 `allowedModels` 中的标签，档位来自启动值与 `allowedEfforts`。`/api/session/model` 还要指定 key，可用 `inherit=true` 恢复继承。切换从下一轮生效。角色卡、初始提示或模型变化时为该键重新准备引导，重启也不会续用旧进程。 |
+| 模型 | 静态配置下，`canManageModels` 允许在 `/api/engine/model` 选择启动型号或 `allowedModels` 中的标签，档位来自启动值与 `allowedEfforts`。`/api/session/model` 还要指定 key，可用 `inherit=true` 恢复继承。切换从下一轮生效。角色卡、初始提示或模型变化时为该键重新准备引导，重启也不会续用旧进程。 |
 | 群和私聊 | `canManageWhitelist` 只允许在启动策略内停用和恢复。不能更换主人。`canManagePermissions` 调整群动作限制，不能越过可信授权。私聊仍校验私聊和对应工具授权。 |
 | 静默与调度 | `canManageSilence` 控制 `/api/silence-judge` 的 off、shadow、active 与阈值。`canManageRoles` 管理角色和静默模式。`canSetWakeConfig` 管理授权唤醒配置和自定义预设。`canManageActivity` 控制暂停。`canWake`、`canAbortTurn`、`canResetSession` 分别控制唤醒、中止和重置。 |
 | 插话 | `canInjectTurn` 允许 `POST /api/live/inject` 提交 key 和至多 4000 个 UTF-16 单元的 text。与同键任务串行，返回 queued 仅表示入队。指令不记成群友消息，不交付未读快照，不允许普通正文直出或自动标读。 |
 | 控制消息 | 群友斜杠命令不交模型。已确认主人可按相应控制台权限使用 /status、/reset、/new、/role、/silent、/quiet、/active、/speak。命令回复、受限复读和入群模板均使用发送计划，只有成功确认后才记自发消息，不抬读水位。 |
 | 反馈 | `canReportFeedback` 允许报告，`canReadFeedback` 允许查看，清空另需 `canClearFeedback`。每键每分钟 5 条、每小时 20 条，默认 500 个 UTF-16 单元，总共保留最近 500 条。敏感内容拒绝，不外发通知。持久会话可恢复正文，限频计数留在进程内。 |
-| 提醒 | 需隔离库。控制台使用 `canManageReminders`，模型使用 `canUseReminders`。到期和手动测试复核该键的提醒、唤醒和已审核发送权限。到点只排入模型指令，经工具请求和回执完成发送。静默、暂停或撤权时不派发。 |
+| 提醒 | 需隔离库。控制台使用 `canManageReminders`，模型使用 `canUseReminders`。到期和手动测试复核该键的提醒、唤醒和已审核发送权限。启用 `speakVoice` 且运行时 TTS、有效语音权限和文本发送权限都允许时，提示模型可调用 `qq_speak` 追加一条短语音。是否调用由模型决定。到点只排入模型指令，经工具请求和回执完成发送。静默、暂停或撤权时不派发。 |
 | 共享记忆 | 模型工具分别需要 `canReadSharedMemory`、`canWriteSharedMemory`。主人私聊可读私密层。群只读公开层，非主人写入另需 `policy.sharedMemory.allowCatWritePublic=true`，公开写入还要可信 `sharedPublicApproved=true`。管理 MCP 的 desktop_hakimi_memory_list、add、delete 与模型工具隔离。 |
 
 兼容文本别名需 `canUseTextAliases`。互动另需 `canSendPoke`、`canReactEmoji` 或 `canRecallMessage`，同时校验准备时和当前的发送、读取、会话范围与审核。互动只派发固定动作，使用 toolSend 和 confirmSend 追认。撤回只接受本键近期可见、带成功消息 ID 的自发记录，重撤和外部消息被拒绝。
@@ -417,10 +484,10 @@ JSONL
 ### 模型与工具
 
 - 兼容 CLI 必须由可信启动命令显式给出 `--model-bin 绝对路径`，并在 runtime.model 配置 mode、model 和可选 effort。只在授权的合成隔离环境使用。消息和控制台无法指定可执行文件。命令按参数数组直接执行，清空继承环境，不经过 shell，不自动跳过模型权限。
-- 模式 stream 使用逐行 stream-json，同键常驻，按 result 收束。模式 print 使用 `--print=`，并要求冷进程成功退出。每个键各有独立 HOME，空闲回收后可在本次运行内沿用底层会话。轮转使用新工作区。正文上限为 24000 个 UTF-16 单元，超长按原规则附截断提示。模型步骤只保留必要字段和数字用量，不把思考、工具日志或 stderr 当作实际回执。单步思考默认上限 75 秒和 5500 个 UTF-16 单元，maxThinkingMs 和 maxThinkingChars 各自设为 0 可关闭对应限制。默认最多保留 4 个热进程，warmIdleTtlMs 默认 2 小时，turnTimeoutMs 默认 10 分钟无活动，另受宿主回合租期约束。
+- AGY 模式 stream 使用逐行 stream-json，同键常驻，按 result 收束。模式 print 使用 `--print=`，并要求冷进程成功退出。每个键各有独立 HOME，空闲回收后可在本次运行内沿用底层会话。轮转使用新工作区。正文预算为 24,000 个 UTF-16 单元。普通会话在冻结回执前为唤醒引导和快照留出空间，辅助段放不下时整段省略。引导和快照自身仍超限时移除快照，不新增可标读水位，按权限提示补读。最终传输仍保留截断保护。模型步骤只保留必要字段和数字用量，不把思考、工具日志或 stderr 当作实际回执。单步思考默认上限 75 秒和 5500 个 UTF-16 单元，maxThinkingMs 和 maxThinkingChars 各自设为 0 可关闭对应限制。默认最多保留 4 个热进程，warmIdleTtlMs 默认 2 小时，turnTimeoutMs 默认 10 分钟无活动，另受宿主回合租期约束。
 - 模型工具在每次子进程的独立工作目录内注册，`--mcp` 经私有 Unix 套接字转发。每次工具调用绑定当时的回合及权限。runtime.model.mcp=false 可以关闭。runtime.adminMcp=true 独立提供仅供操作员使用的 `--mcp-console` 套接字，管理路径不注入模型。控制台 App 使用随程序内嵌的 ext-apps 资源。
 
-隔离工作区只生成本仓 `cat-workspace/AGENTS.md` 的会话约束、静态插件清单、当前 MCP 注册和 PreToolUse 配置。旧工具传令牌说明已移除。`--guard <私有模型套接字>` 从标准输入读一条工具请求，向当前绑定核对工具名与目标键。无绑定、管理工具、命令、文件操作、未知请求和异群均拒绝。`--guard -` 用于工具关闭的工作区。实际调用仍要再次检查权限。此钩子依赖兼容 CLI 执行，不能隔离任意不可信可执行文件。
+AGY 隔离工作区只生成本仓 `cat-workspace/AGENTS.md` 的会话约束、静态插件清单、当前 MCP 注册和 PreToolUse 配置。旧工具传令牌说明已移除。`--guard <私有模型套接字>` 从标准输入读一条工具请求，向当前绑定核对工具名与目标键。无绑定、管理工具、命令、文件操作、未知请求和异群均拒绝。`--guard -` 用于工具关闭的工作区。实际调用仍要再次检查权限。此钩子依赖兼容 CLI 执行，不能隔离任意不可信可执行文件。
 
 ### 消息与控制台
 
