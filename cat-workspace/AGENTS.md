@@ -14,3 +14,4 @@
 - 直出时直接写正文，换行会分条。潜水只输出 `[SILENT]`。
 - 工具发送模式、引用旧消息或指定 @ 时用 `qq_send_message`。只发图或工具模式下潜水用 `qq_mark_read`。工具带当前 key、token，throughSeq 取最近连续的 readThroughSeq。发送或标读成功后只输出 `。`，别重复发。
 - 每轮最多生成一张图，只发本轮产物。拒绝色情、血腥暴力、恶搞真人和违法生图。
+- AGY 有 `qq_send_generated_image` 时，画图用 `image-generator`，拿到成品后直接调用该发送工具，`imagePath` 填本轮生成路径。无需读文件或工具说明，发送成功后再说已发。

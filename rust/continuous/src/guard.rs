@@ -1,5 +1,5 @@
-//! PreToolUse for this runtime's bound MCP endpoint only. No ambient session
-//! discovery or external tool fallback. The MCP dispatcher remains authoritative.
+//! PreToolUse checks the current turn. AGY drawing uses the generated-image
+//! grant, and delivery still goes through the MCP dispatcher.
 use serde_json::{json, Value};
 use std::{
     io::{self, Read, Write},
@@ -48,7 +48,38 @@ fn allowed(path: &Path, payload: &Value) -> Option<Value> {
         (payload, &["tool_input", "arguments", "args"]),
     ])?;
     let params = args(raw)?;
-    let (tool, parameters, server) = if name == "call_mcp_tool" {
+    // AGY may delegate drawing or call the image tool directly. Never pass
+    // through generic subagent options or caller-supplied reference paths.
+    let (tool, parameters, server) = if matches!(name, "invoke_subagent" | "generate_image") {
+        let fields = params.as_object()?;
+        if !params["Prompt"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return None;
+        }
+        let valid = if name == "invoke_subagent" {
+            params["TypeName"] == "image-generator"
+                && fields.iter().all(|(k, v)| {
+                    matches!(k.as_str(), "TypeName" | "Role" | "Prompt") && v.is_string()
+                })
+        } else {
+            fields.iter().all(|(k, v)| match k.as_str() {
+                "Prompt" => true,
+                "ImageName" => v.as_str().is_some_and(|s| {
+                    !s.is_empty()
+                        && s.chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+                }),
+                "ImagePaths" => v.as_array().is_some_and(Vec::is_empty),
+                _ => false,
+            })
+        };
+        if !valid {
+            return None;
+        }
+        ("qq_send_generated_image", params.clone(), None)
+    } else if name == "call_mcp_tool" {
         let server =
             select(&[(&params, &["ServerName", "serverName", "server_name"])])??.as_str()?;
         if !matches!(server, "onebot" | "qq-cat-runtime_onebot") {
