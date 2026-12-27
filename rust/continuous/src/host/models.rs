@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct Models {
     names: Vec<String>,
+    catalog: Option<Vec<String>>,
     efforts: Vec<String>,
     selected: BTreeMap<String, Value>,
     persist: bool,
@@ -73,11 +74,13 @@ impl Models {
             persist: cfg["persistConsoleSettings"] == true,
             ..Default::default()
         };
+        this.apply_catalog(&cfg["agyCatalog"]);
         if !name.is_empty() {
             this.selected
                 .insert("".into(), json!({"model":name,"reasoningEffort":level}));
         }
         if this.persist
+            && cfg["fixedBackendModel"] != true
             && cfg["permissions"]["canManageModels"] == true
             && cfg["policy"]["canManageModels"] != false
         {
@@ -136,13 +139,40 @@ impl Models {
                 }
                 if let Ok(value) = this.validate(&name, &level) {
                     this.selected.insert(key, value);
+                } else if this.catalog.is_some()
+                    && cfg.get("allowedModels").is_none()
+                    && cfg["agyCatalog"]["restricted"] != true
+                    && label(&name)
+                    && effort(&level)
+                    && embedded(&name).is_none_or(|e| e == level)
+                {
+                    // Keep previously saved overrides on a transient catalog change.
+                    this.selected
+                        .insert(key, json!({"model":name,"reasoningEffort":level}));
                 }
             }
         }
         Ok(this)
     }
+    fn apply_catalog(&mut self, entry: &Value) {
+        if entry["cached"] == true {
+            let ids = entry["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["id"].as_str().filter(|s| label(s)).map(str::to_owned))
+                .collect();
+            self.catalog = Some(ids);
+        }
+    }
     fn validate(&self, name: &str, level: &str) -> Result<Value> {
-        if !self.names.iter().any(|m| m == name) {
+        if !self
+            .catalog
+            .as_ref()
+            .unwrap_or(&self.names)
+            .iter()
+            .any(|m| m == name)
+        {
             return Err("model_denied");
         }
         let level = if let Some(fixed) = embedded(name) {
@@ -151,7 +181,10 @@ impl Models {
             }
             fixed
         } else {
-            if level == "max" || !self.efforts.iter().any(|e| e == level) {
+            if self.catalog.is_some() && level != "none"
+                || self.catalog.is_none()
+                    && (level == "max" || !self.efforts.iter().any(|e| e == level))
+            {
                 return Err("effort_denied");
             }
             level
@@ -164,10 +197,18 @@ impl Models {
 }
 
 impl Host {
+    pub fn set_agy_catalog(&mut self, entry: &Value) {
+        self.models.apply_catalog(entry);
+    }
+    pub fn valid_model_label(id: &str) -> bool {
+        label(id)
+    }
+
     pub(super) fn model_settings(&mut self, input: &Value, post: bool) -> Result<Value> {
         let key = input["key"].as_str().unwrap_or_default();
-        let allowed =
-            input["canManageModels"] == true && input["policy"]["canManageModels"] != false;
+        let allowed = self.config["fixedBackendModel"] != true
+            && input["canManageModels"] == true
+            && input["policy"]["canManageModels"] != false;
         if input["canReadStatus"] != true || (post && !allowed) {
             return Err("console_denied");
         }
@@ -245,6 +286,16 @@ impl Host {
             "models":models.names.iter().map(|name|json!({"id":name,"name":name})).collect::<Vec<_>>(),
             "options":models.efforts,"model":current["model"],"reasoningEffort":current["reasoningEffort"],"key":key,
             "inherited":!key.is_empty()&&!models.selected.contains_key(key)});
+        if let Some(ids) = &models.catalog {
+            out["models"] = json!(ids
+                .iter()
+                .map(|id| json!({"id":id,"name":id}))
+                .collect::<Vec<_>>());
+            out["options"] = json!(["none"]);
+            out["catalogProbed"] = true.into();
+            out["catalogSource"] = "agy-cli".into();
+            out["backend"] = "agy-cli".into();
+        }
         if post {
             out["effective"] = "next_turn".into();
         }

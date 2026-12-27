@@ -242,20 +242,53 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    fn can_select_engine(&self) -> bool {
+        self.managed
+            && self.host.service_console("canManageRuntime", "", false)
+            && self.host.service_console("canManageModels", "", false)
+            && self.host.service_console("canReadStatus", "", false)
+    }
+
     fn engine_view(&self) -> Value {
         let pool = self.pool.as_ref();
         let info = pool.map(model::Pool::info).unwrap_or_default();
         let binary = pool.map(model::Pool::binary);
         let exists = binary.is_some_and(Path::is_file);
         let path = binary.and_then(Path::to_str).unwrap_or("");
-        json!({"ok":true,"configured":pool.is_some(),"readOnly":!self.host.service_console("canManageRuntime","",false),
-            "backendMode":if info["mode"]=="print"{"agy-cli"}else{"auto"},
-            "activeBackend":if pool.is_some(){"agy-cli"}else{"unconfigured"},
+        let (name, mode) = match pool.map(model::Pool::backend) {
+            Some(model::Backend::Agy) => (
+                "agy-cli",
+                if info["mode"] == "print" {
+                    "agy-cli"
+                } else {
+                    "auto"
+                },
+            ),
+            Some(backend) => (backend.name(), backend.name()),
+            None => ("unconfigured", "auto"),
+        };
+        let read_only = pool.is_some_and(|p| p.backend() != model::Backend::Agy)
+            || !self.host.service_console("canManageRuntime", "", false);
+        json!({"ok":true,"configured":pool.is_some(),"readOnly":read_only,
+            "backendMode":mode,"activeBackend":name,"backend":info["backend"],
+            "choices":self.engines.choices,"pending":self.engines.pending,"canSelect":self.can_select_engine(),
             "clientLsConnected":false,"clientLsAddress":"","binaryPath":path,"resolvedBinaryPath":path,
             "configuredPath":path,"binaryExists":exists,"mode":info["mode"],"model":info["model"],
             "effort":info["effort"],"running":pool.is_some_and(model::Pool::connected)})
     }
     fn set_engine(&mut self, body: &Value) -> Result<Value> {
+        if body.get("backend").is_some() || body.get("discard").is_some() {
+            if !self.can_select_engine() {
+                return Err("console_denied");
+            }
+            let current = self
+                .pool
+                .as_ref()
+                .map(model::Pool::info)
+                .unwrap_or_default();
+            self.engines.select(body, &current)?;
+            return Ok(self.engine_view());
+        }
         if !only(body, &["backendMode", "binaryPath"]) {
             return Err("invalid_model_request");
         }
@@ -268,6 +301,9 @@ impl Runtime<'_> {
         }
         if !pool.binary().is_file() {
             return Err("invalid_model_binary");
+        }
+        if pool.backend() != model::Backend::Agy {
+            return Err("backend_profile_required");
         }
         let stream = match body["backendMode"].as_str() {
             Some("auto") => true,

@@ -1,6 +1,7 @@
 //! Relocatable local installation. All selectors are profile names, never
 //! arbitrary directories, shell snippets, desktop locations or URLs.
 pub(crate) mod astra;
+pub(crate) mod engines;
 mod supervisor;
 use crate::{http_console::random_hex, legacy_config, mcp};
 use hakimi_continuous::{data_root, legacy_db, open_history, Host, Sessions};
@@ -42,7 +43,7 @@ fn read(path: &Path) -> Result<Value> {
     f.read_to_end(&mut raw)?;
     serde_json::from_slice(&raw).map_err(|_| fail("invalid_profile_json"))
 }
-fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| fail("invalid_path"))?;
     let tmp = parent.join(random_hex::<12>().map_err(fail)?);
     let mut f = OpenOptions::new()
@@ -180,9 +181,11 @@ fn resolved(id: &str) -> Result<Value> {
             return Err(fail("invalid_profile_transport"));
         }
     }
+    engines::resolve(&mut cfg)?;
     // Opt in only from a trusted local profile. A narrower operator-supplied
     // catalog always wins over labels recovered from a legacy snapshot.
-    if cfg["restoreSessionModels"] == true {
+    let backend = crate::runtime::validate_backend(&cfg["runtime"]["model"]).map_err(fail)?;
+    if backend == "agy" && cfg["restoreSessionModels"] == true {
         let selections = cfg["config"]["legacyImport"]["startup"]["modelSelections"].clone();
         let entries = selections
             .as_object()
@@ -543,7 +546,7 @@ pub fn command() -> Option<Result<()>> {
                     let _lock = supervisor::lock()?;
                     verify(&id, &cfg)?
                 }
-                json!({"ok":true,"profile":id,"history":db_path.is_file(),"runtime":running,"modelConfigured":cfg["runtime"]["model"].is_object(),"onebotConfigured":cfg["runtime"]["onebot"].is_object(),"online":cfg["runtime"]["services"]["online"]==true,"ffmpeg":Path::new("/usr/bin/ffmpeg").is_file(),"ffprobe":Path::new("/usr/bin/ffprobe").is_file()})
+                json!({"ok":true,"profile":id,"history":db_path.is_file(),"runtime":running,"modelBackend":cfg["runtime"]["model"].as_object().map(|m|m.get("backend").and_then(Value::as_str).unwrap_or("agy")),"modelConfigured":cfg["runtime"]["model"].is_object(),"onebotConfigured":cfg["runtime"]["onebot"].is_object(),"online":cfg["runtime"]["services"]["online"]==true,"ffmpeg":Path::new("/usr/bin/ffmpeg").is_file(),"ffprobe":Path::new("/usr/bin/ffprobe").is_file()})
             }
             "--status" => match supervisor::request("status") {
                 Err(e) if e.to_string() == "instance_not_running" => {
@@ -583,6 +586,14 @@ pub(crate) fn restart() {
 pub(crate) fn persist_stream(stream: bool) -> Result<()> {
     let path = settings(&active()?);
     let mut init = read(&path)?;
+    // The running process is AGY even if a different backend is pending.
+    if !engines::native(&init, "agy") {
+        if !init["modelBackends"]["agy"].is_object() {
+            return Err(fail("model_not_configured"));
+        }
+        init["modelBackends"]["agy"]["mode"] = if stream { "stream" } else { "print" }.into();
+        return save(&path, &init);
+    }
     if init["runtime"]["model"] == "imported" {
         init["runtime"]["model"] = init["config"]["legacyImport"]["startup"]["model"].clone();
     }

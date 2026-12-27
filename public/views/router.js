@@ -263,7 +263,11 @@ function setConsolePage(page, { updateHash = true, focus = false, target = '' } 
   }
   closeConsoleSearch();
   if (newGroup) triggerPageCardCascade(group);
-  if (page === 'models') requestAnimationFrame(() => syncLiquidEffortThumb({ immediate: true }));
+  if ((page === 'models' || group === 'sessions') && !engineConfig) void refreshEngineConfig();
+  if (page === 'models' && engineConfig) {
+    if (!engine.reload.disabled) void loadSelectedCatalog();
+    requestAnimationFrame(() => syncLiquidEffortThumb({ immediate: true }));
+  }
   if (page === 'overview') {
     void refreshOverviewCostMetric();
   }
@@ -498,7 +502,7 @@ function renderSidebarServiceMonitor(status) {
     syncBridgeUptimeClock(null);
     setSidebarMonitorPill('err', '离线');
     setSidebarMonitorRow('smRowOnebot', 'smDotOnebot', 'smNameOnebot', 'smValOnebot', 'OneBot', 'err', '未知');
-    setSidebarMonitorRow('smRowEngine', 'smDotEngine', 'smNameEngine', 'smValEngine', 'AGY 引擎', 'err', '离线');
+    setSidebarMonitorRow('smRowEngine', 'smDotEngine', 'smNameEngine', 'smValEngine', '推理引擎', 'err', '离线');
     setSidebarMonitorRow('smRowBridge', 'smDotBridge', 'smNameBridge', 'smValBridge', 'Bridge', 'err', '已断开');
     return;
   }
@@ -511,19 +515,9 @@ function renderSidebarServiceMonitor(status) {
   setSidebarMonitorRow('smRowOnebot', 'smDotOnebot', 'smNameOnebot', 'smValOnebot', obName, obState, obVal);
 
   // 2. 推理引擎状态
-  const isAgy = (status.backend || currentBackend) === 'agy-cli';
-  const agy = status.agy || {};
-  const useClientLs = isAgy && agy.backend === 'client-ls';
-  const ready = status.dshReady !== undefined ? Boolean(status.dshReady) : Boolean(status.dshConnected);
-  const engineReady = isAgy
-    ? (agy.engineReady !== undefined
-      ? Boolean(agy.engineReady)
-      : (useClientLs ? Boolean(agy.clientLsConnected) : (agy.binaryExists !== undefined ? Boolean(agy.binaryExists) : ready)))
-    : ready;
-  const activeTurns = Number.isFinite(Number(agy.activeTurns)) ? Number(agy.activeTurns) : 0;
-  const engName = isAgy ? (useClientLs ? 'AGY 内置' : 'AGY CLI') : '推理引擎';
-  const engState = engineReady ? 'ok' : 'err';
-  const engVal = engineReady ? (activeTurns > 0 ? `思考中 (${activeTurns})` : '运行中') : '未就绪';
+  const engName = engineName(status.modelBackend);
+  const engState = status.dshConnected ? 'ok' : status.dshReady ? 'warn' : 'err';
+  const engVal = status.dshConnected ? '已连接' : status.dshReady ? '待连接' : '未配置';
   setSidebarMonitorRow('smRowEngine', 'smDotEngine', 'smNameEngine', 'smValEngine', engName, engState, engVal);
 
   // 3. Bridge 桥接运行状态与运行时长
@@ -576,51 +570,17 @@ async function refreshOverviewCostMetric({ force = false } = {}) {
 
 function updateOverview(status, modeLabel) {
   lastKnownStatus = status;
-  if (status.backend) currentBackend = String(status.backend);
-  const isAgy = currentBackend === 'agy-cli';
   applyBackendBranding(status);
   const connection = document.getElementById('statusText');
   const metricDsh = document.getElementById('metricDsh');
   const metricDshHint = document.getElementById('metricDshHint');
-  const ready = status.dshReady !== undefined ? Boolean(status.dshReady) : Boolean(status.dshConnected);
-  if (isAgy) {
-    const agy = status.agy || {};
-    const useClientLs = agy.backend === 'client-ls';
-    const agyReady = agy.engineReady !== undefined
-      ? Boolean(agy.engineReady)
-      : (useClientLs ? Boolean(agy.clientLsConnected) : (agy.binaryExists !== undefined ? Boolean(agy.binaryExists) : ready));
-    const activeTurns = Number.isFinite(Number(agy.activeTurns)) ? Number(agy.activeTurns) : currentActiveTurns;
-    updateLiveActiveBadge(activeTurns);
-    if (agy.defaultModel) updateLiveModelChip(agy.defaultModel, agy.defaultEffort);
-    if (!agyReady) {
-      connection.textContent = useClientLs ? '客户端引擎未连接' : 'AGY CLI 未就绪';
-      connection.className = 'status-badge offline';
-      metricDsh.textContent = '未就绪';
-      metricDsh.className = 'err';
-      metricDshHint.textContent = useClientLs
-        ? '请保持 Google Antigravity 客户端窗口开启，或在接入页切换引擎'
-        : '未检测到 agy CLI，推荐在「机器人接入」页切换为客户端内置引擎';
-    } else if (activeTurns > 0) {
-      connection.textContent = `${useClientLs ? '客户端引擎' : 'AGY CLI'} 思考中 (${activeTurns})`;
-      connection.className = 'status-badge online';
-      metricDsh.textContent = `思考中 (${activeTurns})`;
-      metricDsh.className = 'ok';
-      metricDshHint.textContent = `${agy.defaultModel || currentLiveModel || 'Antigravity'} · ${activeTurns} 个活跃回合`;
-    } else {
-      connection.textContent = useClientLs ? '客户端引擎就绪' : 'AGY CLI 就绪';
-      connection.className = 'status-badge online';
-      metricDsh.textContent = useClientLs ? '内置引擎就绪' : 'AGY CLI 就绪';
-      metricDsh.className = 'ok';
-      metricDshHint.textContent = `${agy.defaultModel || currentLiveModel || 'Antigravity'} · ${useClientLs ? '免 CLI 直连' : '随时响应'}`;
-    }
-    if (currentConsoleGroup === 'sessions' && !document.hidden && typeof ensureLiveStream === 'function') ensureLiveStream();
-  } else {
-    connection.textContent = ready ? '推理引擎已连接' : '推理引擎未连接';
-    connection.className = 'status-badge ' + (ready ? 'online' : 'offline');
-    metricDsh.textContent = ready ? '已连接' : '未连接';
-    metricDsh.className = ready ? 'ok' : 'err';
-    metricDshHint.textContent = ready ? '桥接状态已同步' : '请检查客户端推理引擎状态';
-  }
+  const connected = status.dshConnected === true;
+  const label = connected ? '已连接' : status.dshReady ? '已配置，待连接' : '未配置';
+  connection.textContent = engineName(status.modelBackend) + ' ' + label;
+  connection.className = 'status-badge ' + (connected ? 'online' : 'offline');
+  metricDsh.textContent = label;
+  metricDsh.className = connected ? 'ok' : '';
+  metricDshHint.textContent = status.dshReady ? '查看模型与推理强度' : '前往模型与引擎设置';
   if (typeof syncLiveInjectWhitelist === 'function') {
     syncLiveInjectWhitelist(status.allowGroups || [], status.allowPrivate || []);
   }
@@ -717,7 +677,7 @@ document.getElementById('refreshConsole').addEventListener('click', async functi
       if (typeof window.triggerPageCardCascade === 'function') {
         window.triggerPageCardCascade(currentConsolePage);
       }
-      const tasks = [refresh(), refreshSessions(), refreshPending(), refreshSocialStatus(), refreshV2Activity(), refreshDshModel(false), refreshOverviewCostMetric({ force: true })];
+      const tasks = [refresh(), refreshSessions(), refreshPending(), refreshSocialStatus(), refreshV2Activity(), refreshOverviewCostMetric({ force: true })];
       if (currentConsoleGroup === 'persona') {
         tasks.push(refreshRoles({ force: true }));
         if (typeof refreshSharedMemory === 'function') tasks.push(refreshSharedMemory({ fillForm: false }));

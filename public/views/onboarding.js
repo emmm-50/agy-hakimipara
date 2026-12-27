@@ -45,19 +45,10 @@ function renderObAgyChecklistItem(agyInfo) {
   const agyTitle = document.getElementById('obCheckAgyTitle');
   const agyDesc = document.getElementById('obCheckAgyDesc');
   if (!agyItem) return;
-  const ready = Boolean(agyInfo?.clientLsConnected || agyInfo?.binaryExists);
-  if (agyTitle) {
-    agyTitle.textContent = agyInfo?.clientLsConnected
-      ? '✅ AI 引擎：客户端内置引擎已就绪'
-      : (agyInfo?.binaryExists ? '✅ AI 引擎：agy CLI 已就绪' : '⬜ AI 引擎：尚未就绪');
-  }
-  if (agyDesc) {
-    agyDesc.textContent = agyInfo?.clientLsConnected
-      ? `正在使用客户端内置引擎（${agyInfo.clientLsAddress || '本地连接'}），免装 CLI。如需调整或切换，点击下方前往模型与引擎设置。`
-      : (agyInfo?.binaryExists
-        ? `已就绪（${agyInfo.resolvedBinaryPath || agyInfo.binaryPath || 'agy'}）。点击下方可切换纯客户端模式。`
-        : '未检测到运行中的反重力客户端或独立 agy CLI；请保持客户端开启，或点击下方配置 CLI 路径。');
-  }
+  const ready = Boolean(agyInfo?.configured && agyInfo.binaryExists);
+  const name = engineName(agyInfo?.backend);
+  if (agyTitle) agyTitle.textContent = ready ? '✅ ' + name + ' 已配置' : '⬜ ' + name + ' 尚未就绪';
+  if (agyDesc) agyDesc.textContent = '在「模型与引擎」中查看已授权的程序和模型。';
   agyItem.classList.toggle('is-done', ready);
   agyItem.open = !ready;
 }
@@ -147,16 +138,8 @@ function renderObStatusCard(r, w) {
   const privateCnt = Array.isArray(w?.allow?.private) ? w.allow.private.length : 0;
   chipsEl.appendChild(buildObStatusChip('白名单', `${groupsCnt} 个群 · ${privateCnt} 个私聊`, { warn: groupsCnt === 0 && privateCnt === 0 }));
 
-  let agyText = '未就绪';
-  let agyWarn = true;
-  if (r?.agy?.clientLsConnected) {
-    agyText = '客户端内置引擎就绪';
-    agyWarn = false;
-  } else if (r?.agy?.binaryExists) {
-    agyText = 'agy CLI 就绪';
-    agyWarn = false;
-  }
-  chipsEl.appendChild(buildObStatusChip('AI 引擎', agyText, { warn: agyWarn }));
+  const configured = r?.agy?.configured && r.agy.binaryExists;
+  chipsEl.appendChild(buildObStatusChip('AI 引擎', configured ? engineName(r.agy.backend) : '未就绪', { warn: !configured }));
 
   connectSec.hidden = connected && !obEditExpanded;
   if (editBtn) {
@@ -275,16 +258,6 @@ async function loadOnboardingConfig() {
       renderObPresets();
       if (currentConsolePage === 'onboarding' && typeof window.staggerRevealCards === 'function') {
         window.staggerRevealCards(document.querySelectorAll('#obPresetGrid .ob-preset-card'), { baseDelay: 40, stepMs: 32, maxDelay: 380 });
-      }
-
-      if (r.agy) {
-        const modeSel = document.getElementById('obAgyBackendMode');
-        const bMode = r.agy.backendMode || 'auto';
-        if (modeSel) modeSel.value = bMode;
-        const cliRow = document.getElementById('obCliPathRow');
-        if (cliRow) cliRow.hidden = bMode !== 'agy-cli';
-        document.getElementById('obAgyBinInput').value = r.agy.binaryPath || '';
-        renderAgyEngineBadge(r.agy);
       }
     }
     if (w) {
@@ -724,61 +697,6 @@ document.getElementById('obStatusTestBtn')?.addEventListener('click', async func
       subEl.textContent = `❌ ${err?.message ?? err}`;
       subEl.className = 'meta err';
     }
-  } finally {
-    this.disabled = false;
-  }
-});
-
-function renderAgyEngineBadge(agyInfo) {
-  const statusEl = document.getElementById('obAgyBinStatus');
-  if (!statusEl || !agyInfo) return;
-  const mode = agyInfo.backendMode || 'auto';
-  if (mode === 'client-ls' || (mode === 'auto' && agyInfo.clientLsConnected)) {
-    if (agyInfo.clientLsConnected) {
-      statusEl.textContent = `✅ 客户端内置引擎已就绪 (${agyInfo.clientLsAddress || '本地连接'}) · 无需安装 CLI`;
-      statusEl.className = 'meta ok';
-    } else {
-      statusEl.textContent = '⚠️ 未检测到运行中的反重力客户端窗口，请保持客户端开启';
-      statusEl.className = 'meta err';
-    }
-    renderObAgyChecklistItem(agyInfo);
-    return;
-  }
-  statusEl.textContent = agyInfo.binaryExists
-    ? `✅ agy CLI 已就绪 (${agyInfo.resolvedBinaryPath || agyInfo.binaryPath})`
-    : `⚠️ 未检测到 agy CLI（推荐切换为「使用客户端内置引擎 · 免装 CLI」）`;
-  statusEl.className = agyInfo.binaryExists ? 'meta ok' : 'meta err';
-  renderObAgyChecklistItem(agyInfo);
-}
-
-document.getElementById('obAgyBackendMode').addEventListener('change', function () {
-  const cliRow = document.getElementById('obCliPathRow');
-  if (cliRow) {
-    const show = this.value === 'agy-cli';
-    cliRow.hidden = !show;
-    if (show && typeof window.animateSubPanel === 'function') window.animateSubPanel(cliRow);
-  }
-});
-
-document.getElementById('obSaveAgyBinBtn').addEventListener('click', async function () {
-  this.disabled = true;
-  const statusEl = document.getElementById('obAgyBinStatus');
-  try {
-    const backendMode = document.getElementById('obAgyBackendMode').value;
-    const binaryPath = document.getElementById('obAgyBinInput').value.trim();
-    const r = await api('/api/agy/config', 'POST', { backendMode, binaryPath });
-    if (r.ok) {
-      renderAgyEngineBadge(r);
-      showConsoleToast('✅ AI 推理引擎设置已保存生效');
-      await loadOnboardingConfig();
-      await refresh();
-    } else {
-      statusEl.textContent = '❌ ' + (r.error || '保存失败');
-      statusEl.className = 'meta err';
-    }
-  } catch (err) {
-    statusEl.textContent = '❌ ' + (err?.message ?? err);
-    statusEl.className = 'meta err';
   } finally {
     this.disabled = false;
   }

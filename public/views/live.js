@@ -630,8 +630,6 @@ function handleLiveEvent(ev) {
     const m = ev.model || currentLiveModel;
     const ef = ev.effort || currentLiveEffort;
     updateLiveModelChip(m, ef);
-    const modelText = document.getElementById('dshModelText');
-    if (modelText && m) modelText.textContent = m;
     appendLiveSystemNotice(`模型已切换：${formatModelBadge(m, ef)}`, ev.ts);
     return;
   }

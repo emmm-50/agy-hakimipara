@@ -6,7 +6,7 @@ Rust 程序 `hakimi-continuous` 通过 OneBot v11 连接消息端，按私聊和
 
 ## 在 Linux 构建
 
-需要 Rust 工具链、C/C++ 构建工具、CMake、pkg-config 和支持 FTS5 的 SQLite 开发库。语音和视频工具另用 FFmpeg、ffprobe 和 eSpeak NG。实际推理需要另行准备已授权的模型 CLI。
+需要 Rust 工具链、C/C++ 构建工具、CMake、pkg-config 和支持 FTS5 的 SQLite 开发库。语音和视频工具另用 FFmpeg、ffprobe 和 eSpeak NG。实际推理需要另行准备已授权的模型 CLI。默认沿用 AGY。实验功能支持为[整个实例选择 Codex 或 DeepSeek Harness](rust/continuous/README.md#选择整个实例的模型后端)。
 
 在仓库根目录执行以下命令。首次构建时 Cargo 会下载锁定版本的依赖。
 

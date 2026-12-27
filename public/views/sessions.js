@@ -1502,6 +1502,7 @@ document.getElementById('dshModelRefresh').addEventListener('click', async funct
   }
 });
 document.getElementById('dshEffortSave').addEventListener('click', async function () {
+  if (portableModelReadOnly) return;
   const modelSel = document.getElementById('dshModelSelect');
   const model = modelSel ? modelSel.value.trim() : '';
   const effort = document.getElementById('dshEffortSelect').value;
@@ -1521,8 +1522,7 @@ document.getElementById('dshEffortSave').addEventListener('click', async functio
       updateLiveModelChip(savedModel, r.reasoningEffort || effort);
       if (typeof showConsoleToast === 'function') showConsoleToast(`模型已切换为 ${savedModel}`);
       await refreshDshModel(false, { keepMsg: true });
-      pulseElementClass(document.getElementById('dshModelText'), 'is-ms-chip-pulse', 600);
-      pulseElementClass(document.getElementById('msActiveEffortChip'), 'is-ms-chip-pulse', 600);
+      pulseElementClass(document.getElementById('engineCurrent'), 'is-ms-chip-pulse', 600);
       refresh();
     } else {
       msg.textContent = '❌ ' + (r.error || '保存失败');
@@ -1532,7 +1532,7 @@ document.getElementById('dshEffortSave').addEventListener('click', async functio
     msg.textContent = '❌ ' + (error?.message ?? error);
     msg.className = 'meta err';
   } finally {
-    this.disabled = false;
+    this.disabled = portableModelReadOnly;
   }
 });
 document.getElementById('silentOn').addEventListener('click', async () => { await api('/api/role-mode', 'POST', { mode: 'silent' }); refresh(); });
@@ -1546,11 +1546,26 @@ document.getElementById('tsSend').addEventListener('click', async () => {
   document.getElementById('tsMsg2').textContent = r.ok ? ('✅ 已发送 message_id=' + r.message_id) : ('❌ ' + (r.error || '失败'));
   document.getElementById('tsMsg2').className = r.ok ? 'meta ok' : 'meta err';
 });
-document.getElementById('restartBtn').addEventListener('click', async () => {
-  if (!(await uiConfirm('确定重启桥接？'))) return;
-  const r = await api('/api/restart', 'POST', {});
-  document.getElementById('restartMsg').textContent = r.message || '正在重启…';
+async function requestBridgeRestart(button, message) {
+  const pending = engineConfig?.pending;
+  const note = pending ? '重启后将应用 ' + engineSummary(pending) + '。' : '';
+  if (!await uiConfirm('确定重启桥接？' + note + '重启后请重新获取控制台入口。')) return;
+  button.disabled = true;
+  message.className = 'meta';
+  try {
+    const r = await api('/api/restart', 'POST', {});
+    if (!r?.ok) throw new Error(r?.error === 'session_busy' ? '请等待当前回合结束后再重启' : r?.error || '请求失败');
+    message.textContent = r.message || '已请求重启，请重新获取控制台入口。';
+  } catch (error) {
+    message.textContent = '重启请求未确认，' + (error?.message ?? error);
+    message.className = 'meta err';
+    button.disabled = false;
+  }
+}
+document.getElementById('restartBtn').addEventListener('click', function () {
+  return requestBridgeRestart(this, document.getElementById('restartMsg'));
 });
+engine.restart.addEventListener('click', () => requestBridgeRestart(engine.restart, engine.message));
 document.getElementById('clearWsBtn').addEventListener('click', async () => {
   if (!(await uiConfirm('确定清空整个「QQ 聊天」工作区？\n将归档全部 QQ 会话、清除所有上下文映射、清空活动日志。\n此操作不可撤销。'))) return;
   const r = await api('/api/workspace/reset', 'POST', {});

@@ -3561,45 +3561,6 @@ button:active:not(:disabled) {
 
 
   /* ── 解耦版：基座模型卡片矩阵 + 独立思考程度分段拨杆 (Model & Effort Studio) ── */
-  .ms-active-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 10px;
-    padding: 12px 16px;
-    border-radius: 18px;
-    background: var(--surface-subtle);
-    border: 1px solid var(--border-subtle);
-    box-shadow: var(--jelly-well);
-    margin-bottom: 18px;
-  }
-  .ms-active-left {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-  .ms-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 3px 10px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 650;
-    background: var(--surface-chip-strong);
-    border: 1px solid var(--card-border);
-    color: var(--text-strong);
-    box-shadow: var(--jelly-pill-rim);
-  }
-  .ms-chip.accent {
-    background: var(--accent-soft-bg);
-    color: var(--accent);
-    border-color: rgba(59, 102, 245, 0.30);
-  }
   .ms-step-head {
     display: flex;
     align-items: center;
@@ -4256,8 +4217,7 @@ button:active:not(:disabled) {
   }
   [data-theme="dark"] .brand-ver-pill,
   [data-theme="dark"] .ob-preset-badge,
-  [data-theme="dark"] .ms-vendor-tag:not(.claude):not(.other),
-  [data-theme="dark"] .ms-chip.accent {
+  [data-theme="dark"] .ms-vendor-tag:not(.claude):not(.other) {
     color: #bedcff;
     background: rgba(96, 165, 250, 0.22);
     border-color: rgba(147, 197, 253, 0.36);
@@ -6808,6 +6768,27 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
   body.console .console-pane :is(.row,.card-head-unified,.live-toolbar,.wake-monitor-head,.card-head-actions,.v2-head-bar,.eco-head) { flex-wrap:wrap }
 }
 
+#section-engine .engine-line { display:flex; flex-wrap:wrap; gap:8px; align-items:center; overflow-wrap:anywhere }
+#section-engine .engine-line :is(h2,strong) { margin:0 auto 0 0; min-width:0 }
+#section-engine .engine-state { margin:12px 0; padding:12px; font-size:13px; background:var(--surface-subtle); border:1px solid var(--border); border-radius:10px }
+#section-engine .engine-tag { color:var(--accent-soft-fg); background:var(--accent-soft-bg); font-size:12px; font-weight:600; border-radius:6px; padding:3px 8px }
+#enginePending { border-top:1px solid var(--border); margin-top:10px; padding-top:10px }
+#section-engine #enginePending .engine-tag { color:var(--warn-fg); background:var(--warn-bg) }
+#section-engine .engine-fields { display:flex; flex-wrap:wrap; gap:10px; align-items:end }
+#section-engine .engine-fields label { display:grid; gap:5px; margin:0; min-width:0; flex:1 1 145px; font-size:13px; color:var(--text-secondary) }
+#section-engine #engineModelField { flex:2 1 220px }
+#section-engine select { width:100%; min-width:0; height:38px; padding:6px 10px; border:1px solid var(--border-input); color:var(--text); background:var(--surface); border-radius:8px; font-size:14px; text-overflow:ellipsis }
+#section-engine #obAgyBackendMode { width:auto; max-width:100% }
+#section-engine #engineSave { min-height:38px }
+#section-engine :is(#engineNote,#engineMessage) { margin:8px 0 0; overflow-wrap:anywhere }
+#section-engine .meta.err { color:var(--err) }
+#agyModelPanel { border-top:1px solid var(--border); margin-top:18px; padding-top:16px }
+#agyModelPanel .ms-save-row { overflow-wrap:anywhere }
+#agyModelPanel .ms-model-rows { width:100% }
+@media(max-width:600px) {
+  #section-engine .engine-fields > *, #section-engine #engineModelField { flex-basis:100% }
+  #enginePending strong { flex:1 1 65% }
+}
 </style>
 </head>
 <body class="console privacy-on">
@@ -6838,7 +6819,7 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
       </div>
       <div class="sm-list">
         <div class="sm-row" id="smRowOnebot"><span class="sm-ico" id="smDotOnebot" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 13.5v1M15 13.5v1"/><circle cx="12" cy="3.5" r="1"/></svg></span><span class="sm-name" id="smNameOnebot">OneBot</span><span class="sm-val" id="smValOnebot">检测中</span></div>
-        <div class="sm-row" id="smRowEngine"><span class="sm-ico" id="smDotEngine" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2.5"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg></span><span class="sm-name" id="smNameEngine">AGY 引擎</span><span class="sm-val" id="smValEngine">检测中</span></div>
+        <div class="sm-row" id="smRowEngine"><span class="sm-ico" id="smDotEngine" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2.5"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg></span><span class="sm-name" id="smNameEngine">推理引擎</span><span class="sm-val" id="smValEngine">检测中</span></div>
         <div class="sm-row" id="smRowBridge"><span class="sm-ico" id="smDotBridge" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg></span><span class="sm-name" id="smNameBridge">Bridge</span><span class="sm-val" id="smValBridge">—</span></div>
       </div>
     </div>
@@ -6865,7 +6846,7 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
         <button type="button" class="primary" id="onboardingBannerBtn" data-view="onboarding">打开接入向导 →</button>
       </div>
       <div id="overviewSummary" class="overview-summary span-all" data-page="overview">
-        <button class="metric metric-link" data-view="models"><span id="metricDshLabel">AGY CLI (Ultra)</span><strong id="metricDsh">连接中</strong><small id="metricDshHint">等待服务响应</small></button>
+        <button class="metric metric-link" data-view="models"><span id="metricDshLabel">推理引擎</span><strong id="metricDsh">连接中</strong><small id="metricDshHint">等待服务响应</small></button>
         <button class="metric metric-link" data-view="onboarding"><span>OneBot 机器人</span><strong id="metricOnebot">读取中</strong><small id="metricOnebotHint">点击配置接入 ↗</small></button>
         <button class="metric metric-link" data-view="persona"><span>当前角色</span><strong id="metricOverviewRole">—</strong><small id="metricOverviewRoleHint">读取中 · 切换角色 ↗</small></button>
         <button class="metric metric-link" data-view="usage"><span>累计花费</span><strong id="metricOverviewCost">—</strong><small id="metricOverviewCostHint">缓存命中率读取中 <span aria-hidden="true">↗</span></small></button>
@@ -9179,7 +9160,7 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
             <details class="settings-group ob-check-item" id="obCheckAgy">
               <summary><span id="obCheckAgyTitle">⬜ AI 引擎：检测中…</span></summary>
               <div class="settings-content">
-                <div class="meta" id="obCheckAgyDesc">支持纯客户端内置引擎或独立 agy CLI。</div>
+                <div class="meta" id="obCheckAgyDesc">在「模型与引擎」中查看已配置的后端。</div>
                 <div class="row" style="margin-top:8px">
                   <button type="button" class="small primary" data-view="models" data-target="section-engine">🧠 前往模型与引擎设置 →</button>
                 </div>
@@ -9228,17 +9209,35 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
         </section>
 
 </details>
-<details class="console-fold" data-route="models"><summary><span>模型与引擎</span><small>基座模型、思考强度、后端</small></summary>
+<details class="console-fold" data-route="models"><summary><span>模型与引擎</span><small>全局后端、模型与推理强度</small></summary>
 <section id="section-engine" data-page="models" class="card span-all">
-      <h2 id="engineSectionTitle" data-note="基座模型与思考程度独立配置 · 下一条消息生效">模型与思考强度</h2>
-      <div class="ms-active-bar">
-        <div class="ms-active-left">
-          <span>当前生效：</span>
-          <span class="ms-chip accent" id="dshModelText">读取中…</span>
-          <span class="ms-chip" id="msActiveEffortChip">思考：—</span>
-          <span class="meta" style="margin:0">提供方：<code id="dshProviderText">antigravity</code></span>
+      <div class="engine-line">
+        <h2 id="engineSectionTitle">全局推理后端 <span class="engine-tag">实验功能</span></h2>
+        <button type="button" class="small" id="engineCatalog" hidden>刷新模型库</button>
+        <button type="button" class="small" id="engineReload">刷新配置</button>
+      </div>
+      <div class="engine-state" aria-live="polite">
+        <div class="engine-line"><span class="engine-tag">当前生效</span><strong id="engineCurrent">读取中…</strong></div>
+        <div class="engine-line" id="enginePending" hidden>
+          <span class="engine-tag">待重启</span><strong id="engineNext"></strong>
+          <button type="button" class="small" id="engineDiscard">撤销待生效配置</button>
+          <button type="button" class="small" id="engineRestart">重启桥接</button>
         </div>
-        <button id="dshModelRefresh" type="button" class="small">↻ 刷新模型库</button>
+      </div>
+      <div id="engineEditor" hidden>
+        <div class="engine-fields">
+          <label>后端<select id="engineBackend" data-aq-skip="1"></select></label>
+          <label id="engineModelField">模型<select id="engineModel" data-aq-skip="1"></select></label>
+          <label id="engineEffortField">推理强度<select id="engineEffort" data-aq-skip="1"></select></label>
+          <button type="button" class="primary" id="engineSave" disabled>保存全局配置</button>
+        </div>
+        <div class="meta" id="engineNote"></div>
+      </div>
+      <div class="meta" id="engineMessage" role="status"></div>
+      <div id="agyModelPanel" hidden>
+      <div class="engine-line">
+        <h2>AGY 模型与思考强度</h2>
+        <button id="dshModelRefresh" type="button" class="small">刷新模型库</button>
       </div>
 
       <!-- 第 ① 步：纯粹选择基座大模型（完全剥离思考强度后缀） -->
@@ -9276,24 +9275,19 @@ body.console .console-pane :is(.row,.settings-content,section,.card-head-unified
       <div class="meta" id="dshEffortNote" style="margin-top:8px"></div>
       <div class="meta" id="dshEffortSideEffect" style="margin-top:2px"></div>
       <details class="settings-group" id="obAgyEngineDetails" style="margin-top:14px">
-        <summary>🧠 AI 推理引擎（客户端内置引擎 / agy CLI 切换）</summary>
+        <summary>AGY CLI 调用方式</summary>
         <div class="settings-content">
-          <div class="row" style="flex-wrap:wrap;gap:10px;margin-bottom:8px;align-items:center">
-            <label for="obAgyBackendMode" style="flex:0 0 auto;margin:0">🧠 AI 推理引擎</label>
-            <select id="obAgyBackendMode" style="flex:1;min-width:250px;max-width:420px">
-              <option value="auto">⚡ 自动（优先使用客户端内置引擎 · 免装 CLI）</option>
-              <option value="client-ls">🖥️ 仅用反重力客户端内置引擎（纯客户端模式 · 无需 CLI）</option>
-              <option value="agy-cli">⌨️ 仅用独立 agy CLI 命令行引擎（关掉客户端也可后台运行）</option>
+          <div class="engine-line">
+            <select id="obAgyBackendMode" aria-label="AGY CLI 调用方式" data-aq-skip="1">
+              <option value="auto">常驻流式进程</option>
+              <option value="agy-cli">每回合独立进程</option>
             </select>
-            <button type="button" class="small primary" id="obSaveAgyBinBtn">检测并保存引擎设置</button>
-            <span class="meta" id="obAgyBinStatus">检测中…</span>
-          </div>
-          <div class="row" id="obCliPathRow" style="flex-wrap:wrap;gap:10px" hidden>
-            <label for="obAgyBinInput" style="flex:0 0 auto;margin:0">agy CLI 可执行路径（可选）</label>
-            <input type="text" id="obAgyBinInput" placeholder="留空自动探测本机 agy / agy.exe" style="flex:1;min-width:220px">
+            <button type="button" class="small primary" id="obSaveAgyBinBtn">保存调用方式</button>
+            <span class="meta" id="obAgyBinStatus" role="status"></span>
           </div>
         </div>
       </details>
+      </div>
     </section>
 </details>
 <h2>权限与维护</h2>
