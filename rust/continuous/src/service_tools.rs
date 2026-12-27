@@ -12,6 +12,7 @@ macro_rules! registry {($(($name:literal,$flag:literal,$route:literal,$fields:li
 pub const ALL:&[Spec]=&[$(Spec{name:$name,flag:$flag,route:$route,fields:$fields,description:$desc}),*];
 }}
 registry! {
+ ("qq_ask_astra","canAskAstra","astra","question!","有难题或被点名搬救兵时，向独立的 Astra 对话求助。只转述问题和最少必要背景，同一会话自动续接。返回文字建议，不会替你发消息。"),
  ("qq_status","canReadAccountStatus","status","","查询已绑定消息端的机器人登录与在线状态。"),
  ("qq_get_message_video","canReadVideo","video","messageId:i! mode","读取本会话可见短视频的九宫格抽帧预览，mode 为 grid。"),
  ("qq_get_message_audio","canReadAudio","audio","messageId:i!","读取本会话可见的语音与转写。"),

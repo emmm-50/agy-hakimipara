@@ -1,5 +1,6 @@
 //! Relocatable local installation. All selectors are profile names, never
 //! arbitrary directories, shell snippets, desktop locations or URLs.
+pub(crate) mod astra;
 mod supervisor;
 use crate::{http_console::random_hex, legacy_config, mcp};
 use hakimi_continuous::{data_root, legacy_db, open_history, Host, Sessions};

@@ -284,6 +284,7 @@ fn prepare(
         "canSendWebImage",
         "canSearchWeb",
         "canFetchWeb",
+        "canAskAstra",
         "canReadAudio",
         "canReadSlang",
         "canSubmitSlang",

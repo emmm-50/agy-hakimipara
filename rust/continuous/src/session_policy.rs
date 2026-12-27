@@ -221,6 +221,14 @@ pub(crate) fn apply(input: &mut Value, policy: &mut Option<Value>) -> bool {
     input["paused"] = paused.into();
     input["muted"] = muted.into();
     input["canSendMessage"] = send.into();
+    input["canAskAstra"] = (send
+        && input["canAskAstra"] == true
+        && p["canAskAstra"] != false
+        && tool("askAstra")
+        && p["astraScopes"]
+            .as_array()
+            .is_some_and(|keys| keys.contains(&input["key"])))
+    .into();
     input["canAtMention"] = at.into();
     input["canAtAll"] = all.into();
     for (field, name) in [

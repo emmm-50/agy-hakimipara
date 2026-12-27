@@ -40,6 +40,7 @@ pub(super) struct Services {
     receipts: HashMap<String, Delivery>,
     next: u64,
     turn_images: HashMap<String, usize>,
+    astra_turns: HashMap<String, String>,
     quota: HashMap<(String, &'static str), Vec<i64>>,
 }
 struct Job {
@@ -298,6 +299,12 @@ fn run(
     let a = &c.args;
     let route = c.route.as_str();
     match route {
+        "astra" if online => Ok(crate::standalone::astra::ask(
+            root,
+            &cfg["astra"],
+            &c.key,
+            s(&a["question"]),
+        )?),
         "status" => {
             let probe = reader.ok_or("platform_unavailable")?.probe()?;
             Ok(
@@ -426,6 +433,7 @@ impl Services {
             receipts: HashMap::new(),
             next: 0,
             turn_images: HashMap::new(),
+            astra_turns: HashMap::new(),
             quota: HashMap::new(),
         })
     }
@@ -449,9 +457,10 @@ impl Services {
                 if self.cfg["enabled"] != true
                     || matches!(
                         spec.route,
-                        "generate" | "search" | "fetch" | "imageSearch" | "webImage"
+                        "astra" | "generate" | "search" | "fetch" | "imageSearch" | "webImage"
                     ) && self.cfg["online"] != true
                     || spec.route == "generate" && self.cfg["imagegen"]["enabled"] != true
+                    || spec.route == "astra" && self.cfg["astra"]["enabled"] != true
                 {
                     p.remove(spec.flag);
                 }
@@ -629,6 +638,18 @@ impl Runtime<'_> {
             {
                 return Err("service_busy");
             }
+            if call.route == "astra" {
+                if services
+                    .jobs
+                    .values()
+                    .any(|j| j.call.route == "astra" && j.call.key == call.key)
+                {
+                    return Err("astra_busy");
+                }
+                if services.astra_turns.get(&call.key) == Some(&call.turn) {
+                    return Err("astra_already_asked");
+                }
+            }
             services.budget(&call, now, &self.host)?;
             call.plans = call.references(&self.host, now)?;
             let home = self.pool.as_ref().and_then(|p| p.home(&call.key));
@@ -661,6 +682,11 @@ impl Runtime<'_> {
                     h.emit(Event::Service(id, result));
                 })
                 .map_err(|_| "service_busy")?;
+            if call.route == "astra" {
+                services
+                    .astra_turns
+                    .insert(call.key.clone(), call.turn.clone());
+            }
             Ok((id, call, cancel, worker))
         })();
         match prepare {

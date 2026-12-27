@@ -435,6 +435,13 @@ impl Pool {
         if let Some(conv) = self.conversations.get(key) {
             cmd.args(["--conversation", conv]);
         }
+        if self.mcp && permissions["canAskAstra"] == true {
+            // Non-interactive AGY still checks MCP permissions after PreToolUse.
+            cmd.args([
+                "--settings",
+                r#"{"permissions":{"allow":["mcp(qq-cat-runtime_onebot/qq_ask_astra)"]}}"#,
+            ]);
+        }
         cmd.arg("--disable-slash-commands");
         if !self.stream {
             cmd.arg(format!("--print={text}"));
@@ -782,6 +789,9 @@ fn install_protocol(
         .replace("工具带当前 key、token，", "工具由宿主绑定当前会话，");
     if bridge.is_some() {
         crate::imagegen::refs::append_rules(&mut rules, permissions);
+        if permissions["canAskAstra"] == true {
+            rules.push_str("\n被要求找 Astra、请救兵或确实需要第二意见时，直接调用 qq_ask_astra，参数 question 只写问题与必要背景。追问沿用本会话。每轮最多一次。建议只作参考，自己接话，别转发整段聊天、账号或内部信息。未成功别假装得到答复。\n");
+        }
     }
     write(workspace.join("AGENTS.md"), &rules)?;
     write(
